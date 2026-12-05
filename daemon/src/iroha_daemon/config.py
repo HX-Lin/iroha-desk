@@ -35,7 +35,7 @@ class Settings:
     avatar_app_ids: tuple[str, ...] = field(
         default_factory=lambda: tuple(
             s.strip().lower()
-            for s in os.getenv("AVATAR_APP_IDS", "irohadesk,godot,godot4").split(",")
+            for s in os.getenv("AVATAR_APP_IDS", "irohadesk,iroha-avatar,iroha-pet,godot,godot4").split(",")
             if s.strip()
         )
     )

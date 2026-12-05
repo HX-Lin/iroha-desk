@@ -1,6 +1,13 @@
+mod app;
+mod audio;
 mod cloth;
+mod daemon_client;
+mod motion;
 mod renderer;
+mod spring_bone;
+mod ui;
 mod vrm;
+mod wayland;
 
 use anyhow::Result;
 use clap::Parser;
@@ -24,8 +31,22 @@ struct Args {
     accessories: PathBuf,
     #[arg(long, default_value = "front")]
     keytar_mode: String,
-    #[arg(long, default_value = "portrait")]
+    #[arg(long, default_value = "desktop")]
     mode: String,
+    #[arg(long, default_value_t = 440)]
+    width: u32,
+    #[arg(long, default_value_t = 580)]
+    height: u32,
+    #[arg(long, default_value_t = 12)]
+    margin_left: i32,
+    #[arg(long, default_value_t = 12)]
+    margin_top: i32,
+    #[arg(long, default_value = "ws://127.0.0.1:9090/ws")]
+    ws_url: String,
+    #[arg(long, default_value = "http://127.0.0.1:9090")]
+    api_base_url: String,
+    #[arg(long, default_value_t = 0)]
+    smoke_frames: u32,
     #[arg(long, default_value = "/tmp/jepa_vrm_preview.json")]
     preview_json: PathBuf,
     #[arg(long, default_value = "/tmp/avatar_rust_out.png")]
@@ -51,6 +72,23 @@ fn read_peak_rss_mb() -> f64 {
 fn main() -> Result<()> {
     let args = Args::parse();
     let kt_mode = KeytarMode::from_str(&args.keytar_mode);
+
+    if args.mode == "desktop" {
+        return app::run_desktop(app::DesktopConfig {
+            vrm_path: args.vrm,
+            keytar_path: if args.keytar.as_os_str().is_empty() { None } else { Some(args.keytar) },
+            acc_path: if args.accessories.as_os_str().is_empty() { None } else { Some(args.accessories) },
+            keytar_mode: kt_mode,
+            width: args.width,
+            height: args.height,
+            margin_left: args.margin_left,
+            margin_top: args.margin_top,
+            ws_url: args.ws_url,
+            api_base_url: args.api_base_url,
+            smoke_frames: args.smoke_frames,
+        });
+    }
+
     let mut avatar = VrmAvatar::load(
         &args.vrm,
         Some(args.keytar.as_path()),
@@ -64,8 +102,16 @@ fn main() -> Result<()> {
     let bg = Vec4::new(0.10, 0.13, 0.18, 1.0);
 
     if args.mode == "portrait" {
+        let mut spring_bones = spring_bone::SpringBoneSim::from_vrm(&avatar);
         let t0 = Instant::now();
-        avatar.apply_jepa_keyframe("idle", &Keyframe::default(), true);
+        avatar.root_yaw = std::f32::consts::PI;
+        avatar.apply_natural_pose(0.0, false, 0.0, 0.0);
+        avatar.update_global_poses();
+        avatar.resolve_arm_keytar_collisions();
+        spring_bones.reset(&avatar);
+        spring_bones.step(&mut avatar, 1.0 / 60.0, kt_mode);
+        avatar.step_cloth(1.0 / 60.0, true);
+        avatar.ground_feet_to_floor();
         let cloth_ms = t0.elapsed().as_secs_f64() * 1000.0;
         let t1 = Instant::now();
         avatar.evaluate_world_vertices();

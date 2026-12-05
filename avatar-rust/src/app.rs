@@ -1,0 +1,480 @@
+use anyhow::Result;
+use glam::Vec3;
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
+use crate::audio::AudioLipSync;
+use crate::daemon_client::{AvatarStateCmd, DaemonClient, DaemonEvent};
+use crate::motion::MotionPlayer;
+use crate::renderer::WgpuRenderer;
+use crate::spring_bone::SpringBoneSim;
+use crate::ui::OverlayUi;
+use crate::vrm::{KeytarMode, VrmAvatar};
+use crate::wayland::{WaylandWindow, WindowEvent};
+
+pub struct DesktopConfig {
+    pub vrm_path: PathBuf,
+    pub keytar_path: Option<PathBuf>,
+    pub acc_path: Option<PathBuf>,
+    pub keytar_mode: KeytarMode,
+    pub width: u32,
+    pub height: u32,
+    pub margin_left: i32,
+    pub margin_top: i32,
+    pub ws_url: String,
+    pub api_base_url: String,
+    pub smoke_frames: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AvatarState {
+    Full,
+    Docked,
+    Speaking,
+    Sleep,
+}
+
+pub fn read_proc_rss_mb() -> f32 {
+    if let Ok(txt) = std::fs::read_to_string("/proc/self/status") {
+        for line in txt.lines() {
+            if let Some(rest) = line.strip_prefix("VmRSS:") {
+                if let Some(kb_str) = rest.split_whitespace().next() {
+                    if let Ok(kb) = kb_str.parse::<f32>() {
+                        return kb / 1024.0;
+                    }
+                }
+            }
+        }
+    }
+    0.0
+}
+
+pub fn run_desktop(cfg: DesktopConfig) -> Result<()> {
+    let mut avatar = VrmAvatar::load(
+        &cfg.vrm_path,
+        cfg.keytar_path.as_deref(),
+        cfg.acc_path.as_deref(),
+        cfg.keytar_mode,
+    )?;
+
+    let mut spring_bones = SpringBoneSim::from_vrm(&avatar);
+
+    let mut window = WaylandWindow::connect(cfg.width, cfg.height, cfg.margin_left, cfg.margin_top)?;
+    let (rdh, rwh) = window.raw_handles();
+    let (init_w, init_h) = window.size();
+    let mut renderer = WgpuRenderer::new_windowed(&mut avatar, rdh, rwh, init_w, init_h)?;
+
+    let mut motion_player = MotionPlayer::new();
+    let mut audio_lip_sync = AudioLipSync::new();
+    let mut ui = OverlayUi::new();
+    let daemon = DaemonClient::connect(cfg.ws_url, cfg.api_base_url);
+
+    // Initial pose + physics settle
+    avatar.root_yaw = std::f32::consts::PI;
+    avatar.apply_natural_pose(0.0, false, 0.0, 0.0);
+    avatar.update_global_poses();
+    avatar.resolve_arm_keytar_collisions();
+    spring_bones.reset(&avatar);
+    avatar.step_cloth(1.0 / 60.0, true);
+    avatar.evaluate_world_vertices();
+
+    let cam_pos = Vec3::new(0.0, 0.91, 2.96);
+    let cam_target = Vec3::new(0.0, 0.91, 0.0);
+    let cam_fov = 34.0_f32;
+    renderer.set_camera(cam_pos, cam_target, cam_fov);
+
+    let mut state = AvatarState::Full;
+    let mut workspace_busy = false;
+    let mut current_emotion = "neutral".to_string();
+    let mut breath_time = 0.0_f32;
+    let mut blink_cooldown = 2.5_f32;
+    let mut blink_progress = 0.0_f32;
+    let mut is_blinking = false;
+    let mut post_speak_timer = -1.0_f32;
+
+    let mut slide_x = 0.0_f32;
+    let mut slide_from = 0.0_f32;
+    let mut slide_target = 0.0_f32;
+    let mut slide_t = 1.0_f32;
+    let dock_offset_x = -0.58_f32;
+    let slide_duration = 0.35_f32;
+
+    let mut cursor_yaw = 0.0_f32;
+    let mut cursor_pitch = 0.0_f32;
+    let mut is_dragging = false;
+    let mut last_region_update = Instant::now() - Duration::from_secs(1);
+    let mut last_frame = Instant::now();
+
+    let mut frame_count = 0_u32;
+    let mut total_frame_ms = 0.0_f64;
+    let mut wants_keyboard_prev = false;
+
+    let apply_state = |next: AvatarState,
+                       state: &mut AvatarState,
+                       slide_x: f32,
+                       slide_from: &mut f32,
+                       slide_target: &mut f32,
+                       slide_t: &mut f32,
+                       motion_player: &mut MotionPlayer,
+                       avatar: &mut VrmAvatar,
+                       ui: &mut OverlayUi,
+                       last_region_update: &mut Instant| {
+        *state = next;
+        let tgt = match next {
+            AvatarState::Full | AvatarState::Speaking => 0.0,
+            AvatarState::Docked | AvatarState::Sleep => dock_offset_x,
+        };
+        if (tgt - *slide_target).abs() > 1e-4 {
+            *slide_from = slide_x;
+            *slide_target = tgt;
+            *slide_t = 0.0;
+        }
+        if next == AvatarState::Docked || next == AvatarState::Sleep {
+            ui.hide_subtitle();
+        }
+        if next == AvatarState::Sleep {
+            motion_player.stop(avatar);
+        }
+        *last_region_update = Instant::now() - Duration::from_secs(1);
+    };
+
+    loop {
+        let now = Instant::now();
+        let dt = (now - last_frame).as_secs_f32().clamp(0.001, 0.1);
+        last_frame = now;
+
+        let target_fps: u32 = if state == AvatarState::Sleep {
+            2
+        } else if state == AvatarState::Speaking || motion_player.is_active() || is_dragging || wants_keyboard_prev {
+            60
+        } else if state == AvatarState::Docked {
+            8
+        } else {
+            24
+        };
+        let frame_budget = Duration::from_secs_f64(1.0 / target_fps as f64);
+
+        // 1. Poll Wayland events (wait up to 2ms when idle to avoid spinning)
+        let poll_ms = if cfg.smoke_frames > 0 { 0 } else { 1 };
+        let win_events = window.poll_events(poll_ms)?;
+        for ev in win_events {
+            match ev {
+                WindowEvent::Egui(eg) => ui.push_event(eg),
+                WindowEvent::PointerMovedNorm(nx, ny) => {
+                    if state == AvatarState::Full || state == AvatarState::Speaking {
+                        cursor_yaw = ((nx - 0.5) * 0.25).clamp(-0.18, 0.18);
+                        cursor_pitch = ((0.3 - ny) * 0.18).clamp(-0.14, 0.14);
+                    }
+                }
+                WindowEvent::DragStart => {
+                    is_dragging = true;
+                }
+                WindowEvent::DragDelta(dx, dy) => {
+                    if state == AvatarState::Full || state == AvatarState::Speaking {
+                        window.apply_drag_delta(dx, dy);
+                    }
+                }
+                WindowEvent::DragEnd { was_drag } => {
+                    is_dragging = false;
+                    if !was_drag {
+                        if state == AvatarState::Docked {
+                            apply_state(
+                                AvatarState::Full,
+                                &mut state,
+                                slide_x,
+                                &mut slide_from,
+                                &mut slide_target,
+                                &mut slide_t,
+                                &mut motion_player,
+                                &mut avatar,
+                                &mut ui,
+                                &mut last_region_update,
+                            );
+                        } else if state == AvatarState::Full && workspace_busy {
+                            apply_state(
+                                AvatarState::Docked,
+                                &mut state,
+                                slide_x,
+                                &mut slide_from,
+                                &mut slide_target,
+                                &mut slide_t,
+                                &mut motion_player,
+                                &mut avatar,
+                                &mut ui,
+                                &mut last_region_update,
+                            );
+                        }
+                    }
+                }
+                WindowEvent::ToggleKeytar => {
+                    let next = match avatar.keytar_mode {
+                        KeytarMode::Front => KeytarMode::Back,
+                        KeytarMode::Back => KeytarMode::Hidden,
+                        KeytarMode::Hidden => KeytarMode::Front,
+                    };
+                    avatar.set_keytar_mode(next);
+                    eprintln!("[iroha-avatar] Keytar mode -> {:?}", next);
+                }
+                WindowEvent::Escape => {
+                    ui.clear_focus();
+                }
+                WindowEvent::CloseRequested => {
+                    break;
+                }
+                WindowEvent::Resized(rw, rh) => {
+                    renderer.resize(rw, rh);
+                    renderer.set_camera(cam_pos, cam_target, cam_fov);
+                }
+            }
+        }
+        if window.is_closed() {
+            break;
+        }
+
+        // 2. Drain daemon WebSocket & HTTP events
+        for dev in daemon.drain_events() {
+            match dev {
+                DaemonEvent::WsConnected(ok) => {
+                    eprintln!("[iroha-avatar] daemon ws connected={ok}");
+                }
+                DaemonEvent::WorkspaceBusy(busy) => {
+                    workspace_busy = busy;
+                    if state == AvatarState::Full || state == AvatarState::Docked {
+                        let next = if busy { AvatarState::Docked } else { AvatarState::Full };
+                        apply_state(
+                            next,
+                            &mut state,
+                            slide_x,
+                            &mut slide_from,
+                            &mut slide_target,
+                            &mut slide_t,
+                            &mut motion_player,
+                            &mut avatar,
+                            &mut ui,
+                            &mut last_region_update,
+                        );
+                    }
+                }
+                DaemonEvent::SetState(cmd) => {
+                    let next = match cmd {
+                        AvatarStateCmd::Full => AvatarState::Full,
+                        AvatarStateCmd::Docked => AvatarState::Docked,
+                        AvatarStateCmd::Sleep => AvatarState::Sleep,
+                    };
+                    apply_state(
+                        next,
+                        &mut state,
+                        slide_x,
+                        &mut slide_from,
+                        &mut slide_target,
+                        &mut slide_t,
+                        &mut motion_player,
+                        &mut avatar,
+                        &mut ui,
+                        &mut last_region_update,
+                    );
+                }
+                DaemonEvent::Speak {
+                    display_text,
+                    emotion,
+                    audio_path,
+                    duration_hint,
+                } => {
+                    post_speak_timer = -1.0;
+                    current_emotion = emotion;
+                    avatar.set_emotion(&current_emotion);
+                    apply_state(
+                        AvatarState::Speaking,
+                        &mut state,
+                        slide_x,
+                        &mut slide_from,
+                        &mut slide_target,
+                        &mut slide_t,
+                        &mut motion_player,
+                        &mut avatar,
+                        &mut ui,
+                        &mut last_region_update,
+                    );
+                    ui.show_subtitle(&display_text);
+                    audio_lip_sync.speak(&audio_path, duration_hint);
+                }
+                DaemonEvent::Listening(active) => {
+                    ui.is_recording = active;
+                }
+                DaemonEvent::KeytarMode(mode) => {
+                    avatar.set_keytar_mode(mode);
+                }
+                DaemonEvent::Motion(clip) => {
+                    if state != AvatarState::Sleep {
+                        motion_player.start_clip(clip);
+                    }
+                }
+                DaemonEvent::ChatReplyDone { ok, error } => {
+                    ui.chat_busy = false;
+                    if !ok {
+                        if let Some(err) = error {
+                            ui.show_subtitle(&format!("对话请求失败: {err}"));
+                        }
+                    }
+                }
+                DaemonEvent::VoiceActionDone { active, ok, .. } => {
+                    if ok {
+                        ui.is_recording = active;
+                    }
+                }
+            }
+        }
+
+        // 3. Slide tween
+        if slide_t < 1.0 {
+            slide_t = (slide_t + dt / slide_duration).min(1.0);
+            let inv = 1.0 - slide_t;
+            let ease = 1.0 - inv * inv * inv;
+            slide_x = slide_from + (slide_target - slide_from) * ease;
+        } else {
+            slide_x = slide_target;
+        }
+
+        // 4. Avatar animation, physics, lip-sync
+        let draw_avatar = state != AvatarState::Sleep;
+        if draw_avatar {
+            breath_time += dt;
+            avatar.root_pos = Vec3::new(slide_x, 0.0, 0.0);
+            avatar.root_yaw = std::f32::consts::PI;
+
+            avatar.apply_natural_pose(breath_time, state == AvatarState::Speaking, cursor_yaw, cursor_pitch);
+            let was_motion = motion_player.is_active();
+            let motion_running = motion_player.update(
+                &mut avatar,
+                dt,
+                state == AvatarState::Docked,
+                state == AvatarState::Speaking,
+            );
+            if motion_running {
+                // Re-apply horizontal slide offset on top of motion root_pos
+                avatar.root_pos.x += slide_x;
+            } else if was_motion {
+                avatar.set_emotion(&current_emotion);
+            }
+
+            avatar.update_global_poses();
+            avatar.resolve_arm_keytar_collisions();
+            let kt_mode = avatar.keytar_mode;
+            spring_bones.step(&mut avatar, dt, kt_mode);
+            avatar.step_cloth(dt, false);
+
+            // Blink
+            if is_blinking {
+                blink_progress += dt * 9.0;
+                let bw = blink_progress.min(std::f32::consts::PI).sin();
+                avatar.set_blink(bw);
+                if blink_progress >= std::f32::consts::PI {
+                    is_blinking = false;
+                    avatar.set_blink(0.0);
+                    blink_cooldown = 2.4 + ((breath_time * 7.3).sin().abs()) * 2.6;
+                }
+            } else {
+                blink_cooldown -= dt;
+                if blink_cooldown <= 0.0 {
+                    is_blinking = true;
+                    blink_progress = 0.0;
+                }
+            }
+
+            // Speaking lip-sync
+            let (speaking_active, vowels) = audio_lip_sync.update(dt, breath_time, state == AvatarState::Speaking);
+            avatar.set_mouth_vowels(vowels[0], vowels[1], vowels[2], vowels[3], vowels[4]);
+            if state == AvatarState::Speaking && !speaking_active {
+                if post_speak_timer < 0.0 {
+                    post_speak_timer = 2.5;
+                } else {
+                    post_speak_timer -= dt;
+                    if post_speak_timer <= 0.0 {
+                        post_speak_timer = -1.0;
+                        current_emotion = "neutral".to_string();
+                        avatar.set_emotion("neutral");
+                        ui.hide_subtitle();
+                        let next = if workspace_busy { AvatarState::Docked } else { AvatarState::Full };
+                        apply_state(
+                            next,
+                            &mut state,
+                            slide_x,
+                            &mut slide_from,
+                            &mut slide_target,
+                            &mut slide_t,
+                            &mut motion_player,
+                            &mut avatar,
+                            &mut ui,
+                            &mut last_region_update,
+                        );
+                    }
+                }
+            }
+
+            avatar.evaluate_world_vertices();
+        }
+
+        // 5. UI frame
+        let (win_w, win_h) = window.size();
+        let show_chat_bar = state == AvatarState::Full || state == AvatarState::Speaking;
+        let ui_res = ui.run_frame(win_w, win_h, dt, show_chat_bar);
+        wants_keyboard_prev = ui_res.wants_keyboard;
+        window.set_ui_state(ui_res.pointer_over_ui, ui_res.wants_keyboard, ui_res.ime_cursor_rect);
+
+        if let Some(msg) = ui_res.chat_submit {
+            ui.chat_busy = true;
+            ui.show_subtitle("思考中...");
+            daemon.send_chat(msg);
+        }
+        if ui_res.toggle_voice {
+            if ui.is_recording {
+                daemon.stop_voice();
+            } else {
+                daemon.start_voice();
+            }
+        }
+
+        // 6. Render & present
+        renderer.render_windowed(&avatar, &ui.ctx, ui_res.full_output, draw_avatar)?;
+
+        // 7. Update Wayland click-through input region periodically
+        if last_region_update.elapsed() >= Duration::from_millis(320) {
+            last_region_update = Instant::now();
+            if state == AvatarState::Sleep {
+                window.set_input_rects(&[]);
+            } else {
+                let vp = renderer.view_proj_matrix(cam_pos, cam_target, cam_fov);
+                let mut extra = Vec::new();
+                if let Some(bar_rect) = ui_res.chat_bar_rect {
+                    extra.push(bar_rect);
+                }
+                let rects = avatar.compute_silhouette_input_rects(vp, win_w, win_h, &extra);
+                window.set_input_rects(&rects);
+            }
+        }
+
+        let frame_elapsed = now.elapsed();
+        frame_count += 1;
+        total_frame_ms += frame_elapsed.as_secs_f64() * 1000.0;
+
+        if cfg.smoke_frames > 0 && frame_count >= cfg.smoke_frames {
+            let avg_ms = total_frame_ms / frame_count as f64;
+            let rss_mb = read_proc_rss_mb();
+            println!(
+                "[iroha-avatar] smoke_ok frames={} avg_frame_ms={:.2} rss_mb={:.1} adapter={:?} alpha_mode={}",
+                frame_count,
+                avg_ms,
+                rss_mb,
+                renderer.adapter_name,
+                renderer.alpha_mode_name()
+            );
+            break;
+        }
+
+        if frame_elapsed < frame_budget && cfg.smoke_frames == 0 {
+            std::thread::sleep(frame_budget - frame_elapsed);
+        }
+    }
+
+    Ok(())
+}

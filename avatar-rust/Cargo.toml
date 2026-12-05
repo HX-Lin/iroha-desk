@@ -7,13 +7,24 @@ edition = "2024"
 anyhow = "1"
 bytemuck = { version = "1.18", features = ["derive"] }
 clap = { version = "4.5", features = ["derive"] }
+cpal = "0.15"
+egui = "0.31"
+egui-wgpu = "0.31"
 glam = "0.29"
 gltf = { version = "1.4", features = ["extras"] }
 image = "0.25"
 pollster = "0.4"
+raw-window-handle = "0.6"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+tungstenite = "0.26"
+ureq = "3"
+wayland-backend = { version = "0.3", features = ["client_system"] }
+wayland-client = "0.31"
+wayland-protocols = { version = "0.32", features = ["client", "staging", "unstable"] }
+wayland-protocols-wlr = { version = "0.3", features = ["client"] }
 wgpu = "24"
+xkbcommon = "0.8"
 
 [profile.release]
 opt-level = 3

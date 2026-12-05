@@ -15,6 +15,7 @@ pub struct TextureData {
 
 #[derive(Clone, Debug)]
 pub struct MaterialDef {
+    #[allow(dead_code)]
     pub name: String,
     pub base_color: Vec4,
     pub shade_color: Vec4,
@@ -41,11 +42,11 @@ pub struct MorphTargetData {
 
 #[derive(Clone, Debug)]
 pub struct SkinnedPrimitive {
+    #[allow(dead_code)]
     pub mesh_name: String,
     pub material_idx: usize,
     pub rest_pos: Vec<Vec3>,
     pub rest_norm: Vec<Vec3>,
-    pub uvs: Vec<Vec2>,
     pub joints: Vec<[u16; 4]>,
     pub weights: Vec<[f32; 4]>,
     pub indices: Vec<u32>,
@@ -64,7 +65,6 @@ pub struct PropPrimitive {
     pub local_xform: Mat4,
     pub rest_pos: Vec<Vec3>,
     pub rest_norm: Vec<Vec3>,
-    pub uvs: Vec<Vec2>,
     pub indices: Vec<u32>,
     pub dyn_verts: Vec<Vertex>,
     pub is_strap: bool,
@@ -99,6 +99,7 @@ impl KeytarMode {
             _ => Self::Front,
         }
     }
+    #[allow(dead_code)]
     pub fn as_str(&self) -> &'static str {
         match self {
             Self::Front => "front",
@@ -115,17 +116,17 @@ pub struct VrmAvatar {
     pub keytar_prims: Vec<PropPrimitive>,
     pub acc_prims: Vec<PropPrimitive>,
 
+    #[allow(dead_code)]
     pub node_names: Vec<String>,
     pub node_parent: Vec<Option<usize>>,
     pub node_children: Vec<Vec<usize>>,
-    pub node_rest_t: Vec<Vec3>,
     pub node_rest_r: Vec<Quat>,
-    pub node_rest_s: Vec<Vec3>,
     pub node_t: Vec<Vec3>,
     pub node_r: Vec<Quat>,
     pub node_s: Vec<Vec3>,
     pub global_rest: Vec<Mat4>,
     pub global_pose: Vec<Mat4>,
+    pub secondary_anim_json: serde_json::Value,
 
     pub skins_joints: Vec<Vec<usize>>,
     pub skins_inv_bind: Vec<Vec<Mat4>>,
@@ -221,20 +222,47 @@ impl VrmAvatar {
         let mut textures: Vec<TextureData> = images.iter().map(gltf_image_to_rgba).collect();
         let tex_to_img: Vec<usize> = doc.textures().map(|t| t.source().index()).collect();
 
-        // Parse VRM extension JSON directly from GLB JSON chunk
-        let raw_bytes = std::fs::read(vrm_path).with_context(|| format!("Failed to read {:?}", vrm_path))?;
-        let vrm_json: serde_json::Value = if raw_bytes.len() >= 20 && &raw_bytes[0..4] == b"glTF" {
-            let jlen = u32::from_le_bytes([raw_bytes[12], raw_bytes[13], raw_bytes[14], raw_bytes[15]]) as usize;
-            let end = (20 + jlen).min(raw_bytes.len());
-            let root_json: serde_json::Value = serde_json::from_slice(&raw_bytes[20..end])?;
-            root_json
-                .get("extensions")
-                .and_then(|e| e.get("VRM"))
-                .cloned()
-                .unwrap_or(serde_json::Value::Null)
-        } else {
-            serde_json::Value::Null
+        // Parse VRM extension JSON + mesh targetNames directly from GLB JSON chunk, then drop raw_bytes
+        let (vrm_json, mesh_target_names): (serde_json::Value, Vec<Vec<String>>) = {
+            let raw_bytes = std::fs::read(vrm_path).with_context(|| format!("Failed to read {:?}", vrm_path))?;
+            if raw_bytes.len() >= 20 && &raw_bytes[0..4] == b"glTF" {
+                let jlen = u32::from_le_bytes([raw_bytes[12], raw_bytes[13], raw_bytes[14], raw_bytes[15]]) as usize;
+                let end = (20 + jlen).min(raw_bytes.len());
+                let root_json: serde_json::Value = serde_json::from_slice(&raw_bytes[20..end])?;
+                let vrm = root_json
+                    .get("extensions")
+                    .and_then(|e| e.get("VRM"))
+                    .cloned()
+                    .unwrap_or(serde_json::Value::Null);
+                let tnames = root_json
+                    .get("meshes")
+                    .and_then(|m| m.as_array())
+                    .map(|arr| {
+                        arr.iter()
+                            .map(|mesh_obj| {
+                                mesh_obj
+                                    .get("extras")
+                                    .and_then(|ex| ex.get("targetNames"))
+                                    .and_then(|tn| tn.as_array())
+                                    .map(|list| {
+                                        list.iter()
+                                            .filter_map(|v| v.as_str().map(str::to_string))
+                                            .collect()
+                                    })
+                                    .unwrap_or_default()
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                (vrm, tnames)
+            } else {
+                (serde_json::Value::Null, Vec::new())
+            }
         };
+        let secondary_anim_json = vrm_json
+            .get("secondaryAnimation")
+            .cloned()
+            .unwrap_or(serde_json::Value::Null);
 
         let mut materials = Vec::new();
         let mtoon_props = vrm_json
@@ -461,7 +489,6 @@ impl VrmAvatar {
                     material_idx: prim.material().index().unwrap_or(0),
                     rest_pos,
                     rest_norm,
-                    uvs,
                     joints,
                     weights,
                     indices,
@@ -527,6 +554,53 @@ impl VrmAvatar {
                 }
             }
         }
+        // Index raw morph targetNames (e.g. Fcl_EYE_Close_L, Fcl_MTH_A, etc.) + canonical aliases
+        for (mi, tnames) in mesh_target_names.iter().enumerate() {
+            if let Some(pids) = mesh_prim_ranges.get(mi) {
+                for (ti, tname) in tnames.iter().enumerate() {
+                    if tname.is_empty() {
+                        continue;
+                    }
+                    let mut binds = Vec::new();
+                    for &pid in pids {
+                        if ti < primitives[pid].morph_targets.len() {
+                            binds.push((pid, ti, 1.0_f32));
+                        }
+                    }
+                    if !binds.is_empty() {
+                        blend_map.entry(tname.clone()).or_insert_with(|| binds.clone());
+                        blend_map.entry(tname.to_lowercase()).or_insert_with(|| binds);
+                    }
+                }
+            }
+        }
+        const CANONICAL_ALIASES: &[(&str, &[&str])] = &[
+            ("aa", &["aa", "a", "Fcl_MTH_A", "vrc.v_aa"]),
+            ("ih", &["ih", "i", "Fcl_MTH_I", "vrc.v_ih"]),
+            ("ou", &["ou", "u", "Fcl_MTH_U", "vrc.v_ou"]),
+            ("ee", &["ee", "e", "Fcl_MTH_E", "vrc.v_e"]),
+            ("oh", &["oh", "o", "Fcl_MTH_O", "vrc.v_o"]),
+            ("blink", &["blink", "Blink", "Fcl_EYE_Close"]),
+            ("happy", &["happy", "joy", "Joy", "Fcl_ALL_Joy"]),
+            ("angry", &["angry", "Angry", "Fcl_ALL_Angry"]),
+            ("sorrow", &["sorrow", "sad", "Sorrow", "Fcl_ALL_Sorrow"]),
+            ("surprised", &["surprised", "Surprised", "Fcl_ALL_Surprised"]),
+            ("relaxed", &["relaxed", "fun", "Fun", "Fcl_ALL_Fun"]),
+            ("brow_joy", &["Fcl_BRW_Joy"]),
+            ("brow_fun", &["Fcl_BRW_Fun"]),
+            ("eye_joy", &["Fcl_EYE_Joy"]),
+            ("mouth_up", &["Fcl_MTH_Up"]),
+        ];
+        for &(canonical, aliases) in CANONICAL_ALIASES {
+            if !blend_map.contains_key(canonical) {
+                for &al in aliases {
+                    if let Some(found) = blend_map.get(al).cloned().or_else(|| blend_map.get(&al.to_lowercase()).cloned()) {
+                        blend_map.insert(canonical.to_string(), found);
+                        break;
+                    }
+                }
+            }
+        }
         let morph_weights: Vec<Vec<f32>> = primitives
             .iter()
             .map(|p| vec![0.0; p.morph_targets.len()])
@@ -553,14 +627,13 @@ impl VrmAvatar {
             node_names,
             node_parent,
             node_children,
-            node_t: node_rest_t.clone(),
+            node_t: node_rest_t,
             node_r: node_rest_r.clone(),
-            node_s: node_rest_s.clone(),
-            node_rest_t,
+            node_s: node_rest_s,
             node_rest_r,
-            node_rest_s,
             global_rest: vec![Mat4::IDENTITY; n_nodes],
             global_pose: vec![Mat4::IDENTITY; n_nodes],
+            secondary_anim_json,
             skins_joints,
             skins_inv_bind,
             bone_idx,
@@ -678,7 +751,6 @@ impl VrmAvatar {
                     local_xform,
                     rest_pos,
                     rest_norm,
-                    uvs,
                     indices,
                     dyn_verts,
                     is_strap,
@@ -1459,6 +1531,275 @@ impl VrmAvatar {
             dy = dy.max((self.rest_toe_y - lty).max(self.rest_toe_y - rty));
         }
         self.root_pos.y += dy;
+    }
+
+    pub fn release_cpu_textures(&mut self) {
+        for tex in &mut self.textures {
+            tex.rgba = Vec::new();
+        }
+        self.secondary_anim_json = serde_json::Value::Null;
+    }
+
+    pub fn set_keytar_mode(&mut self, mode: KeytarMode) {
+        self.keytar_mode = mode;
+    }
+
+    pub fn clear_morph_weights(&mut self) {
+        for mw in &mut self.morph_weights {
+            mw.fill(0.0);
+        }
+    }
+
+    pub fn set_blend_weight(&mut self, name: &str, weight: f32) {
+        let clamped = weight.clamp(0.0, 1.0);
+        let key_opt = if self.blend_map.contains_key(name) {
+            Some(name.to_string())
+        } else {
+            let lower = name.to_lowercase();
+            if self.blend_map.contains_key(&lower) {
+                Some(lower)
+            } else {
+                None
+            }
+        };
+        if let Some(k) = key_opt {
+            if let Some(binds) = self.blend_map.get(&k) {
+                for &(pid, tidx, scale) in binds {
+                    if let Some(mw) = self.morph_weights.get_mut(pid) {
+                        if tidx < mw.len() {
+                            mw[tidx] = clamped * scale;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn set_emotion(&mut self, emotion: &str) {
+        for key in ["happy", "angry", "sorrow", "surprised", "relaxed", "brow_joy", "brow_fun", "eye_joy", "mouth_up"] {
+            self.set_blend_weight(key, 0.0);
+        }
+        match emotion.trim().to_lowercase().as_str() {
+            "happy" => {
+                self.set_blend_weight("happy", 0.75);
+                self.set_blend_weight("brow_joy", 0.45);
+                self.set_blend_weight("mouth_up", 0.40);
+            }
+            "alert" | "angry" => {
+                self.set_blend_weight("surprised", 0.55);
+            }
+            "thinking" => {
+                self.set_blend_weight("relaxed", 0.40);
+                self.set_blend_weight("brow_fun", 0.35);
+            }
+            "sad" | "sorrow" => {
+                self.set_blend_weight("sorrow", 0.65);
+            }
+            _ => {
+                self.set_blend_weight("brow_fun", 0.20);
+                self.set_blend_weight("mouth_up", 0.20);
+            }
+        }
+    }
+
+    pub fn set_mouth_vowels(&mut self, aa: f32, ih: f32, ou: f32, ee: f32, oh: f32) {
+        self.set_blend_weight("aa", aa);
+        self.set_blend_weight("ih", ih);
+        self.set_blend_weight("ou", ou);
+        self.set_blend_weight("ee", ee);
+        self.set_blend_weight("oh", oh);
+    }
+
+    pub fn set_blink(&mut self, weight: f32) {
+        self.set_blend_weight("blink", weight);
+    }
+
+    pub fn blend_bone_skel_rotation(&mut self, bname: &str, q_vrm: Quat, weight: f32) {
+        let Some(&idx) = self.bone_idx.get(bname) else {
+            return;
+        };
+        let rest_q = self.node_rest_r[idx];
+        let bg = Mat3::from_mat4(self.global_rest[idx]);
+        let local_delta = Quat::from_mat3(&(bg.transpose() * Mat3::from_quat(q_vrm) * bg)).normalize();
+        let target_pose = (rest_q * local_delta).normalize();
+        self.node_r[idx] = self.node_r[idx].slerp(target_pose, weight.clamp(0.0, 1.0)).normalize();
+    }
+
+    pub fn ground_feet_to_floor_weighted(&mut self, weight: f32) {
+        let root_m = Mat4::from_translation(self.root_pos) * Mat4::from_rotation_y(self.root_yaw);
+        let mut dy = 0.0_f32;
+        if let (Some(&lf), Some(&rf)) = (self.bone_idx.get("LeftFoot"), self.bone_idx.get("RightFoot")) {
+            let lfy = root_m.transform_point3(self.global_pose[lf].w_axis.truncate()).y;
+            let rfy = root_m.transform_point3(self.global_pose[rf].w_axis.truncate()).y;
+            dy = (self.rest_foot_y - lfy).max(self.rest_foot_y - rfy);
+        }
+        if let (Some(&lt), Some(&rt)) = (self.bone_idx.get("LeftToes"), self.bone_idx.get("RightToes")) {
+            let lty = root_m.transform_point3(self.global_pose[lt].w_axis.truncate()).y;
+            let rty = root_m.transform_point3(self.global_pose[rt].w_axis.truncate()).y;
+            dy = dy.max((self.rest_toe_y - lty).max(self.rest_toe_y - rty));
+        }
+        self.root_pos.y += dy * weight.clamp(0.0, 1.0);
+    }
+
+    pub fn apply_natural_pose(&mut self, breath_phase: f32, speaking: bool, cursor_yaw: f32, cursor_pitch: f32) {
+        let br = (breath_phase * 1.8).sin();
+        let sw = (breath_phase * 0.75).sin();
+        let speak_lift = if speaking { 1.5 + (breath_phase * 5.2).sin() * 1.2 } else { 0.0 };
+
+        for b in [
+            "Hips", "Spine", "Neck",
+            "LeftUpperLeg", "RightUpperLeg", "LeftLowerLeg", "RightLowerLeg",
+            "LeftFoot", "RightFoot", "LeftToes", "RightToes",
+        ] {
+            self.set_skel_rot(b, Quat::IDENTITY);
+        }
+
+        self.set_skel_rot("LeftShoulder", Quat::from_rotation_z((6.0 + br * 0.8_f32).to_radians()));
+        self.set_skel_rot("RightShoulder", Quat::from_rotation_z(-(6.0 + br * 0.8_f32).to_radians()));
+
+        self.set_skel_rot(
+            "LeftUpperArm",
+            Quat::from_rotation_x((8.0 + speak_lift * 0.6).to_radians())
+                * Quat::from_rotation_z((68.0 - br * 1.4 - speak_lift).to_radians()),
+        );
+        self.set_skel_rot(
+            "RightUpperArm",
+            Quat::from_rotation_x((8.0 + speak_lift * 0.6).to_radians())
+                * Quat::from_rotation_z(-(68.0 - br * 1.4 - speak_lift).to_radians()),
+        );
+
+        self.set_skel_rot("LeftLowerArm", Quat::from_rotation_y((-16.0 - speak_lift * 1.5).to_radians()));
+        self.set_skel_rot("RightLowerArm", Quat::from_rotation_y((16.0 + speak_lift * 1.5).to_radians()));
+
+        self.set_skel_rot("LeftHand", Quat::from_rotation_z(8.0_f32.to_radians()));
+        self.set_skel_rot("RightHand", Quat::from_rotation_z(-8.0_f32.to_radians()));
+
+        self.set_skel_rot("Chest", Quat::from_rotation_x((br * 1.2).to_radians()));
+        self.set_skel_rot("UpperChest", Quat::from_rotation_x((br * 0.8).to_radians()));
+
+        let head_nod = if speaking { (breath_phase * 4.2).sin() * 1.8 } else { br * 0.6 };
+        self.set_skel_rot(
+            "Head",
+            Quat::from_rotation_y((sw * 2.5).to_radians())
+                * Quat::from_rotation_z(((breath_phase * 0.55).sin() * 1.8).to_radians())
+                * Quat::from_rotation_x(head_nod.to_radians()),
+        );
+
+        for side in ["Left", "Right"] {
+            let sign_z = if side == "Left" { 1.0_f32 } else { -1.0_f32 };
+            for finger in ["Index", "Middle", "Ring", "Little"] {
+                let f_scale = if finger == "Index" { 0.85 } else if finger == "Little" { 1.15 } else { 1.0 };
+                for seg in ["Proximal", "Intermediate", "Distal"] {
+                    let bkey = format!("{side}{finger}{seg}");
+                    self.set_skel_rot(&bkey, Quat::from_rotation_z((sign_z * 20.0 * f_scale).to_radians()));
+                }
+            }
+            self.set_skel_rot(&format!("{side}ThumbProximal"), Quat::from_rotation_y((-sign_z * 14.0).to_radians()));
+            self.set_skel_rot(&format!("{side}ThumbDistal"), Quat::from_rotation_y((-sign_z * 12.0).to_radians()));
+        }
+
+        let gaze_yaw = (breath_phase * 1.9).sin() * 0.035 + (breath_phase * 4.7).sin() * 0.012 + cursor_yaw;
+        let gaze_pitch = (breath_phase * 1.4).cos() * 0.025 + cursor_pitch;
+        let q_eye = Quat::from_euler(glam::EulerRot::YXZ, gaze_yaw, gaze_pitch, 0.0);
+        self.set_skel_rot("LeftEye", q_eye);
+        self.set_skel_rot("RightEye", q_eye);
+    }
+
+    pub fn compute_silhouette_input_rects(
+        &self,
+        view_proj: Mat4,
+        width: u32,
+        height: u32,
+        extra_rects: &[[i32; 4]],
+    ) -> Vec<[i32; 4]> {
+        let w = width as i32;
+        let h = height as i32;
+        if w <= 0 || h <= 0 {
+            return extra_rects.to_vec();
+        }
+        let step = 12_i32;
+        let n_bands = ((h + step - 1) / step) as usize;
+        let mut bands = vec![(i32::MAX, i32::MIN); n_bands];
+
+        let mut project_slice = |verts: &[Vertex], stride: usize| {
+            for v in verts.iter().step_by(stride) {
+                let clip = view_proj * Vec4::new(v.pos[0], v.pos[1], v.pos[2], 1.0);
+                if clip.w <= 0.001 {
+                    continue;
+                }
+                let ndc_x = clip.x / clip.w;
+                let ndc_y = clip.y / clip.w;
+                if ndc_x < -1.1 || ndc_x > 1.1 || ndc_y < -1.1 || ndc_y > 1.1 {
+                    continue;
+                }
+                let px = ((ndc_x * 0.5 + 0.5) * (w as f32)) as i32;
+                let py = ((0.5 - ndc_y * 0.5) * (h as f32)) as i32;
+                if py < 0 || py >= h {
+                    continue;
+                }
+                let bi = (py / step) as usize;
+                if bi < n_bands {
+                    bands[bi].0 = bands[bi].0.min(px);
+                    bands[bi].1 = bands[bi].1.max(px);
+                }
+            }
+        };
+
+        for prim in &self.primitives {
+            if prim.visible {
+                project_slice(&prim.dyn_verts, 3);
+            }
+        }
+        if self.keytar_mode != KeytarMode::Hidden {
+            for prop in &self.keytar_prims {
+                if prop.is_strap && self.keytar_mode == KeytarMode::Back {
+                    continue;
+                }
+                project_slice(&prop.dyn_verts, 3);
+            }
+        }
+        for prop in &self.acc_prims {
+            project_slice(&prop.dyn_verts, 4);
+        }
+
+        let pad_x = 8_i32;
+        let pad_y = 4_i32;
+        let mut rects: Vec<[i32; 4]> = Vec::new();
+        for (bi, &(min_x, max_x)) in bands.iter().enumerate() {
+            if min_x > max_x {
+                continue;
+            }
+            let rx = (min_x - pad_x).clamp(0, w - 1);
+            let rx2 = (max_x + pad_x).clamp(rx + 1, w);
+            let ry = ((bi as i32) * step - pad_y).clamp(0, h - 1);
+            let ry2 = (((bi as i32) + 1) * step + pad_y).clamp(ry + 1, h);
+            let rw = rx2 - rx;
+            let rh = ry2 - ry;
+            if rw <= 0 || rh <= 0 {
+                continue;
+            }
+            if let Some(prev) = rects.last_mut() {
+                if prev[1] + prev[3] >= ry - 2
+                    && (prev[0] - rx).abs() <= 10
+                    && ((prev[0] + prev[2]) - rx2).abs() <= 10
+                {
+                    let mx = prev[0].min(rx);
+                    let mx2 = (prev[0] + prev[2]).max(rx2);
+                    prev[0] = mx;
+                    prev[2] = mx2 - mx;
+                    prev[3] = ry2 - prev[1];
+                    continue;
+                }
+            }
+            rects.push([rx, ry, rw, rh]);
+        }
+
+        for &r in extra_rects {
+            if r[2] > 0 && r[3] > 0 {
+                rects.push(r);
+            }
+        }
+        rects
     }
 
     pub fn evaluate_world_vertices(&mut self) {

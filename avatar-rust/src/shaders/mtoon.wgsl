@@ -121,5 +121,6 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front_facing: bool) -> @locatio
 
     let mapped = aces_tonemap(color);
     let out_a = select(1.0, alpha, alpha_mode >= 1.5);
-    return vec4<f32>(mapped, out_a);
+    let rgb = select(mapped, mapped * out_a, cam.cam_pos.w > 1.5);
+    return vec4<f32>(rgb, out_a);
 }

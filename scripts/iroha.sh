@@ -79,10 +79,11 @@ start_cmd() {
   fi
 
   if $start_avatar; then
-    if pgrep -f "godot4.*avatar-godot" >/dev/null 2>&1; then
-      echo "[UI]   Godot 4 avatar already running."
+    if pgrep -f "iroha-avatar|godot4.*avatar-godot" >/dev/null 2>&1; then
+      echo "[UI]   Avatar already running."
     else
-      echo "[UI]   Starting Godot 4 Wayland avatar..."
+      local backend="${IROHA_AVATAR_BACKEND:-rust}"
+      echo "[UI]   Starting $backend Wayland avatar..."
       nohup "$SCRIPT_DIR/start-avatar.sh" >"$RUN_DIR/avatar.log" 2>&1 &
       echo "$!" > "$RUN_DIR/avatar.pid"
     fi
@@ -117,7 +118,8 @@ stop_one() {
 }
 
 stop_cmd() {
-  stop_one "avatar" "$RUN_DIR/avatar.pid" "godot4.*avatar-godot"
+  stop_one "avatar-rust" "$RUN_DIR/avatar.pid" "iroha-avatar"
+  stop_one "avatar-godot" "$RUN_DIR/avatar.pid" "godot4.*avatar-godot"
   stop_one "pet-proxy" "$RUN_DIR/pet-proxy.pid" "wayland_pet_proxy\.py"
   stop_one "daemon" "$RUN_DIR/daemon.pid" "iroha_daemon\.main:app"
   stop_one "legacy-9091-tts" "$RUN_DIR/tts.pid" "iroha_tts\.server:app"
@@ -126,7 +128,7 @@ stop_cmd() {
 
 status_cmd() {
   echo "=== Iroha Desk Status (Ports: 8081, 9090) ==="
-  ps -eo pid,rss,comm,args --sort=-rss | grep -E "llama-server|iroha_daemon|iroha_tts|godot4" | grep -v grep | \
+  ps -eo pid,rss,comm,args --sort=-rss | grep -E "llama-server|iroha_daemon|iroha_tts|iroha-avatar|godot4" | grep -v grep | \
     awk '{printf "  PID=%-7s RSS=%6.1f MB  %s\n", $1, $2/1024, $3}' || true
   if port_open 9090; then
     echo "  9090 /health: $(curl -sf http://127.0.0.1:9090/health)"
