@@ -76,7 +76,7 @@ pub fn run_desktop(cfg: DesktopConfig) -> Result<()> {
     avatar.resolve_arm_keytar_collisions();
     spring_bones.reset(&avatar);
     avatar.step_cloth(1.0 / 60.0, true);
-    avatar.evaluate_world_vertices();
+    avatar.evaluate_desktop_frame();
 
     let cam_pos = Vec3::new(0.0, 0.91, 2.96);
     let cam_target = Vec3::new(0.0, 0.91, 0.0);
@@ -103,12 +103,15 @@ pub fn run_desktop(cfg: DesktopConfig) -> Result<()> {
     let mut cursor_pitch = 0.0_f32;
     let mut is_dragging = false;
     let mut last_region_update = Instant::now() - Duration::from_secs(1);
+    let mut last_obs_capture = Instant::now() - Duration::from_secs(2);
     let mut last_frame = Instant::now();
 
     let mut frame_count = 0_u32;
     let mut total_frame_ms = 0.0_f64;
     let mut wants_keyboard_prev = false;
     let mut pointer_over_ui_prev = false;
+    let mut user_yaw_offset = 0.0_f32;
+    let mut is_rotating_prev = false;
     let mut chat_grace_until = Instant::now();
     let mut pending_auto_dock = false;
 
@@ -150,7 +153,9 @@ pub fn run_desktop(cfg: DesktopConfig) -> Result<()> {
             2
         } else if state == AvatarState::Speaking
             || motion_player.is_active()
+            || avatar.is_keytar_slinging()
             || is_dragging
+            || is_rotating_prev
             || wants_keyboard_prev
             || ui.is_subtitle_scrolling()
         {
@@ -251,6 +256,7 @@ pub fn run_desktop(cfg: DesktopConfig) -> Result<()> {
 
         let chat_protected = wants_keyboard_prev
             || ui.has_draft_text()
+            || ui.has_open_reply_card()
             || ui.chat_busy
             || ui.is_recording
             || ui.is_ime_active()
@@ -339,7 +345,11 @@ pub fn run_desktop(cfg: DesktopConfig) -> Result<()> {
                 }
                 DaemonEvent::Motion(clip) => {
                     if state != AvatarState::Sleep {
-                        motion_player.start_clip(clip);
+                        if clip.closed_loop {
+                            motion_player.push_closed_loop_chunk(clip);
+                        } else {
+                            motion_player.start_clip(clip);
+                        }
                     }
                 }
                 DaemonEvent::ChatReplyDone { ok, error } => {
@@ -389,12 +399,23 @@ pub fn run_desktop(cfg: DesktopConfig) -> Result<()> {
             } else if was_motion {
                 avatar.set_emotion(&current_emotion);
             }
+            avatar.root_yaw += user_yaw_offset;
 
             avatar.update_global_poses();
+            avatar.step_keytar_strap_physics(dt);
             avatar.resolve_arm_keytar_collisions();
+            avatar.smooth_arm_post_solve(dt);
+            avatar.enforce_post_smooth_strap_grip();
+            avatar.resolve_arm_keytar_post_smooth();
+            avatar.refresh_strap_pinch_points();
             let kt_mode = avatar.keytar_mode;
             spring_bones.step(&mut avatar, dt, kt_mode);
-            avatar.step_cloth(dt, false);
+            let active_phys = motion_running
+                || avatar.is_keytar_slinging()
+                || is_dragging
+                || is_rotating_prev
+                || state == AvatarState::Speaking;
+            avatar.step_cloth_with_substeps(dt, false, if active_phys { Some(8) } else { Some(4) });
 
             // Blink
             if is_blinking {
@@ -426,7 +447,7 @@ pub fn run_desktop(cfg: DesktopConfig) -> Result<()> {
                         post_speak_timer = -1.0;
                         current_emotion = "neutral".to_string();
                         avatar.set_emotion("neutral");
-                        ui.hide_subtitle();
+                        ui.hide_subtitle_if_unpinned();
                         let next = if workspace_busy && !chat_protected {
                             pending_auto_dock = false;
                             AvatarState::Docked
@@ -452,7 +473,7 @@ pub fn run_desktop(cfg: DesktopConfig) -> Result<()> {
                 }
             }
 
-            avatar.evaluate_world_vertices();
+            avatar.evaluate_desktop_frame();
         }
 
         // 5. UI frame
@@ -461,6 +482,8 @@ pub fn run_desktop(cfg: DesktopConfig) -> Result<()> {
         let ui_res = ui.run_frame(win_w, win_h, dt, show_chat_bar);
         wants_keyboard_prev = ui_res.wants_keyboard;
         pointer_over_ui_prev = ui_res.pointer_over_ui;
+        user_yaw_offset = ui_res.yaw_offset_rad;
+        is_rotating_prev = ui_res.is_rotating;
         if ui_res.wants_keyboard || ui.has_draft_text() || ui.is_ime_active() || ui_res.pointer_over_ui {
             chat_grace_until = Instant::now() + Duration::from_secs(3);
         } else if pending_auto_dock && state == AvatarState::Full && workspace_busy && Instant::now() >= chat_grace_until {
@@ -478,11 +501,21 @@ pub fn run_desktop(cfg: DesktopConfig) -> Result<()> {
                 &mut last_region_update,
             );
         }
+        let mut ui_rects = Vec::new();
+        if let Some(bar_rect) = ui_res.chat_bar_rect {
+            ui_rects.push(bar_rect);
+        }
+        if let Some(card_rect) = ui_res.reply_card_rect {
+            ui_rects.push(card_rect);
+        }
+        if let Some(rot_rect) = ui_res.rot_bar_rect {
+            ui_rects.push(rot_rect);
+        }
         window.set_ui_state(
             ui_res.pointer_over_ui,
             ui_res.wants_keyboard,
             ui_res.ime_cursor_rect,
-            ui_res.chat_bar_rect,
+            &ui_rects,
         );
 
         if let Some(msg) = ui_res.chat_submit {
@@ -498,8 +531,25 @@ pub fn run_desktop(cfg: DesktopConfig) -> Result<()> {
             }
         }
 
-        // 6. Render & present
-        renderer.render_windowed(&avatar, &ui.ctx, ui_res.full_output, draw_avatar)?;
+        // 6. Render & present (on-demand 10 Hz during closed-loop/sling, ~0.83 Hz idle heartbeat)
+        let obs_interval = if motion_player.is_closed_loop_active() || avatar.is_keytar_slinging() {
+            Duration::from_millis(100)
+        } else {
+            Duration::from_millis(1200)
+        };
+        let capture_obs = if cfg.smoke_frames > 0 {
+            frame_count % 4 == 0
+        } else if draw_avatar && last_obs_capture.elapsed() >= obs_interval {
+            last_obs_capture = Instant::now();
+            true
+        } else {
+            false
+        };
+        renderer.render_windowed(&mut avatar, &ui.ctx, ui_res.full_output, draw_avatar, capture_obs)?;
+
+        if ui_res.reply_card_closed {
+            last_region_update = Instant::now() - Duration::from_secs(1);
+        }
 
         // 7. Update Wayland click-through input region periodically
         if last_region_update.elapsed() >= Duration::from_millis(320) {
@@ -508,11 +558,7 @@ pub fn run_desktop(cfg: DesktopConfig) -> Result<()> {
                 window.set_input_rects(&[]);
             } else {
                 let vp = renderer.view_proj_matrix(cam_pos, cam_target, cam_fov);
-                let mut extra = Vec::new();
-                if let Some(bar_rect) = ui_res.chat_bar_rect {
-                    extra.push(bar_rect);
-                }
-                let rects = avatar.compute_silhouette_input_rects(vp, win_w, win_h, &extra);
+                let rects = avatar.compute_silhouette_input_rects(vp, win_w, win_h, &ui_rects);
                 window.set_input_rects(&rects);
             }
         }

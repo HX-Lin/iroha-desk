@@ -4,19 +4,20 @@ body = extrude2d([
   (-0.23, 0.075), (-0.26, 0.010)
 ], -0.022, 0.022)
   | rot(90, 0, 0)
-  | bevel(sharp, 0.006, segs=1)
+  | bevel(sharp, 0.006, segs=3)
   | rot(0, 11, 0) | move(0.04, 0.168, -0.015)
-  | mat("pearl_silver", color=(0.78, 0.85, 0.92), metallic=0.38, roughness=0.26)
+  | mat("pearl_silver", color=(0.78, 0.85, 0.92), metallic=0.45, roughness=0.22)
 
 keybed_bezel = box(0.395, 0.012, 0.115, at=(0.015, 0.020, -0.010))
-  | bevel(sharp, 0.003, segs=1)
+  | bevel(sharp, 0.003, segs=2)
   | rot(0, 11, 0) | move(0.04, 0.168, -0.015)
-  | mat("navy_slate", color=(0.12, 0.16, 0.25), metallic=0.25, roughness=0.35)
+  | mat("navy_slate", color=(0.12, 0.16, 0.25), metallic=0.28, roughness=0.32)
 
 white_keys = box(0.0155, 0.014, 0.088, at=(-0.158, 0.026, -0.012))
+  | bevel(sharp, 0.0012, segs=1)
   | array(21, (0.0175, 0, 0))
   | rot(0, 11, 0) | move(0.04, 0.168, -0.015)
-  | mat("ivory_keys", color=(0.97, 0.98, 1.0), metallic=0.0, roughness=0.20)
+  | mat("ivory_keys", color=(0.97, 0.98, 1.0), metallic=0.0, roughness=0.18)
 
 black_keys = box(0.0095, 0.016, 0.052, at=[
   (-0.158 + 0.5 * 0.0175, 0.031, 0.008),
@@ -36,7 +37,19 @@ black_keys = box(0.0095, 0.016, 0.052, at=[
   (-0.158 + 19.5 * 0.0175, 0.031, 0.008)
 ])
   | rot(0, 11, 0) | move(0.04, 0.168, -0.015)
-  | mat("obsidian_keys", color=(0.06, 0.07, 0.10), metallic=0.10, roughness=0.25)
+  | mat("obsidian_keys", color=(0.06, 0.07, 0.10), metallic=0.12, roughness=0.22)
+
+knob_bases = cyl(0.011, 0.006, segs=24, axis=y, at=[(-0.08, 0.023, 0.065), (0.0, 0.023, 0.065), (0.08, 0.023, 0.065)])
+  | rot(0, 11, 0) | move(0.04, 0.168, -0.015)
+  | mat("brushed_titanium", color=(0.72, 0.78, 0.86), metallic=0.88, roughness=0.20)
+
+knob_caps = cyl(0.0085, 0.012, segs=16, axis=y, at=[(-0.08, 0.029, 0.065), (0.0, 0.029, 0.065), (0.08, 0.029, 0.065)])
+  | rot(0, 11, 0) | move(0.04, 0.168, -0.015)
+  | mat("navy_slate", color=(0.12, 0.16, 0.25), metallic=0.28, roughness=0.30)
+
+lower_trim_led = box(0.26, 0.005, 0.006, at=(0.01, 0.021, -0.078))
+  | rot(0, 11, 0) | move(0.04, 0.168, -0.015)
+  | mat("cyan_glow", color=(0.45, 0.95, 1.0), emissive=(0.85, 1.85, 2.20), roughness=0.18)
 
 glow_ring = torus(0.038, 0.005)
   | rot(90, 0, 0)
@@ -56,28 +69,38 @@ neck = extrude2d([
   (-0.23, -0.028), (-0.63, -0.018), (-0.66, 0.022), (-0.61, 0.038), (-0.23, 0.048)
 ], -0.016, 0.016)
   | rot(90, 0, 0)
-  | bevel(sharp, 0.004, segs=1)
+  | bevel(sharp, 0.004, segs=2)
   | rot(0, 11, 0) | move(0.04, 0.168, -0.015)
-  | mat("pearl_silver", color=(0.78, 0.85, 0.92), metallic=0.38, roughness=0.26)
+  | mat("pearl_silver", color=(0.78, 0.85, 0.92), metallic=0.45, roughness=0.22)
 
 neck_grip = box(0.32, 0.010, 0.030, at=(-0.44, 0.019, 0.008))
+  | bevel(sharp, 0.002, segs=1)
   | rot(0, 11, 0) | move(0.04, 0.168, -0.015)
-  | mat("navy_slate", color=(0.12, 0.16, 0.25), metallic=0.25, roughness=0.35)
+  | mat("navy_slate", color=(0.12, 0.16, 0.25), metallic=0.28, roughness=0.32)
+
+neck_wheels = cyl(0.014, 0.010, segs=20, axis=x, at=[(-0.34, 0.022, 0.005), (-0.37, 0.022, 0.005)])
+  | rot(0, 11, 0) | move(0.04, 0.168, -0.015)
+  | mat("obsidian_keys", color=(0.06, 0.07, 0.10), metallic=0.15, roughness=0.22)
 
 neck_keys = box(0.022, 0.012, 0.022, at=(-0.56, 0.024, 0.008))
   | array(5, (0.042, 0, 0))
   | rot(0, 11, 0) | move(0.04, 0.168, -0.015)
-  | mat("obsidian_keys", color=(0.06, 0.07, 0.10), metallic=0.10, roughness=0.25)
+  | mat("obsidian_keys", color=(0.06, 0.07, 0.10), metallic=0.12, roughness=0.22)
 
 neck_led = box(0.18, 0.008, 0.006, at=(-0.44, 0.023, -0.012))
   | rot(0, 11, 0) | move(0.04, 0.168, -0.015)
   | mat("cyan_glow", color=(0.45, 0.95, 1.0), emissive=(0.85, 1.85, 2.20), roughness=0.18)
 
-charm = cyl(0.004, 0.024, at=(-0.64, 0.005, -0.024))
-  | add(sphere(0.015, at=(-0.64, 0.005, -0.038)))
-  | add(cone(0.014, 0.002, 0.028, at=(-0.64, 0.005, -0.056)))
+charm = torus(0.007, 0.002)
+  | move(-0.64, 0.005, -0.015)
+  | add(cyl(0.004, 0.020, at=(-0.64, 0.005, -0.026)))
+  | add(cone(0.016, 0.004, 0.018, segs=6, at=(-0.64, 0.005, -0.038)))
+  | add(cone(0.016, 0.002, 0.028, segs=6, at=(-0.64, 0.005, -0.056)))
   | rot(0, 11, 0) | move(0.04, 0.168, -0.015)
-  | mat("coral_charm", color=(0.92, 0.52, 0.66), roughness=0.35)
+  | mat("coral_charm", color=(0.94, 0.54, 0.68), metallic=0.15, roughness=0.26)
+
+strap_pins = cyl(0.009, 0.018, segs=16, axis=y, at=[(0.25, 0.145, -0.050), (-0.22, 0.148, 0.040)])
+  | mat("brushed_titanium", color=(0.72, 0.78, 0.86), metallic=0.88, roughness=0.20)
 
 strap = tube([
   (0.25, 0.145, -0.050),
@@ -95,4 +118,4 @@ strap = tube([
   (-0.190, 0.135, 0.040),
   (-0.220, 0.148, 0.040)
 ], r=0.010)
-  | mat("strap_leather", color=(0.10, 0.12, 0.18), metallic=0.12, roughness=0.55)
+  | mat("strap_leather", color=(0.10, 0.12, 0.18), metallic=0.08, roughness=0.60)

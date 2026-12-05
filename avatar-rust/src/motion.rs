@@ -56,6 +56,8 @@ pub struct MotionClip {
     pub face_names: Vec<String>,
     #[serde(default)]
     pub frames: Vec<MotionFrame>,
+    #[serde(default)]
+    pub closed_loop: bool,
 }
 
 fn default_fps() -> f32 {
@@ -80,12 +82,54 @@ pub struct MotionPlayer {
     smooth_bones: HashMap<String, Quat>,
     root_pos: Vec3,
     root_yaw: f32,
+    last_face: HashMap<String, f32>,
+    last_gaze: [f32; 2],
+    xfade_bones: HashMap<String, Quat>,
+    xfade_pos: Vec3,
+    xfade_yaw: f32,
+    xfade_face: HashMap<String, f32>,
+    xfade_gaze: [f32; 2],
+    xfade_t: f32,
+    xfade_dur: f32,
 }
 
 impl Default for MotionPlayer {
     fn default() -> Self {
         Self::new()
     }
+}
+
+#[inline]
+fn smoothstep01(t: f32) -> f32 {
+    let c = t.clamp(0.0, 1.0);
+    c * c * (3.0 - 2.0 * c)
+}
+
+#[inline]
+fn max_ang_rate_rad(bone_name: &str) -> f32 {
+    if bone_name.contains("Arm") || bone_name.contains("Hand") || bone_name.contains("Shoulder") {
+        1.85
+    } else {
+        1.50
+    }
+}
+
+#[inline]
+fn step_quat_capped(prev: Quat, target: Quat, damp: f32, max_ang: f32) -> Quat {
+    let mut tgt = target.normalize();
+    if prev.dot(tgt) < 0.0 {
+        tgt = -tgt;
+    }
+    let ang = prev.angle_between(tgt);
+    if ang < 1e-5 {
+        return tgt;
+    }
+    let t = if ang > max_ang {
+        damp.min(max_ang / ang)
+    } else {
+        damp
+    };
+    prev.slerp(tgt, t.clamp(0.0, 1.0)).normalize()
 }
 
 impl MotionPlayer {
@@ -98,6 +142,15 @@ impl MotionPlayer {
             smooth_bones: HashMap::new(),
             root_pos: Vec3::ZERO,
             root_yaw: std::f32::consts::PI,
+            last_face: HashMap::new(),
+            last_gaze: [0.0, 0.0],
+            xfade_bones: HashMap::new(),
+            xfade_pos: Vec3::ZERO,
+            xfade_yaw: std::f32::consts::PI,
+            xfade_face: HashMap::new(),
+            xfade_gaze: [0.0, 0.0],
+            xfade_t: 0.55,
+            xfade_dur: 0.55,
         }
     }
 
@@ -105,14 +158,59 @@ impl MotionPlayer {
         self.active || self.blend > 0.005
     }
 
+    pub fn is_closed_loop_active(&self) -> bool {
+        self.active
+            && self
+                .clip
+                .as_ref()
+                .map(|c| c.closed_loop || c.intent.starts_with("sling_keytar"))
+                .unwrap_or(false)
+    }
+
     pub fn start_clip(&mut self, mut clip: MotionClip) {
         if clip.frames.is_empty() {
             return;
         }
         clip.fps = clip.fps.max(1.0);
+        if self.is_active() && !self.smooth_bones.is_empty() {
+            self.xfade_bones = self.smooth_bones.clone();
+            self.xfade_pos = self.root_pos;
+            self.xfade_yaw = self.root_yaw;
+            self.xfade_face = self.last_face.clone();
+            self.xfade_gaze = self.last_gaze;
+            self.xfade_t = 0.0;
+            self.xfade_dur = 0.55;
+        } else {
+            self.xfade_bones.clear();
+            self.xfade_face.clear();
+            self.xfade_t = self.xfade_dur;
+            self.blend = 0.0;
+        }
         self.clip = Some(clip);
         self.time = 0.0;
         self.active = true;
+    }
+
+    pub fn push_closed_loop_chunk(&mut self, mut clip: MotionClip) {
+        if clip.frames.is_empty() {
+            return;
+        }
+        clip.fps = clip.fps.max(1.0);
+        if self.is_active() && !self.smooth_bones.is_empty() {
+            self.xfade_bones = self.smooth_bones.clone();
+            self.xfade_pos = self.root_pos;
+            self.xfade_yaw = self.root_yaw;
+            self.xfade_face = self.last_face.clone();
+            self.xfade_gaze = self.last_gaze;
+            self.xfade_t = 0.0;
+            self.xfade_dur = 0.05;
+            self.blend = self.blend.max(0.95);
+            self.clip = Some(clip);
+            self.time = 0.0;
+            self.active = true;
+        } else {
+            self.start_clip(clip);
+        }
     }
 
     pub fn stop(&mut self, avatar: &mut VrmAvatar) {
@@ -120,6 +218,11 @@ impl MotionPlayer {
         self.blend = 0.0;
         self.clip = None;
         self.smooth_bones.clear();
+        self.last_face.clear();
+        self.last_gaze = [0.0, 0.0];
+        self.xfade_bones.clear();
+        self.xfade_face.clear();
+        self.xfade_t = self.xfade_dur;
         self.root_pos = Vec3::ZERO;
         self.root_yaw = std::f32::consts::PI;
         avatar.root_pos = Vec3::ZERO;
@@ -148,22 +251,32 @@ impl MotionPlayer {
             return false;
         }
 
+        let dt = dt.clamp(0.0005, 0.05);
         let dur = (clip.frames.len() as f32) / clip.fps.max(1.0);
         if self.active {
-            self.time += dt;
-            self.blend = (self.blend + dt / 0.45).min(1.0);
+            let play_speed = if clip.intent.starts_with("sling_keytar") { 0.43 } else { 0.85 };
+            self.time += dt * play_speed;
+            self.blend = (self.blend + dt / 0.65).min(1.0);
             if self.time >= dur {
                 self.active = false;
             }
         } else {
-            self.blend = (self.blend - dt / 0.75).max(0.0);
+            self.blend = (self.blend - dt / 0.90).max(0.0);
             if self.blend <= 0.001 {
                 self.stop(avatar);
                 return false;
             }
         }
 
-        let smooth_w = 0.5 - 0.5 * (std::f32::consts::PI * self.blend.clamp(0.0, 1.0)).cos();
+        let smooth_w = smoothstep01(self.blend);
+        let in_xfade = !self.xfade_bones.is_empty() && self.xfade_t < self.xfade_dur;
+        let xf = if in_xfade {
+            self.xfade_t = (self.xfade_t + dt).min(self.xfade_dur);
+            smoothstep01(self.xfade_t / self.xfade_dur)
+        } else {
+            1.0
+        };
+
         let clamped_t = self.time.clamp(0.0, (dur - 0.001).max(0.0));
         let f_float = clamped_t * clip.fps;
         let f0 = (f_float.floor() as usize).min(clip.frames.len() - 1);
@@ -172,20 +285,24 @@ impl MotionPlayer {
         let kf0 = &clip.frames[f0];
         let kf1 = &clip.frames[f1];
 
-        let damp = 1.0 - (-18.0 * dt).exp();
+        let damp = 1.0 - (-6.5_f32 * dt).exp();
         if self.active {
             let cp0 = kf0.pos();
             let cp1 = kf1.pos();
             let x_lim = if docked { 0.10 } else { 0.22 };
             let z_lim = if docked { 0.08 } else { 0.14 };
-            let target_pos = Vec3::new(
+            let mut target_pos = Vec3::new(
                 -(cp0[0] + (cp1[0] - cp0[0]) * alpha).clamp(-x_lim, x_lim),
                 cp0[1] + (cp1[1] - cp0[1]) * alpha,
                 -(cp0[2] + (cp1[2] - cp0[2]) * alpha).clamp(-z_lim, z_lim),
             );
             let y0 = kf0.yaw();
             let y1 = kf1.yaw();
-            let target_yaw = std::f32::consts::PI + lerp_angle(y0, y1, alpha);
+            let mut target_yaw = std::f32::consts::PI + lerp_angle(y0, y1, alpha);
+            if in_xfade {
+                target_pos = self.xfade_pos.lerp(target_pos, xf);
+                target_yaw = lerp_angle(self.xfade_yaw, target_yaw, xf);
+            }
             self.root_pos = self.root_pos.lerp(target_pos, damp);
             self.root_yaw = lerp_angle(self.root_yaw, target_yaw, damp);
         }
@@ -202,8 +319,14 @@ impl MotionPlayer {
                 let off = j * 4;
                 let q0 = Quat::from_xyzw(b0[off], b0[off + 1], b0[off + 2], b0[off + 3]).normalize();
                 let q1 = Quat::from_xyzw(b1[off], b1[off + 1], b1[off + 2], b1[off + 3]).normalize();
-                let prev = *self.smooth_bones.get(bname).unwrap_or(&q0);
-                let sm = prev.slerp(q0.slerp(q1, alpha), damp);
+                let mut target_q = q0.slerp(q1, alpha);
+                if in_xfade {
+                    if let Some(&q_old) = self.xfade_bones.get(bname) {
+                        target_q = q_old.slerp(target_q, xf);
+                    }
+                }
+                let prev = *self.smooth_bones.get(bname).unwrap_or(&target_q);
+                let sm = step_quat_capped(prev, target_q, damp, max_ang_rate_rad(bname) * dt);
                 self.smooth_bones.insert(bname.clone(), sm);
                 avatar.blend_bone_skel_rotation(bname, sm, smooth_w);
             }
@@ -213,8 +336,14 @@ impl MotionPlayer {
                 let a1 = bones1.get(bname).unwrap_or(a0);
                 let q0 = Quat::from_xyzw(a0[0], a0[1], a0[2], a0[3]).normalize();
                 let q1 = Quat::from_xyzw(a1[0], a1[1], a1[2], a1[3]).normalize();
-                let prev = *self.smooth_bones.get(bname).unwrap_or(&q0);
-                let sm = prev.slerp(q0.slerp(q1, alpha), damp);
+                let mut target_q = q0.slerp(q1, alpha);
+                if in_xfade {
+                    if let Some(&q_old) = self.xfade_bones.get(bname) {
+                        target_q = q_old.slerp(target_q, xf);
+                    }
+                }
+                let prev = *self.smooth_bones.get(bname).unwrap_or(&target_q);
+                let sm = step_quat_capped(prev, target_q, damp, max_ang_rate_rad(bname) * dt);
                 self.smooth_bones.insert(bname.clone(), sm);
                 avatar.blend_bone_skel_rotation(bname, sm, smooth_w);
             }
@@ -228,7 +357,15 @@ impl MotionPlayer {
             let fn_cnt = clip.face_names.len().min(f0_arr.len()).min(f1_arr.len());
             for j in 0..fn_cnt {
                 let bs_name = &clip.face_names[j];
-                let mut w = (f0_arr[j] + (f1_arr[j] - f0_arr[j]) * alpha) * smooth_w;
+                let mut tgt = f0_arr[j] + (f1_arr[j] - f0_arr[j]) * alpha;
+                if in_xfade {
+                    let old_v = *self.xfade_face.get(bs_name).unwrap_or(&tgt);
+                    tgt = old_v + (tgt - old_v) * xf;
+                }
+                let prev_v = *self.last_face.get(bs_name).unwrap_or(&tgt);
+                let sm_v = prev_v + (tgt - prev_v) * damp;
+                self.last_face.insert(bs_name.clone(), sm_v);
+                let mut w = sm_v * smooth_w;
                 if bs_name == "Fcl_MTH_Surprised" && speaking {
                     w *= 0.25;
                 }
@@ -238,7 +375,15 @@ impl MotionPlayer {
             let fb1 = kf1.face_bs.as_ref().unwrap_or(fb0);
             for (bs_name, &v0) in fb0 {
                 let v1 = *fb1.get(bs_name).unwrap_or(&v0);
-                let mut w = (v0 + (v1 - v0) * alpha) * smooth_w;
+                let mut tgt = v0 + (v1 - v0) * alpha;
+                if in_xfade {
+                    let old_v = *self.xfade_face.get(bs_name).unwrap_or(&tgt);
+                    tgt = old_v + (tgt - old_v) * xf;
+                }
+                let prev_v = *self.last_face.get(bs_name).unwrap_or(&tgt);
+                let sm_v = prev_v + (tgt - prev_v) * damp;
+                self.last_face.insert(bs_name.clone(), sm_v);
+                let mut w = sm_v * smooth_w;
                 if bs_name == "Fcl_MTH_Surprised" && speaking {
                     w *= 0.25;
                 }
@@ -248,12 +393,15 @@ impl MotionPlayer {
 
         let gz0 = kf0.gaze_xy();
         let gz1 = kf1.gaze_xy();
-        let q_eye = Quat::from_euler(
-            EulerRot::YXZ,
-            gz0[0] + (gz1[0] - gz0[0]) * alpha,
-            gz0[1] + (gz1[1] - gz0[1]) * alpha,
-            0.0,
-        );
+        let mut tgt_gx = gz0[0] + (gz1[0] - gz0[0]) * alpha;
+        let mut tgt_gy = gz0[1] + (gz1[1] - gz0[1]) * alpha;
+        if in_xfade {
+            tgt_gx = self.xfade_gaze[0] + (tgt_gx - self.xfade_gaze[0]) * xf;
+            tgt_gy = self.xfade_gaze[1] + (tgt_gy - self.xfade_gaze[1]) * xf;
+        }
+        self.last_gaze[0] += (tgt_gx - self.last_gaze[0]) * damp;
+        self.last_gaze[1] += (tgt_gy - self.last_gaze[1]) * damp;
+        let q_eye = Quat::from_euler(EulerRot::YXZ, self.last_gaze[0], self.last_gaze[1], 0.0);
         avatar.blend_bone_skel_rotation("LeftEye", q_eye, smooth_w);
         avatar.blend_bone_skel_rotation("RightEye", q_eye, smooth_w);
         true
@@ -305,5 +453,66 @@ mod tests {
         let b = -std::f32::consts::PI + 0.1;
         let mid = lerp_angle(a, b, 0.5);
         assert!(mid.abs() > 3.0);
+    }
+
+    #[test]
+    fn step_quat_capped_prevents_instant_snaps() {
+        let dt = 1.0 / 60.0;
+        let damp = 1.0 - (-6.5_f32 * dt).exp();
+        let q_prev = Quat::IDENTITY;
+        let q_jump = Quat::from_rotation_z(std::f32::consts::FRAC_PI_2);
+        let q_next = step_quat_capped(q_prev, q_jump, damp, max_ang_rate_rad("RightUpperArm") * dt);
+        let step_deg = q_prev.angle_between(q_next).to_degrees();
+        assert!(step_deg > 0.5 && step_deg < 4.0, "expected capped step, got {step_deg} deg");
+    }
+
+    #[test]
+    fn start_clip_snapshots_xfade_when_active() {
+        let mut player = MotionPlayer::new();
+        let q1 = Quat::from_rotation_x(0.8);
+        player.active = true;
+        player.blend = 1.0;
+        player.smooth_bones.insert("Head".to_string(), q1);
+        player.root_pos = Vec3::new(0.05, 0.0, 0.0);
+
+        let clip = MotionClip {
+            intent: "wave".to_string(),
+            fps: 24.0,
+            bone_names: vec!["Head".to_string()],
+            face_names: vec![],
+            frames: vec![MotionFrame {
+                b: Some(vec![0.0, 0.0, 0.0, 1.0]),
+                ..Default::default()
+            }],
+            closed_loop: false,
+        };
+        player.start_clip(clip);
+        assert_eq!(player.xfade_t, 0.0);
+        assert!(player.xfade_bones.contains_key("Head"));
+        assert!((player.xfade_pos.x - 0.05).abs() < 1e-6);
+    }
+
+    #[test]
+    fn push_closed_loop_chunk_splices_fast_and_preserves_blend() {
+        let mut player = MotionPlayer::new();
+        player.active = true;
+        player.blend = 0.98;
+        player.smooth_bones.insert("Head".to_string(), Quat::from_rotation_y(0.4));
+        let clip = MotionClip {
+            intent: "sling_keytar_back".to_string(),
+            fps: 24.0,
+            bone_names: vec!["Head".to_string()],
+            face_names: vec![],
+            frames: vec![MotionFrame {
+                b: Some(vec![0.0, 0.0, 0.0, 1.0]),
+                ..Default::default()
+            }],
+            closed_loop: true,
+        };
+        player.push_closed_loop_chunk(clip);
+        assert_eq!(player.xfade_t, 0.0);
+        assert!((player.xfade_dur - 0.05).abs() < 1e-6);
+        assert!(player.blend >= 0.95);
+        assert!(player.active);
     }
 }

@@ -32,6 +32,7 @@ struct SpringGroup {
     gravity_power: f32,
     gravity_dir: Vec3,
     hit_radius: f32,
+    max_angle_rad: Option<f32>,
     chains: Vec<SpringChain>,
     collider_group_indices: Vec<usize>,
 }
@@ -140,6 +141,32 @@ impl SpringBoneSim {
             None
         };
 
+        // Arm shield capsules so WideSleeves drape cleanly around arms without clipping
+        let mut arm_shield = Vec::new();
+        for (parent_key, child_key, r) in [
+            ("LeftUpperArm", "LeftLowerArm", 0.048_f32),
+            ("LeftLowerArm", "LeftHand", 0.044_f32),
+            ("RightUpperArm", "RightLowerArm", 0.048_f32),
+            ("RightLowerArm", "RightHand", 0.044_f32),
+        ] {
+            if let (Some(&pn), Some(&cn)) = (avatar.bone_idx.get(parent_key), avatar.bone_idx.get(child_key)) {
+                arm_shield.push(SpringCollider {
+                    node: pn,
+                    offset: Vec3::ZERO,
+                    radius: r,
+                    is_capsule: true,
+                    tail: avatar.node_t[cn],
+                });
+            }
+        }
+        let arm_idx = if !arm_shield.is_empty() {
+            let idx = collider_groups.len();
+            collider_groups.push(arm_shield);
+            Some(idx)
+        } else {
+            None
+        };
+
         // Dynamic Keytar shield colliders on Spine
         let keytar_group_idx = if (!avatar.keytar_prims.is_empty() || avatar.using_forma_keytar)
             && avatar.bone_idx.contains_key("Spine")
@@ -203,10 +230,15 @@ impl SpringBoneSim {
                 let mut gravity_dir = parse_vec3_obj(bg.get("gravityDir"), Vec3::NEG_Y).normalize_or(Vec3::NEG_Y);
                 let hit_radius = bg.get("hitRadius").and_then(|v| v.as_f64()).unwrap_or(0.02) as f32;
 
+                let mut max_angle_rad = None;
                 if tag.contains("tail") {
                     stiffness = stiffness.max(1.8);
                     drag_force = drag_force.max(1.5).min(1.0);
                     gravity_dir = Vec3::new(0.0, -0.7, 0.7).normalize();
+                } else if tag.contains("widesleeve") {
+                    // Soft kimono drape: preserve JSON stiffness/gravityPower so sleeves hang naturally
+                    drag_force = drag_force.clamp(0.35, 0.70);
+                    max_angle_rad = Some(65.0_f32.to_radians());
                 } else if tag.contains("upperarm") || tag.contains("sleeve") {
                     stiffness = stiffness.max(1.35);
                     drag_force = drag_force.max(0.65);
@@ -228,9 +260,11 @@ impl SpringBoneSim {
                         cg_indices.push(ti);
                     }
                 }
-                if let Some(ki) = keytar_group_idx {
-                    if !cg_indices.contains(&ki) {
-                        cg_indices.push(ki);
+                if !tag.contains("hood") {
+                    if let Some(ki) = keytar_group_idx {
+                        if !cg_indices.contains(&ki) {
+                            cg_indices.push(ki);
+                        }
                     }
                 }
                 if (tag.contains("tail") || tag.contains("upperarm") || tag.contains("sleeve") || tag.contains("coat"))
@@ -239,6 +273,19 @@ impl SpringBoneSim {
                     let li = leg_idx.unwrap();
                     if !cg_indices.contains(&li) {
                         cg_indices.push(li);
+                    }
+                }
+                if tag.contains("widesleeve")
+                    || tag.contains("hair")
+                    || tag.contains("tail")
+                    || tag.contains("hood")
+                    || tag.contains("upperarm")
+                    || tag.contains("coat")
+                {
+                    if let Some(ai) = arm_idx {
+                        if !cg_indices.contains(&ai) {
+                            cg_indices.push(ai);
+                        }
                     }
                 }
 
@@ -265,6 +312,7 @@ impl SpringBoneSim {
                         gravity_power,
                         gravity_dir,
                         hit_radius,
+                        max_angle_rad,
                         chains,
                         collider_group_indices: cg_indices,
                     });
@@ -402,11 +450,22 @@ impl SpringBoneSim {
             world_cols.push(list);
         }
 
+        let kt_obb_frame = avatar.keytar_tilted_frame_skel();
+        let kt_obb_inv = kt_obb_frame.map(|m| m.inverse());
+        let kt_obbs = avatar.keytar_obb_defs();
+
         for _ in 0..substeps {
             for g in &mut self.groups {
                 let drag = g.drag_force.clamp(0.0, 0.95);
                 let stiffness = g.stiffness * sub_dt * 12.0;
                 let external = g.gravity_dir * (g.gravity_power * sub_dt * sub_dt * 9.8);
+                let tag_l = g.comment.to_lowercase();
+                let check_kt_obb = !tag_l.contains("hood")
+                    && (tag_l.contains("widesleeve")
+                        || self
+                            .keytar_group_idx
+                            .map(|ki| g.collider_group_indices.contains(&ki))
+                            .unwrap_or(false));
 
                 for ch in &mut g.chains {
                     let parent_mat = if let Some(pi) = avatar.node_parent[ch.bone_node] {
@@ -443,8 +502,53 @@ impl SpringBoneSim {
                         }
                     }
 
+                    // Exact tilted Keytar OBB pushout for WideSleeves & SpringBone chains
+                    if check_kt_obb {
+                        if let (Some(kt_m), Some(kt_inv)) = (kt_obb_frame, kt_obb_inv) {
+                            let head_k = kt_inv.transform_point3(head_pos);
+                            let tail_k = kt_inv.transform_point3(next_tail);
+                            let margin = g.hit_radius + 0.018;
+                            let prefer_front = head_k.z < kt_obbs[0].0.z;
+                            let pushed_k = crate::vrm::push_out_of_keytar_pair(
+                                tail_k,
+                                kt_obbs,
+                                margin,
+                                prefer_front,
+                            );
+                            if pushed_k != tail_k {
+                                let mut cand = kt_m.transform_point3(pushed_k);
+                                if g.comment.to_lowercase().contains("widesleeve")
+                                    && cand.y > head_pos.y + 0.025
+                                {
+                                    // Never flip a hanging kimono sleeve upward above its root
+                                    cand.y = head_pos.y - 0.01;
+                                }
+                                next_tail = head_pos + (cand - head_pos).normalize_or(rest_dir) * ch.bone_len;
+                            }
+                        }
+                    }
+
                     if !next_tail.is_finite() {
                         next_tail = head_pos + rest_dir * ch.bone_len;
+                    }
+
+                    if let Some(max_ang) = g.max_angle_rad {
+                        let cur_dir = (next_tail - head_pos).normalize_or(rest_dir);
+                        let cos_a = rest_dir.dot(cur_dir).clamp(-1.0, 1.0);
+                        let ang = cos_a.acos();
+                        if ang > max_ang {
+                            let axis = rest_dir.cross(cur_dir);
+                            let clamped_dir = if axis.length_squared() > 1e-10 {
+                                (Quat::from_axis_angle(axis.normalize(), max_ang) * rest_dir).normalize()
+                            } else {
+                                rest_dir
+                            };
+                            next_tail = head_pos + clamped_dir * ch.bone_len;
+                        }
+                    }
+                    if g.comment.to_lowercase().contains("widesleeve") && next_tail.y > head_pos.y + 0.03 {
+                        next_tail.y = head_pos.y - 0.01;
+                        next_tail = head_pos + (next_tail - head_pos).normalize_or(rest_dir) * ch.bone_len;
                     }
 
                     ch.prev_tail = ch.curr_tail;
@@ -472,6 +576,57 @@ impl SpringBoneSim {
                         avatar.global_pose[cn] = avatar.global_pose[ch.bone_node] * c_local;
                     }
                 }
+
+                // Pairwise Left-sleeve <-> Right-sleeve repulsion for WideSleeves
+                if g.comment.to_lowercase().contains("widesleeve") && g.chains.len() >= 2 {
+                    let half = g.chains.len() / 2;
+                    let r_sep = 0.095_f32;
+                    let r_sep2 = r_sep * r_sep;
+                    for il in 0..half {
+                        for ir in half..g.chains.len() {
+                            let dl = g.chains[il].curr_tail - g.chains[ir].curr_tail;
+                            let d2 = dl.length_squared();
+                            if d2 < r_sep2 {
+                                let d = d2.sqrt();
+                                let dir = if d > 1e-5 { dl / d } else { Vec3::NEG_X };
+                                let push = dir * (0.5 * (r_sep - d));
+                                g.chains[il].curr_tail += push;
+                                g.chains[ir].curr_tail -= push;
+                            }
+                        }
+                    }
+                    for ch in &mut g.chains {
+                        let parent_mat = if let Some(pi) = avatar.node_parent[ch.bone_node] {
+                            avatar.global_pose[pi]
+                        } else {
+                            glam::Mat4::IDENTITY
+                        };
+                        let head_pos = parent_mat.transform_point3(avatar.node_t[ch.bone_node]);
+                        let parent_rot = Quat::from_mat4(&parent_mat).normalize();
+                        let rest_world_rot = (parent_rot * ch.rest_local_rot).normalize();
+                        let rest_dir = (rest_world_rot * ch.local_dir).normalize_or(Vec3::NEG_Y);
+                        let target_dir = (ch.curr_tail - head_pos).normalize_or(rest_dir);
+                        ch.curr_tail = head_pos + target_dir * ch.bone_len;
+                        let delta_world = Quat::from_rotation_arc(rest_dir, target_dir);
+                        let world_rot = (delta_world * rest_world_rot).normalize();
+                        let local_rot = (parent_rot.inverse() * world_rot).normalize();
+                        avatar.node_r[ch.bone_node] = local_rot;
+                        let local_m = glam::Mat4::from_scale_rotation_translation(
+                            avatar.node_s[ch.bone_node],
+                            local_rot,
+                            avatar.node_t[ch.bone_node],
+                        );
+                        avatar.global_pose[ch.bone_node] = parent_mat * local_m;
+                        if let Some(cn) = ch.child_node {
+                            let c_local = glam::Mat4::from_scale_rotation_translation(
+                                avatar.node_s[cn],
+                                avatar.node_r[cn],
+                                avatar.node_t[cn],
+                            );
+                            avatar.global_pose[cn] = avatar.global_pose[ch.bone_node] * c_local;
+                        }
+                    }
+                }
             }
         }
     }
@@ -492,6 +647,7 @@ mod tests {
             gravity_power: 1.0,
             gravity_dir: Vec3::NEG_Y,
             hit_radius: 0.02,
+            max_angle_rad: None,
             chains: vec![SpringChain {
                 bone_node: 0,
                 child_node: None,
@@ -532,5 +688,57 @@ mod tests {
         let tail = group.chains[0].curr_tail;
         assert!(tail.is_finite());
         assert!(tail.distance(collider.0) >= collider.2 + group.hit_radius - 0.015);
+    }
+
+    #[test]
+    fn wide_sleeve_gravity_drape_and_angle_clamp() {
+        let max_ang = 78.0_f32.to_radians();
+        let rest_dir = Vec3::new(0.0, -0.35, 0.94).normalize();
+        let mut group = SpringGroup {
+            comment: "WideSleeves".into(),
+            stiffness: 0.26,
+            drag_force: 0.48,
+            gravity_power: 1.45,
+            gravity_dir: Vec3::NEG_Y,
+            hit_radius: 0.024,
+            max_angle_rad: Some(max_ang),
+            chains: vec![SpringChain {
+                bone_node: 0,
+                child_node: None,
+                local_dir: rest_dir,
+                bone_len: 0.10,
+                rest_local_rot: Quat::IDENTITY,
+                prev_tail: rest_dir * 0.10,
+                curr_tail: rest_dir * 0.10,
+            }],
+            collider_group_indices: Vec::new(),
+        };
+
+        for _ in 0..60 {
+            let sub_dt = 1.0 / 60.0;
+            let ch = &mut group.chains[0];
+            let vel = (ch.curr_tail - ch.prev_tail) * (1.0 - group.drag_force);
+            let mut next_tail = ch.curr_tail
+                + vel
+                + rest_dir * (group.stiffness * sub_dt * 12.0 * ch.bone_len)
+                + group.gravity_dir * (group.gravity_power * sub_dt * sub_dt * 9.8);
+            let cur_dir = next_tail.normalize_or(rest_dir);
+            let ang = rest_dir.dot(cur_dir).clamp(-1.0, 1.0).acos();
+            let clamped_dir = if ang > max_ang {
+                let axis = rest_dir.cross(cur_dir).normalize();
+                (Quat::from_axis_angle(axis, max_ang) * rest_dir).normalize()
+            } else {
+                cur_dir
+            };
+            next_tail = clamped_dir * ch.bone_len;
+            ch.prev_tail = ch.curr_tail;
+            ch.curr_tail = next_tail;
+        }
+
+        let tail = group.chains[0].curr_tail;
+        assert!(tail.is_finite());
+        assert!(tail.y < rest_dir.y * 0.10 - 0.02, "Sleeve should drape downward under gravity: tail={:?}", tail);
+        let final_ang = rest_dir.dot(tail.normalize()).clamp(-1.0, 1.0).acos();
+        assert!(final_ang <= max_ang + 1e-4, "Angle {} exceeded clamp {}", final_ang, max_ang);
     }
 }

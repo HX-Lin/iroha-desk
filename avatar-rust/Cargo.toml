@@ -2,6 +2,15 @@
 name = "iroha-avatar"
 version = "0.1.0"
 edition = "2024"
+default-run = "iroha-avatar"
+
+[[bin]]
+name = "iroha-avatar"
+path = "src/main.rs"
+
+[[bin]]
+name = "iroha-cu"
+path = "src/bin/iroha_cu.rs"
 
 [dependencies]
 anyhow = "1"
@@ -22,6 +31,7 @@ ureq = "3"
 wayland-backend = { version = "0.3", features = ["client_system"] }
 wayland-client = "0.31"
 wayland-protocols = { version = "0.32", features = ["client", "staging", "unstable"] }
+wayland-protocols-misc = { version = "0.3", features = ["client"] }
 wayland-protocols-wlr = { version = "0.3", features = ["client"] }
 wgpu = "24"
 xkbcommon = "0.8"

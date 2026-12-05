@@ -1,10 +1,11 @@
 use anyhow::{Context, Result};
+use bytemuck::{Pod, Zeroable};
 use glam::{Mat3, Mat4, Quat, Vec2, Vec3, Vec4};
 use serde::Deserialize;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
-use crate::cloth::{ClothSim, ClothZone, FrameColliders, Vertex};
+use crate::cloth::{ClothSim, ClothZone, FrameColliders, SkinSurfaceColliders, Vertex};
 
 #[derive(Clone, Debug)]
 pub struct TextureData {
@@ -32,12 +33,86 @@ pub struct MaterialDef {
     pub alpha_mode: u32,
     pub main_tex: Option<usize>,
     pub shade_tex: Option<usize>,
+    /// 0 = cloth/body, 1 = face_skin, 2 = hair, 3 = eye/brow/lash/mouth, 4 = pbr_prop
+    pub mat_kind: u32,
+    pub outline_width: f32,
+    pub rim_boost: f32,
+    pub hair_spec: f32,
+}
+
+fn classify_anime_material(name: &str, alpha_mode: u32, is_pbr: bool) -> (u32, f32, f32, f32) {
+    if is_pbr {
+        return (4, 0.0014, 0.50, 0.0);
+    }
+    let n = name.to_lowercase();
+    if n.contains("eye") || n.contains("brow") || n.contains("lash") || n.contains("eyeline") || n.contains("mouth") {
+        return (3, 0.0, 0.0, 0.0);
+    }
+    if alpha_mode == 2 {
+        return (0, 0.0, 0.60, 0.0);
+    }
+    // Inner dark sleeve lining (CLOTH_04) and tight inner undersleeve (CLOTH without _01/_02/_03/_04/_05)
+    if n.contains("tops_01_cloth_04")
+        || (n.contains("tops_01_cloth")
+            && !n.contains("cloth_01")
+            && !n.contains("cloth_02")
+            && !n.contains("cloth_03")
+            && !n.contains("cloth_05"))
+    {
+        return (0, 0.0, 0.40, 0.0);
+    }
+    if n.contains("face") && n.contains("skin") {
+        return (1, 0.0014, 0.55, 0.0);
+    }
+    if n.contains("hair") {
+        return (2, 0.0020, 1.15, 0.85);
+    }
+    if n.contains("body") && n.contains("skin") {
+        return (0, 0.0014, 0.65, 0.0);
+    }
+    (0, 0.0021, 0.85, 0.0)
 }
 
 #[derive(Clone, Debug)]
 pub struct MorphTargetData {
     pub pos_deltas: Vec<Vec3>,
     pub norm_deltas: Vec<Vec3>,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Pod, Zeroable)]
+pub struct GpuVertex {
+    pub pos: [f32; 3],
+    pub normal: [f32; 3],
+    pub uv: [f32; 2],
+    pub joints: [u16; 4],
+    pub weights: [f32; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Pod, Zeroable)]
+pub struct KeytarShieldUniform {
+    pub kt_world: [[f32; 4]; 4],
+    pub kt_world_inv: [[f32; 4]; 4],
+    pub obb0_c: [f32; 4],
+    pub obb0_h: [f32; 4],
+    pub obb1_c: [f32; 4],
+    pub obb1_h: [f32; 4],
+    pub flags: [f32; 4],
+}
+
+impl Default for KeytarShieldUniform {
+    fn default() -> Self {
+        Self {
+            kt_world: Mat4::IDENTITY.to_cols_array_2d(),
+            kt_world_inv: Mat4::IDENTITY.to_cols_array_2d(),
+            obb0_c: [0.0; 4],
+            obb0_h: [0.0; 4],
+            obb1_c: [0.0; 4],
+            obb1_h: [0.0; 4],
+            flags: [0.0; 4],
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -51,12 +126,16 @@ pub struct SkinnedPrimitive {
     pub weights: Vec<[f32; 4]>,
     pub indices: Vec<u32>,
     pub morph_targets: Vec<MorphTargetData>,
+    pub morph_sparse: Vec<Vec<(u32, Vec3, Vec3)>>,
     /// None = rigid/skinned; Some((is_sleeves, surf_idx)) = driven directly by ClothSim
     pub cloth_binding: Option<(ClothZone, usize)>,
     pub skin_idx: Option<usize>,
     pub fixed_node: Option<usize>,
     pub visible: bool,
+    pub is_dynamic_vb: bool,
+    pub has_morphs_static: bool,
     pub dyn_verts: Vec<Vertex>,
+    pub gpu_verts: Vec<GpuVertex>,
 }
 
 #[derive(Clone, Debug)]
@@ -67,6 +146,7 @@ pub struct PropPrimitive {
     pub rest_norm: Vec<Vec3>,
     pub indices: Vec<u32>,
     pub dyn_verts: Vec<Vertex>,
+    pub gpu_verts: Vec<GpuVertex>,
     pub is_strap: bool,
 }
 
@@ -105,6 +185,59 @@ impl KeytarMode {
             Self::Front => "front",
             Self::Back => "back",
             Self::Hidden => "hidden",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct KeytarStrapPhysics {
+    pub s: f32,
+    pub s_vel: f32,
+    pub swing_pitch: f32,
+    pub swing_pitch_vel: f32,
+    pub swing_roll: f32,
+    pub swing_roll_vel: f32,
+    pub l_grip: f32,
+    pub r_grip: f32,
+    pub l_grip_f: f32,
+    pub r_grip_f: f32,
+    pub l_pinch_sp: Vec3,
+    pub r_pinch_sp: Vec3,
+    pub l_contact_w: f32,
+    pub r_contact_w: f32,
+    pub l_target_sp: Vec3,
+    pub r_target_sp: Vec3,
+    pub prev_l_palm_sp: Option<Vec3>,
+    pub prev_r_palm_sp: Option<Vec3>,
+    pub prev_spine_pos: Option<Vec3>,
+    pub prev_spine_vel: Vec3,
+    pub release_lock_t: f32,
+}
+
+impl Default for KeytarStrapPhysics {
+    fn default() -> Self {
+        Self {
+            s: 0.0,
+            s_vel: 0.0,
+            swing_pitch: 0.0,
+            swing_pitch_vel: 0.0,
+            swing_roll: 0.0,
+            swing_roll_vel: 0.0,
+            l_grip: 0.0,
+            r_grip: 0.0,
+            l_grip_f: 0.5,
+            r_grip_f: 0.5,
+            l_pinch_sp: Vec3::ZERO,
+            r_pinch_sp: Vec3::ZERO,
+            l_contact_w: 0.0,
+            r_contact_w: 0.0,
+            l_target_sp: Vec3::ZERO,
+            r_target_sp: Vec3::ZERO,
+            prev_l_palm_sp: None,
+            prev_r_palm_sp: None,
+            prev_spine_pos: None,
+            prev_spine_vel: Vec3::ZERO,
+            release_lock_t: 0.0,
         }
     }
 }
@@ -151,8 +284,26 @@ pub struct VrmAvatar {
     pub skirt_bone_mats: Vec<Mat4>,
 
     pub keytar_mode: KeytarMode,
+    pub keytar_sling_t: f32,
+    pub keytar_sling_target: f32,
+    pub strap_phys: KeytarStrapPhysics,
     pub using_forma_keytar: bool,
     pub keytar_snug_z: f32,
+    pub skin_colliders: SkinSurfaceColliders,
+    pub skin_collider_samples: Vec<(usize, usize, usize)>,
+    pub prev_arm_r: [Quat; 6],
+    pub prev_frame_arm_r: [Quat; 6],
+    pub has_prev_arm: bool,
+
+    pub gpu_skin_offsets: Vec<usize>,
+    pub gpu_prim_rigid_slot: Vec<usize>,
+    pub gpu_keytar_slot: Vec<usize>,
+    pub gpu_acc_slot: Vec<usize>,
+    pub gpu_skin_mats: Vec<[[f32; 4]; 4]>,
+    pub gpu_kt_shield: KeytarShieldUniform,
+    pub morph_dirty: Vec<bool>,
+    pub prev_morph_weights: Vec<Vec<f32>>,
+    pub mat_shield_kinds: Vec<f32>,
 }
 
 fn normalize_human_bone_name(vrm_name: &str) -> String {
@@ -299,6 +450,10 @@ impl VrmAvatar {
                 },
                 main_tex: pbr.base_color_texture().and_then(|t| tex_to_img.get(t.texture().index()).copied()),
                 shade_tex: None,
+                mat_kind: 0,
+                outline_width: 0.0020,
+                rim_boost: 0.80,
+                hair_spec: 0.0,
             };
 
             if let Some(mp) = mtoon_props.get(mi) {
@@ -346,6 +501,12 @@ impl VrmAvatar {
                     }
                 }
             }
+            let (mat_kind, outline_width, rim_boost, hair_spec) =
+                classify_anime_material(&m.name, m.alpha_mode, m.is_pbr);
+            m.mat_kind = mat_kind;
+            m.outline_width = outline_width;
+            m.rim_boost = rim_boost;
+            m.hair_spec = hair_spec;
             materials.push(m);
         }
 
@@ -484,6 +645,8 @@ impl VrmAvatar {
                     skirt_prim_indices.push(pid);
                 }
 
+                let is_dyn = cloth_binding.is_some() || mname == "IrohaWideSleeves";
+                let has_m = !morph_targets.is_empty();
                 primitives.push(SkinnedPrimitive {
                     mesh_name: mname.clone(),
                     material_idx: prim.material().index().unwrap_or(0),
@@ -493,11 +656,15 @@ impl VrmAvatar {
                     weights,
                     indices,
                     morph_targets,
+                    morph_sparse: Vec::new(),
                     cloth_binding,
                     skin_idx,
                     fixed_node: if skin_idx.is_none() { Some(node_idx) } else { None },
                     visible: !(is_legacy_keytar && has_forma_kt),
+                    is_dynamic_vb: is_dyn,
+                    has_morphs_static: has_m,
                     dyn_verts,
+                    gpu_verts: Vec::new(),
                 });
             }
         }
@@ -652,8 +819,28 @@ impl VrmAvatar {
             skirt_inv_bind: Vec::new(),
             skirt_bone_mats: Vec::new(),
             keytar_mode,
+            keytar_sling_t: if keytar_mode == KeytarMode::Back { 1.0 } else { 0.0 },
+            keytar_sling_target: if keytar_mode == KeytarMode::Back { 1.0 } else { 0.0 },
+            strap_phys: KeytarStrapPhysics {
+                s: if keytar_mode == KeytarMode::Back { 1.0 } else { 0.0 },
+                ..Default::default()
+            },
             using_forma_keytar: has_forma_kt,
             keytar_snug_z: 0.032,
+            skin_colliders: SkinSurfaceColliders::default(),
+            skin_collider_samples: Vec::new(),
+            prev_arm_r: [Quat::IDENTITY; 6],
+            prev_frame_arm_r: [Quat::IDENTITY; 6],
+            has_prev_arm: false,
+            gpu_skin_offsets: Vec::new(),
+            gpu_prim_rigid_slot: Vec::new(),
+            gpu_keytar_slot: Vec::new(),
+            gpu_acc_slot: Vec::new(),
+            gpu_skin_mats: Vec::new(),
+            gpu_kt_shield: KeytarShieldUniform::default(),
+            morph_dirty: Vec::new(),
+            prev_morph_weights: Vec::new(),
+            mat_shield_kinds: Vec::new(),
         };
 
         avatar.update_global_poses();
@@ -666,8 +853,25 @@ impl VrmAvatar {
             avatar.rest_toe_y = avatar.global_rest[lt].w_axis.y.min(avatar.global_rest[rt].w_axis.y);
         }
 
-        avatar.init_cloth_zone(ClothZone::Sleeves, &sleeve_prim_indices);
+        let has_spring_sleeves = avatar
+            .secondary_anim_json
+            .get("boneGroups")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter().any(|bg| {
+                    bg.get("comment")
+                        .and_then(|c| c.as_str())
+                        .map(|s| s.to_lowercase().contains("widesleeve"))
+                        .unwrap_or(false)
+                })
+            })
+            .unwrap_or(false);
+        if !has_spring_sleeves {
+            avatar.init_cloth_zone(ClothZone::Sleeves, &sleeve_prim_indices);
+        }
         avatar.init_cloth_zone(ClothZone::Skirt, &skirt_prim_indices);
+        avatar.init_skin_collider_samples();
+        avatar.init_gpu_skinning_data();
 
         Ok(avatar)
     }
@@ -690,11 +894,28 @@ impl VrmAvatar {
             let pbr = gltf_mat.pbr_metallic_roughness();
             let base_fac = Vec4::from_array(pbr.base_color_factor());
             let em = gltf_mat.emissive_factor();
+            let mat_name = gltf_mat.name().unwrap_or("pbr").to_string();
+            let is_strap_mat = mat_name.to_lowercase().contains("strap");
+            let base_col = if is_strap_mat {
+                Vec4::new(0.16, 0.21, 0.29, 1.0)
+            } else {
+                base_fac
+            };
+            let shade_col = if is_strap_mat {
+                Vec4::new(0.085, 0.115, 0.165, 1.0)
+            } else {
+                base_fac * 0.7
+            };
+            let rim_col = if is_strap_mat {
+                Vec4::new(0.45, 0.68, 0.88, 1.0)
+            } else {
+                Vec4::ZERO
+            };
             materials.push(MaterialDef {
-                name: gltf_mat.name().unwrap_or("pbr").to_string(),
-                base_color: base_fac,
-                shade_color: base_fac * 0.7,
-                rim_color: Vec4::ZERO,
+                name: mat_name,
+                base_color: base_col,
+                shade_color: shade_col,
+                rim_color: rim_col,
                 emissive_color: Vec4::new(em[0], em[1], em[2], 1.0),
                 shade_shift: 0.0,
                 shade_toony: 0.8,
@@ -702,7 +923,7 @@ impl VrmAvatar {
                 cutoff: 0.5,
                 is_pbr: true,
                 metallic: pbr.metallic_factor(),
-                roughness: pbr.roughness_factor(),
+                roughness: if is_strap_mat { 0.65 } else { pbr.roughness_factor() },
                 alpha_mode: match gltf_mat.alpha_mode() {
                     gltf::material::AlphaMode::Opaque => 0,
                     gltf::material::AlphaMode::Mask => 1,
@@ -710,6 +931,10 @@ impl VrmAvatar {
                 },
                 main_tex: pbr.base_color_texture().and_then(|t| tex_to_img.get(t.texture().index()).copied()),
                 shade_tex: None,
+                mat_kind: 4,
+                outline_width: 0.0014,
+                rim_boost: if is_strap_mat { 0.85 } else { 0.50 },
+                hair_spec: 0.0,
             });
         }
 
@@ -717,9 +942,53 @@ impl VrmAvatar {
         for node in doc.nodes() {
             let Some(mesh) = node.mesh() else { continue };
             let local_xform = Mat4::from_cols_array_2d(&node.transform().matrix());
-            let is_strap = node.name().unwrap_or("").to_lowercase().contains("strap")
-                || mesh.name().unwrap_or("").to_lowercase().contains("strap");
+            let n_low = node.name().unwrap_or("").to_lowercase();
+            let m_low = mesh.name().unwrap_or("").to_lowercase();
+            let is_strap = (n_low.contains("strap") || m_low.contains("strap"))
+                && !n_low.contains("pin")
+                && !m_low.contains("pin");
             for prim in mesh.primitives() {
+                if is_strap {
+                    const N_SEG: usize = 36;
+                    const N_RING: usize = 8;
+                    let n_v = (N_SEG + 1) * N_RING;
+                    let rest_pos = vec![Vec3::ZERO; n_v];
+                    let rest_norm = vec![Vec3::Y; n_v];
+                    let mut indices = Vec::with_capacity(N_SEG * N_RING * 6);
+                    let mut dyn_verts = Vec::with_capacity(n_v);
+                    for s in 0..=N_SEG {
+                        let u = (s as f32) / (N_SEG as f32);
+                        for r in 0..N_RING {
+                            let v = (r as f32) / (N_RING as f32);
+                            dyn_verts.push(Vertex {
+                                pos: [0.0, 0.0, 0.0],
+                                normal: [0.0, 1.0, 0.0],
+                                uv: [u, v],
+                            });
+                        }
+                    }
+                    for s in 0..N_SEG {
+                        for r in 0..N_RING {
+                            let r1 = (r + 1) % N_RING;
+                            let a = (s * N_RING + r) as u32;
+                            let b = ((s + 1) * N_RING + r) as u32;
+                            let c = ((s + 1) * N_RING + r1) as u32;
+                            let d = (s * N_RING + r1) as u32;
+                            indices.extend_from_slice(&[a, b, c, a, c, d]);
+                        }
+                    }
+                    props.push(PropPrimitive {
+                        material_idx: mat_base + prim.material().index().unwrap_or(0),
+                        local_xform: Mat4::IDENTITY,
+                        rest_pos,
+                        rest_norm,
+                        indices,
+                        dyn_verts,
+                        gpu_verts: Vec::new(),
+                        is_strap: true,
+                    });
+                    continue;
+                }
                 let reader = prim.reader(|buf| Some(&buffers[buf.index()]));
                 let rest_pos: Vec<Vec3> = reader
                     .read_positions()
@@ -753,6 +1022,7 @@ impl VrmAvatar {
                     rest_norm,
                     indices,
                     dyn_verts,
+                    gpu_verts: Vec::new(),
                     is_strap,
                 });
             }
@@ -909,28 +1179,17 @@ impl VrmAvatar {
                 let tether_val;
                 if ax < 0.145 {
                     pin_val = 1.0;
-                    tether_val = 0.01;
-                } else if ax < 0.200 {
-                    if dy > -0.020 && dz < 0.065 {
-                        let t = ((0.200 - ax) / 0.055).clamp(0.0, 1.0);
-                        pin_val = 0.65 + 0.35 * (t * t * (3.0 - 2.0 * t));
-                        tether_val = 0.045 - 0.035 * t;
-                    } else {
-                        pin_val = 0.0;
-                        tether_val = 0.28;
-                    }
+                    tether_val = 0.012;
+                } else if dy > 0.018 && dz.abs() < 0.044 && rad < 0.088 {
+                    let tx = ((0.52 - ax) / 0.375).clamp(0.0, 1.0);
+                    let ty = ((dy - 0.018) / 0.042).clamp(0.0, 1.0);
+                    let tz = ((0.044 - dz.abs()) / 0.044).clamp(0.0, 1.0);
+                    let ridge_w = ty * tz;
+                    pin_val = ((0.18 + 0.34 * tx) * ridge_w).clamp(0.0, 0.52);
+                    tether_val = 0.045 + 0.075 * (1.0 - ridge_w);
                 } else {
-                    let ty = ((dy + 0.005) / 0.055).clamp(0.0, 1.0);
-                    let tz = ((0.075 - dz) / 0.065).clamp(0.0, 1.0);
-                    let top_w = if dy > -0.005 && dz < 0.075 && rad < 0.115 { ty * tz } else { 0.0 };
-                    if top_w > 0.02 {
-                        pin_val = (0.78 * top_w).clamp(0.0, 0.78);
-                        tether_val = 0.030 + (0.30 - 0.030) * (1.0 - top_w);
-                    } else {
-                        let bell_t = ((ax - 0.200) / 0.34).clamp(0.0, 1.0);
-                        pin_val = 0.0;
-                        tether_val = 0.36 + (0.50 - 0.36) * bell_t;
-                    }
+                    pin_val = 0.0;
+                    tether_val = 0.48;
                 }
                 pin[p] = pin_val;
                 max_tether[p] = tether_val;
@@ -1087,7 +1346,7 @@ impl VrmAvatar {
         self.node_r[idx] = (q_delta_local * self.node_r[idx]).normalize();
     }
 
-    fn get_keytar_spine_frame(&self) -> Mat4 {
+    pub fn get_keytar_spine_frame(&self) -> Mat4 {
         let Some(&sp_idx) = self.bone_idx.get("Spine") else {
             return Mat4::IDENTITY;
         };
@@ -1097,96 +1356,898 @@ impl VrmAvatar {
         Mat4::from_translation(sp_pose.w_axis.truncate()) * Mat4::from_mat3(kb)
     }
 
+    pub fn keytar_obb_defs(&self) -> [(Vec3, Vec3); 2] {
+        if self.using_forma_keytar {
+            [
+                (Vec3::new(0.052, -0.007, -0.172), Vec3::new(0.272, 0.114, 0.038)),
+                (Vec3::new(-0.416, -0.023, -0.178), Vec3::new(0.205, 0.056, 0.030)),
+            ]
+        } else {
+            [
+                (
+                    Vec3::new(0.053, -0.020, -0.236 + self.keytar_snug_z),
+                    Vec3::new(0.313, 0.136, 0.106),
+                ),
+                (
+                    Vec3::new(-0.469, 0.025, -0.240 + self.keytar_snug_z),
+                    Vec3::new(0.213, 0.093, 0.052),
+                ),
+            ]
+        }
+    }
+
+    pub fn get_keytar_current_frame_skel(&self) -> Mat4 {
+        let sp_frame = self.get_keytar_spine_frame();
+        if self.keytar_mode == KeytarMode::Hidden {
+            return sp_frame;
+        }
+        let u = {
+            let t = self.keytar_sling_t.clamp(0.0, 1.0);
+            t * t * (3.0 - 2.0 * t)
+        };
+        let kt_mode_m = if self.using_forma_keytar {
+            let arc = (u * std::f32::consts::PI).sin();
+            let offset = Vec3::new(
+                0.21 * arc,
+                0.020 * (1.0 - u) + 0.210 * (u * u) - 0.03 * arc,
+                -0.022 * (1.0 - u) + 0.055 * u - 0.02 * arc,
+            );
+            Mat4::from_translation(offset)
+                * Mat4::from_rotation_y(-u * std::f32::consts::PI)
+                * Mat4::from_rotation_z((-22.0 * u).to_radians())
+                * Mat4::from_rotation_x(self.strap_phys.swing_pitch)
+                * Mat4::from_rotation_z(self.strap_phys.swing_roll)
+        } else {
+            let arc = (u * std::f32::consts::PI).sin();
+            let offset = Vec3::new(0.16 * arc, -0.06 * u + 0.05 * arc, 0.06 * u);
+            Mat4::from_translation(offset)
+                * Mat4::from_rotation_y(-u * std::f32::consts::PI)
+                * Mat4::from_rotation_x(self.strap_phys.swing_pitch)
+                * Mat4::from_rotation_z(self.strap_phys.swing_roll)
+        };
+        sp_frame * kt_mode_m
+    }
+
+    pub fn keytar_tilted_frame_skel(&self) -> Option<Mat4> {
+        if self.keytar_mode == KeytarMode::Hidden || !self.bone_idx.contains_key("Spine") {
+            return None;
+        }
+        Some(self.get_keytar_current_frame_skel() * Mat4::from_rotation_z(-11.0_f32.to_radians()))
+    }
+
+    pub fn is_keytar_slinging(&self) -> bool {
+        self.keytar_mode != KeytarMode::Hidden
+            && ((self.strap_phys.s > 0.02 && self.strap_phys.s < 0.98)
+                || self.strap_phys.s_vel.abs() > 0.05
+                || self.strap_phys.l_grip > 0.10
+                || self.strap_phys.r_grip > 0.10)
+    }
+
+    fn solve_two_bone_arm_ik(&mut self, side: &str, target_skel: Vec3, pole_dir: Vec3, weight: f32) {
+        if weight <= 1e-3 {
+            return;
+        }
+        let u_key = format!("{side}UpperArm");
+        let l_key = format!("{side}LowerArm");
+        let h_key = format!("{side}Hand");
+        let (Some(&u_idx), Some(&l_idx), Some(&h_idx)) = (
+            self.bone_idx.get(&u_key),
+            self.bone_idx.get(&l_key),
+            self.bone_idx.get(&h_key),
+        ) else {
+            return;
+        };
+        let sh = self.global_pose[u_idx].w_axis.truncate();
+        let el = self.global_pose[l_idx].w_axis.truncate();
+        let ha = self.global_pose[h_idx].w_axis.truncate();
+        let l1 = (el - sh).length().max(0.05);
+        let l2 = (ha - el).length().max(0.05);
+
+        let to_tgt = target_skel - sh;
+        let dist_raw = to_tgt.length();
+        if dist_raw < 1e-4 {
+            return;
+        }
+        let max_d = (l1 + l2) * 0.985;
+        let min_d = (l1 - l2).abs().max(0.14);
+        let d = dist_raw.clamp(min_d, max_d);
+        let dir = to_tgt / dist_raw;
+
+        // Law of cosines for shoulder angle
+        let cos_a = ((l1 * l1 + d * d - l2 * l2) / (2.0 * l1 * d)).clamp(-1.0, 1.0);
+        let sin_a = (1.0 - cos_a * cos_a).max(0.0).sqrt();
+        let mut bend_dir = pole_dir - dir * pole_dir.dot(dir);
+        if bend_dir.length_squared() < 1e-6 {
+            bend_dir = Vec3::Z - dir * dir.z;
+        }
+        let bend_u = bend_dir.normalize_or(Vec3::Z);
+        let desired_el = sh + (dir * cos_a + bend_u * sin_a) * l1;
+        let desired_ha = sh + dir * d;
+
+        self.aim_bone_toward(&u_key, sh, el, desired_el, weight);
+        self.update_global_poses();
+        let el_now = self.global_pose[l_idx].w_axis.truncate();
+        let ha_now = self.global_pose[h_idx].w_axis.truncate();
+        self.aim_bone_toward(&l_key, el_now, ha_now, desired_ha, weight);
+        self.update_global_poses();
+    }
+
+    pub fn sample_base_strap_point_sp(&self, frac: f32) -> Vec3 {
+        let f = frac.clamp(0.0, 1.0);
+        let t = self.keytar_sling_t.clamp(0.0, 1.0);
+        let u = t * t * (3.0 - 2.0 * t);
+        let sp_frame = self.get_keytar_spine_frame();
+        let kt_cur_local = sp_frame.inverse() * self.get_keytar_current_frame_skel();
+
+        let pin_l = kt_cur_local.transform_point3(Vec3::new(-0.220, 0.040, -0.148));
+        let pin_r = kt_cur_local.transform_point3(Vec3::new(0.250, -0.050, -0.145));
+
+        let c_loop = Vec3::new(-0.018, 0.195, -0.004);
+        let e_up = Vec3::new(0.132, 0.162, 0.008);
+        let e_fwd = Vec3::new(0.012, -0.010, -0.162);
+
+        let phi0 = 0.78 * std::f32::consts::PI - u * std::f32::consts::PI;
+        let phi1 = 2.22 * std::f32::consts::PI - u * std::f32::consts::PI;
+        let phi = phi0 + f * (phi1 - phi0);
+        let mut p = c_loop + phi.cos() * e_up + phi.sin() * e_fwd;
+
+        if f < 0.20 {
+            let s = 1.0 - f / 0.20;
+            let w = s * s * (3.0 - 2.0 * s);
+            p = p.lerp(pin_l, w);
+        } else if f > 0.80 {
+            let s = (f - 0.80) / 0.20;
+            let w = s * s * (3.0 - 2.0 * s);
+            p = p.lerp(pin_r, w);
+        }
+
+        if t < 0.55 && f > 0.72 {
+            let w_bow = (1.0 - t / 0.55).clamp(0.0, 1.0)
+                * (((f - 0.72) / 0.28) * std::f32::consts::PI).sin().max(0.0);
+            p.z -= 0.040 * w_bow;
+        }
+
+        if f >= 0.10 && f <= 0.90 {
+            if p.y >= -0.12 && p.y <= 0.27 {
+                let dx = p.x;
+                let dz = p.z + 0.015;
+                let r_xz = (dx * dx + dz * dz).sqrt();
+                if r_xz < 0.134 {
+                    let dir = if r_xz > 1e-4 {
+                        Vec2::new(dx, dz) / r_xz
+                    } else {
+                        Vec2::new(0.0, -1.0)
+                    };
+                    p.x = dir.x * 0.134;
+                    p.z = -0.015 + dir.y * 0.134;
+                }
+            }
+            if p.x > 0.04 && p.z.abs() < 0.08 && p.y > 0.26 {
+                p.y = p.y.max(0.352);
+            }
+        }
+        p
+    }
+
+    fn hand_finger_pocket_skel(&self, side: &str) -> Option<(Vec3, Vec3)> {
+        let h_idx = *self.bone_idx.get(&format!("{side}Hand"))?;
+        let ha = self.global_pose[h_idx].w_axis.truncate();
+        let pocket = if let (Some(&i_idx), Some(&m_idx)) = (
+            self.bone_idx.get(&format!("{side}IndexProximal")),
+            self.bone_idx.get(&format!("{side}MiddleProximal")),
+        ) {
+            let mid = 0.5 * (self.global_pose[i_idx].w_axis.truncate() + self.global_pose[m_idx].w_axis.truncate());
+            mid + (mid - ha).normalize_or_zero() * 0.022
+        } else if let Some(&l_idx) = self.bone_idx.get(&format!("{side}LowerArm")) {
+            let el = self.global_pose[l_idx].w_axis.truncate();
+            ha + (ha - el).normalize_or_zero() * 0.048
+        } else {
+            ha
+        };
+        Some((ha, pocket))
+    }
+
+    fn solve_finger_pocket_to_strap_ik(
+        &mut self,
+        side: &str,
+        p_strap_skel: Vec3,
+        strap_tan_skel: Vec3,
+        sign: f32,
+        weight: f32,
+    ) {
+        if weight <= 1e-3 {
+            return;
+        }
+        let Some((ha_skel, pocket_skel)) = self.hand_finger_pocket_skel(side) else {
+            return;
+        };
+        let wrist_target_skel = p_strap_skel - (pocket_skel - ha_skel);
+        let pole = Vec3::new(sign * 0.55, -0.72, 0.42).normalize();
+        self.solve_two_bone_arm_ik(side, wrist_target_skel, pole, weight);
+
+        // Gently align finger-curl axis perpendicular to strap_tan_skel
+        if let (Some(&h_idx), Some(&i_idx)) = (
+            self.bone_idx.get(&format!("{side}Hand")),
+            self.bone_idx.get(&format!("{side}IndexProximal")),
+        ) {
+            let ha_now = self.global_pose[h_idx].w_axis.truncate();
+            let idx_now = self.global_pose[i_idx].w_axis.truncate();
+            let cur_dir = (idx_now - ha_now).normalize_or_zero();
+            let tangent = strap_tan_skel.normalize_or_zero();
+            if cur_dir.length_squared() > 0.5 && tangent.length_squared() > 0.5 {
+                let perp = (cur_dir - tangent * cur_dir.dot(tangent)).normalize_or_zero();
+                let tgt_dir = if perp.length_squared() > 0.25 {
+                    perp
+                } else {
+                    Vec3::new(-sign * 0.4, 0.0, -0.9).normalize()
+                };
+                self.aim_bone_toward(&format!("{side}Hand"), ha_now, idx_now, ha_now + tgt_dir * 0.08, (weight * 0.45).clamp(0.0, 0.45));
+                let rest_h = self.node_rest_r[h_idx];
+                let rel_h = (rest_h.inverse() * self.node_r[h_idx]).normalize();
+                let mut qh = rel_h;
+                if qh.w < 0.0 {
+                    qh = -qh;
+                }
+                let ang = 2.0 * qh.xyz().length().atan2(qh.w);
+                let max_h = 35.0_f32.to_radians();
+                if ang > max_h && ang > 1e-5 {
+                    self.node_r[h_idx] = (rest_h * Quat::from_axis_angle(qh.xyz().normalize(), max_h)).normalize();
+                }
+                self.update_global_poses();
+            }
+        }
+    }
+
+    pub fn sample_dynamic_strap_point_sp(&self, frac: f32) -> Vec3 {
+        let f = frac.clamp(0.0, 1.0);
+        let mut p = self.sample_base_strap_point_sp(f);
+        let pin_fade = (f / 0.08).clamp(0.0, 1.0).min(((1.0 - f) / 0.08).clamp(0.0, 1.0));
+
+        let w_l = if self.strap_phys.l_pinch_sp.length_squared() > 1e-5 {
+            (self.strap_phys.l_grip / 0.20).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let w_r = if self.strap_phys.r_pinch_sp.length_squared() > 1e-5 {
+            (self.strap_phys.r_grip / 0.20).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let dl = (self.strap_phys.l_pinch_sp - self.sample_base_strap_point_sp(self.strap_phys.l_grip_f))
+            .clamp_length_max(0.28);
+        let dr = (self.strap_phys.r_pinch_sp - self.sample_base_strap_point_sp(self.strap_phys.r_grip_f))
+            .clamp_length_max(0.28);
+        let bl = (-((f - self.strap_phys.l_grip_f) / 0.09).powi(2)).exp();
+        let br = (-((f - self.strap_phys.r_grip_f) / 0.09).powi(2)).exp();
+
+        if w_l > 0.05 && w_r > 0.05 {
+            let b_lr = (-((self.strap_phys.l_grip_f - self.strap_phys.r_grip_f) / 0.09).powi(2)).exp();
+            if b_lr < 0.92 {
+                let det = (1.0 - b_lr * b_lr).max(0.14);
+                let cl = ((dl * w_l - dr * w_r * b_lr) / det).clamp_length_max(0.30);
+                let cr = ((dr * w_r - dl * w_l * b_lr) / det).clamp_length_max(0.30);
+                p += (cl * bl + cr * br) * pin_fade;
+            } else {
+                let d_avg = (dl * w_l + dr * w_r) / (w_l + w_r);
+                let b_avg = (bl * w_l + br * w_r) / (w_l + w_r);
+                p += d_avg * (w_l.max(w_r) * b_avg * pin_fade);
+            }
+        } else if w_l > 0.05 {
+            p += dl * (w_l * bl * pin_fade);
+        } else if w_r > 0.05 {
+            p += dr * (w_r * br * pin_fade);
+        }
+
+        if f >= 0.10 && f <= 0.90 && p.y >= -0.12 && p.y <= 0.27 {
+            let dx = p.x;
+            let dz = p.z + 0.015;
+            let r_xz = (dx * dx + dz * dz).sqrt();
+            if r_xz < 0.132 {
+                let dir = if r_xz > 1e-4 {
+                    Vec2::new(dx, dz) / r_xz
+                } else {
+                    Vec2::new(0.0, -1.0)
+                };
+                p.x = dir.x * 0.132;
+                p.z = -0.015 + dir.y * 0.132;
+            }
+        }
+        p
+    }
+
+    pub fn refresh_strap_pinch_points(&mut self) {
+        if self.keytar_mode == KeytarMode::Hidden || !self.bone_idx.contains_key("Spine") {
+            return;
+        }
+        let sp_inv = self.get_keytar_spine_frame().inverse();
+        self.strap_phys.l_pinch_sp = self
+            .hand_finger_pocket_skel("Left")
+            .map(|(_, pocket)| sp_inv.transform_point3(pocket))
+            .unwrap_or(Vec3::ZERO);
+        self.strap_phys.r_pinch_sp = self
+            .hand_finger_pocket_skel("Right")
+            .map(|(_, pocket)| sp_inv.transform_point3(pocket))
+            .unwrap_or(Vec3::ZERO);
+    }
+
+    pub fn step_keytar_strap_physics(&mut self, dt: f32) -> bool {
+        if self.keytar_mode == KeytarMode::Hidden || dt <= 0.0 || !self.bone_idx.contains_key("Spine") {
+            return false;
+        }
+        let dt_c = dt.clamp(0.001, 0.05);
+        self.strap_phys.release_lock_t = (self.strap_phys.release_lock_t - dt_c).max(0.0);
+        let release_locked = self.strap_phys.release_lock_t > 0.0;
+        let sp_frame = self.get_keytar_spine_frame();
+        let sp_inv = sp_frame.inverse();
+
+        // 2-DOF damped pendulum inertia driven by Spine linear acceleration
+        let spine_pos = sp_frame.w_axis.truncate();
+        let spine_acc_sp = if let Some(prev_p) = self.strap_phys.prev_spine_pos {
+            let v_now = (spine_pos - prev_p) / dt_c;
+            let acc_w = (v_now - self.strap_phys.prev_spine_vel) / dt_c;
+            self.strap_phys.prev_spine_vel = v_now;
+            sp_inv.transform_vector3(acc_w)
+        } else {
+            self.strap_phys.prev_spine_vel = Vec3::ZERO;
+            Vec3::ZERO
+        };
+        self.strap_phys.prev_spine_pos = Some(spine_pos);
+
+        let omega = 4.2_f32;
+        let zeta = 0.55_f32;
+        let acc_p = -omega * omega * self.strap_phys.swing_pitch
+            - 2.0 * zeta * omega * self.strap_phys.swing_pitch_vel
+            + (spine_acc_sp.z * 0.14).clamp(-0.8, 0.8);
+        let acc_r = -omega * omega * self.strap_phys.swing_roll
+            - 2.0 * zeta * omega * self.strap_phys.swing_roll_vel
+            + (-spine_acc_sp.x * 0.14).clamp(-0.8, 0.8);
+        self.strap_phys.swing_pitch_vel += acc_p * dt_c;
+        self.strap_phys.swing_roll_vel += acc_r * dt_c;
+        let max_ang = 5.0_f32.to_radians();
+        self.strap_phys.swing_pitch = (self.strap_phys.swing_pitch + self.strap_phys.swing_pitch_vel * dt_c).clamp(-max_ang, max_ang);
+        self.strap_phys.swing_roll = (self.strap_phys.swing_roll + self.strap_phys.swing_roll_vel * dt_c).clamp(-max_ang, max_ang);
+
+        let sp_rot = Mat3::from_mat4(sp_frame);
+        let pocket_sp = |side: &str| -> Option<(Vec3, Vec3)> {
+            let (ha, pocket) = self.hand_finger_pocket_skel(side)?;
+            Some((sp_inv.transform_point3(pocket), sp_inv.transform_point3(ha)))
+        };
+
+        let l_pair = pocket_sp("Left");
+        let r_pair = pocket_sp("Right");
+        let l_raw_opt = l_pair.map(|x| x.0);
+        let r_raw_opt = r_pair.map(|x| x.0);
+
+        let mut f_pull = 0.0_f32;
+        let engage_alpha = 1.0 - (-18.0 * dt_c).exp();
+        let release_alpha = 1.0 - (-30.0 * dt_c).exp();
+
+        let eval_causal_hand = |pair_opt: Option<(Vec3, Vec3)>, is_left: bool| -> (f32, f32, f32, Vec3, bool) {
+            let prev_opt = if is_left {
+                self.strap_phys.prev_l_palm_sp
+            } else {
+                self.strap_phys.prev_r_palm_sp
+            };
+            let cur_grip = if is_left {
+                self.strap_phys.l_grip
+            } else {
+                self.strap_phys.r_grip
+            };
+            let Some((pocket, wrist)) = pair_opt else {
+                return (cur_grip * (1.0 - release_alpha), 0.0, 0.5, Vec3::ZERO, false);
+            };
+            let mut best_d2 = 1e9_f32;
+            let mut best_f = 0.5_f32;
+            let mut found = false;
+            for k in 3..34 {
+                let f = (k as f32) / 36.0;
+                let p = self.sample_base_strap_point_sp(f);
+                let zone_ok = if is_left {
+                    p.z <= -0.045 && p.x <= 0.02
+                } else {
+                    p.z <= -0.045 && p.x >= -0.02
+                };
+                if zone_ok {
+                    let d2 = p.distance_squared(pocket).min(p.distance_squared(wrist));
+                    if d2 < best_d2 {
+                        best_d2 = d2;
+                        best_f = f;
+                        found = true;
+                    }
+                }
+            }
+            let d_raw = best_d2.sqrt();
+            let mut p_on_strap = self.sample_base_strap_point_sp(best_f);
+            let reach_thresh = if cur_grip > 0.30 { 0.27 } else { 0.165 };
+            let mut g_tgt = if !release_locked
+                && found
+                && d_raw < reach_thresh
+                && pocket.z < -0.02
+                && pocket.y > 0.04
+                && pocket.x > -0.22
+                && pocket.x < 0.215
+            {
+                ((reach_thresh - d_raw) / 0.055).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            if cur_grip <= 0.30 || d_raw > 0.20 {
+                if let Some(prev_p) = prev_opt {
+                    let radial = (pocket - p_on_strap).normalize_or(Vec3::NEG_Z);
+                    let v_sep = radial.dot(pocket - prev_p) / dt_c;
+                    if v_sep > 0.10 {
+                        g_tgt *= 1.0 - ((v_sep - 0.10) / 0.12).clamp(0.0, 1.0);
+                    }
+                }
+            }
+            let rel_a = if release_locked || !found || d_raw > reach_thresh {
+                1.0 - (-26.0 * dt_c).exp()
+            } else {
+                release_alpha
+            };
+            let alpha = if g_tgt < cur_grip { rel_a } else { engage_alpha };
+            let new_grip = cur_grip + (g_tgt - cur_grip) * alpha;
+
+            let t_hat = if p_on_strap.x < 0.05 {
+                Vec3::new(0.45, 0.88, 0.05).normalize()
+            } else {
+                Vec3::new(-0.34, 0.90, 0.27).normalize()
+            };
+            let pull_contrib = if new_grip > 0.20 {
+                if let Some(prev_p) = prev_opt {
+                    let v_tan = (pocket - prev_p).dot(t_hat) / dt_c;
+                    let active_pull = (v_tan.abs() / 0.015).clamp(0.0, 1.0);
+                    let s_vel_tgt = (v_tan / 0.011).clamp(-1.15, 1.15);
+                    new_grip * active_pull * 38.0 * (s_vel_tgt - self.strap_phys.s_vel)
+                } else {
+                    0.0
+                }
+            } else {
+                0.0
+            };
+            if self.strap_phys.s > 0.50 {
+                p_on_strap.y = p_on_strap.y.min(0.30);
+            }
+            (new_grip, pull_contrib, best_f, p_on_strap, found && g_tgt > 0.05)
+        };
+
+        let (lg_new, l_pull, l_best_f, l_p_strap, l_active) = eval_causal_hand(l_pair, true);
+        let (rg_new, r_pull, r_best_f, r_p_strap, r_active) = eval_causal_hand(r_pair, false);
+        self.strap_phys.l_grip = lg_new;
+        self.strap_phys.r_grip = rg_new;
+        self.strap_phys.l_contact_w = lg_new;
+        self.strap_phys.r_contact_w = rg_new;
+        if l_active {
+            self.strap_phys.l_grip_f = l_best_f.clamp(0.085, 0.915);
+            self.strap_phys.l_target_sp = l_p_strap;
+        } else {
+            self.strap_phys.l_target_sp = Vec3::ZERO;
+        }
+        if r_active {
+            self.strap_phys.r_grip_f = r_best_f.clamp(0.085, 0.915);
+            self.strap_phys.r_target_sp = r_p_strap;
+        } else {
+            self.strap_phys.r_target_sp = Vec3::ZERO;
+        }
+        if lg_new > 0.05 && rg_new > 0.05 && (self.strap_phys.l_grip_f - self.strap_phys.r_grip_f).abs() < 0.09 {
+            let mid = 0.5 * (self.strap_phys.l_grip_f + self.strap_phys.r_grip_f);
+            if self.strap_phys.l_grip_f <= self.strap_phys.r_grip_f {
+                self.strap_phys.l_grip_f = (mid - 0.045).clamp(0.085, 0.825);
+                self.strap_phys.r_grip_f = (self.strap_phys.l_grip_f + 0.09).clamp(0.175, 0.915);
+            } else {
+                self.strap_phys.r_grip_f = (mid - 0.045).clamp(0.085, 0.825);
+                self.strap_phys.l_grip_f = (self.strap_phys.r_grip_f + 0.09).clamp(0.175, 0.915);
+            }
+        }
+        self.strap_phys.prev_l_palm_sp = l_raw_opt;
+        self.strap_phys.prev_r_palm_sp = r_raw_opt;
+        f_pull += l_pull + r_pull;
+
+        // Finger-Pocket-to-Strap Contact IK + deep 5-finger wrap
+        let mut any_wrap = false;
+        let l_tgt_ik = self.strap_phys.l_target_sp;
+        let r_tgt_ik = self.strap_phys.r_target_sp;
+        let l_gf_ik = self.strap_phys.l_grip_f;
+        let r_gf_ik = self.strap_phys.r_grip_f;
+        for (side, w_g, best_f, p_strap, sign) in [
+            ("Left", lg_new, l_gf_ik, l_tgt_ik, -1.0_f32),
+            ("Right", rg_new, r_gf_ik, r_tgt_ik, 1.0_f32),
+        ] {
+            if w_g > 0.10 && p_strap.length_squared() > 1e-5 {
+                let p_prev = self.sample_base_strap_point_sp((best_f - 0.04).max(0.0));
+                let p_next = self.sample_base_strap_point_sp((best_f + 0.04).min(1.0));
+                let tan_skel = sp_rot * (p_next - p_prev).normalize_or(Vec3::X);
+                let ik_w = (w_g * 0.85).clamp(0.0, 0.85);
+                self.solve_finger_pocket_to_strap_ik(side, sp_frame.transform_point3(p_strap), tan_skel, sign, ik_w);
+            }
+            if w_g <= 0.04 {
+                continue;
+            }
+            any_wrap = true;
+            let sign_z = if side == "Left" { 1.0_f32 } else { -1.0_f32 };
+            let curl_deg = 28.0 + 48.0 * w_g;
+            for finger in ["Index", "Middle", "Ring", "Little"] {
+                let f_scale = if finger == "Index" { 0.92 } else if finger == "Little" { 1.12 } else { 1.0 };
+                for seg in ["Proximal", "Intermediate", "Distal"] {
+                    let bkey = format!("{side}{finger}{seg}");
+                    self.set_skel_rot(&bkey, Quat::from_rotation_z((sign_z * curl_deg * f_scale).to_radians()));
+                }
+            }
+            self.set_skel_rot(
+                &format!("{side}ThumbProximal"),
+                Quat::from_rotation_y((-sign_z * (22.0 + 32.0 * w_g)).to_radians()),
+            );
+            self.set_skel_rot(
+                &format!("{side}ThumbDistal"),
+                Quat::from_rotation_y((-sign_z * (20.0 + 30.0 * w_g)).to_radians()),
+            );
+        }
+        if any_wrap {
+            self.update_global_poses();
+            self.refresh_strap_pinch_points();
+        }
+
+        let s_prev = self.strap_phys.s;
+        let s = self.strap_phys.s;
+        if (lg_new + rg_new) < 0.12 && (s < 0.10 || s > 0.90) && self.strap_phys.s_vel.abs() < 0.05 {
+            self.strap_phys.s_vel = 0.0;
+        } else {
+            let f_contour = -0.35 * (2.0 * std::f32::consts::PI * s).sin();
+            let f_damp = -1.65 * self.strap_phys.s_vel;
+            let s_vel_prev = self.strap_phys.s_vel;
+            self.strap_phys.s_vel = (self.strap_phys.s_vel + (f_pull + f_contour + f_damp) * dt_c).clamp(-1.15, 1.15);
+            self.strap_phys.s = (self.strap_phys.s + self.strap_phys.s_vel * dt_c).clamp(0.0, 1.0);
+            if (self.strap_phys.s >= 1.0 && self.strap_phys.s_vel > 0.0)
+                || (self.strap_phys.s <= 0.0 && self.strap_phys.s_vel < 0.0)
+            {
+                self.strap_phys.s_vel = 0.0;
+            }
+            let s_acc = (self.strap_phys.s_vel - s_vel_prev) / dt_c;
+            self.strap_phys.swing_roll_vel += (-s_acc * 0.08).clamp(-0.6, 0.6) * dt_c;
+        }
+        if (s_prev < 0.96 && self.strap_phys.s >= 0.96) || (s_prev > 0.04 && self.strap_phys.s <= 0.04) {
+            self.strap_phys.release_lock_t = 2.85;
+        }
+
+        self.keytar_sling_t = self.strap_phys.s;
+        self.keytar_sling_target = self.strap_phys.s;
+        self.keytar_mode = if self.strap_phys.s > 0.5 {
+            KeytarMode::Back
+        } else {
+            KeytarMode::Front
+        };
+        self.is_keytar_slinging()
+    }
+
+    pub fn enforce_post_smooth_strap_grip(&mut self) {
+        if self.keytar_mode == KeytarMode::Hidden
+            || !self.bone_idx.contains_key("Spine")
+            || self.strap_phys.release_lock_t > 0.0
+        {
+            return;
+        }
+        let thresh = if self.is_keytar_slinging() { 0.22 } else { 0.45 };
+        let l_eff = if self.strap_phys.l_grip > thresh { self.strap_phys.l_grip } else { 0.0 };
+        let r_eff = if self.strap_phys.r_grip > thresh { self.strap_phys.r_grip } else { 0.0 };
+        if l_eff <= thresh && r_eff <= thresh {
+            return;
+        }
+
+        let sp_frame = self.get_keytar_spine_frame();
+        let sp_inv = sp_frame.inverse();
+        let sp_rot = Mat3::from_mat4(sp_frame);
+        let kt_pair = self.keytar_tilted_frame_skel().map(|kt| {
+            let kt_loc = sp_inv * kt;
+            (kt_loc, kt_loc.inverse(), self.keytar_obb_defs())
+        });
+        let mut touched = false;
+        for (side, eff_w, grip_f, raw_tgt_sp, sign) in [
+            ("Left", l_eff, self.strap_phys.l_grip_f, self.strap_phys.l_target_sp, -1.0_f32),
+            ("Right", r_eff, self.strap_phys.r_grip_f, self.strap_phys.r_target_sp, 1.0_f32),
+        ] {
+            if eff_w > thresh && raw_tgt_sp.length_squared() > 1e-5 {
+                let mut target_sp = raw_tgt_sp;
+                if let Some((kt_loc, kt_inv, obbs)) = kt_pair {
+                    let pk = kt_inv.transform_point3(target_sp);
+                    let pk_out = push_out_of_keytar_pair(pk, obbs, 0.044, true);
+                    if pk_out != pk {
+                        target_sp = kt_loc.transform_point3(pk_out);
+                    }
+                }
+                target_sp.z = target_sp.z.min(-0.11);
+                if side == "Left" {
+                    target_sp.x = target_sp.x.min(-0.055);
+                } else {
+                    target_sp.x = target_sp.x.max(0.055);
+                }
+                if target_sp.y >= -0.14 && target_sp.y <= 0.28 {
+                    let dz = target_sp.z + 0.015;
+                    let r_xz = (target_sp.x * target_sp.x + dz * dz).sqrt();
+                    if r_xz < 0.148 {
+                        let dir = if r_xz > 1e-4 {
+                            Vec2::new(target_sp.x, dz) / r_xz
+                        } else {
+                            Vec2::new(0.0, -1.0)
+                        };
+                        target_sp.x = dir.x * 0.148;
+                        target_sp.z = -0.015 + dir.y * 0.148;
+                    }
+                }
+                let p_prev = self.sample_base_strap_point_sp((grip_f - 0.04).max(0.0));
+                let p_next = self.sample_base_strap_point_sp((grip_f + 0.04).min(1.0));
+                let tan_skel = sp_rot * (p_next - p_prev).normalize_or(Vec3::X);
+                let prev_pen = self.measure_arm_keytar_bone_penetration();
+                let u_idx = self.bone_idx.get(&format!("{side}UpperArm")).copied();
+                let l_idx = self.bone_idx.get(&format!("{side}LowerArm")).copied();
+                let h_idx = self.bone_idx.get(&format!("{side}Hand")).copied();
+                let prev_u = u_idx.map(|i| self.node_r[i]);
+                let prev_l = l_idx.map(|i| self.node_r[i]);
+                let prev_h = h_idx.map(|i| self.node_r[i]);
+                self.solve_finger_pocket_to_strap_ik(
+                    side,
+                    sp_frame.transform_point3(target_sp),
+                    tan_skel,
+                    sign,
+                    (eff_w * 0.90).clamp(0.0, 0.90),
+                );
+                if self.measure_arm_keytar_bone_penetration() > prev_pen + 0.0002 {
+                    if let (Some(i), Some(q)) = (u_idx, prev_u) { self.node_r[i] = q; }
+                    if let (Some(i), Some(q)) = (l_idx, prev_l) { self.node_r[i] = q; }
+                    if let (Some(i), Some(q)) = (h_idx, prev_h) { self.node_r[i] = q; }
+                    self.update_global_poses();
+                } else {
+                    touched = true;
+                }
+            }
+        }
+
+        if touched {
+            const ARM_BONES: [&str; 6] = [
+                "LeftUpperArm",
+                "LeftLowerArm",
+                "LeftHand",
+                "RightUpperArm",
+                "RightLowerArm",
+                "RightHand",
+            ];
+            if self.has_prev_arm {
+                let max_post_ang = 2.6_f32.to_radians();
+                for (k, &bname) in ARM_BONES.iter().enumerate() {
+                    if let Some(&idx) = self.bone_idx.get(bname) {
+                        let prev_f = self.prev_frame_arm_r[k].normalize();
+                        let mut cur = self.node_r[idx].normalize();
+                        if prev_f.dot(cur) < 0.0 {
+                            cur = -cur;
+                        }
+                        let ang = prev_f.angle_between(cur);
+                        let capped = if ang > max_post_ang && ang > 1e-5 {
+                            prev_f.slerp(cur, (max_post_ang / ang).clamp(0.0, 1.0)).normalize()
+                        } else {
+                            cur
+                        };
+                        self.node_r[idx] = capped;
+                        self.prev_arm_r[k] = capped;
+                    }
+                }
+            }
+            self.update_global_poses();
+            self.resolve_arm_arm_self_collision(8);
+            if self.has_prev_arm {
+                for (k, &bname) in ARM_BONES.iter().enumerate() {
+                    if let Some(&idx) = self.bone_idx.get(bname) {
+                        self.prev_arm_r[k] = self.node_r[idx].normalize();
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn clamp_arm_anatomical_limits(&mut self) {
+        let max_twist = 55.0_f32.to_radians();
+        let max_swing = 112.0_f32.to_radians();
+        let max_wrist = 42.0_f32.to_radians();
+
+        for (side, sign) in [("Left", -1.0_f32), ("Right", 1.0_f32)] {
+            if let Some(&u_idx) = self.bone_idx.get(&format!("{side}UpperArm")) {
+                let rest = self.node_rest_r[u_idx];
+                let mut q_rel = (rest.inverse() * self.node_r[u_idx]).normalize();
+                if q_rel.w < 0.0 {
+                    q_rel = -q_rel;
+                }
+                let mut q_twist = Quat::from_xyzw(q_rel.x, 0.0, 0.0, q_rel.w).normalize();
+                if q_twist.w < 0.0 {
+                    q_twist = -q_twist;
+                }
+                let q_swing = (q_rel * q_twist.inverse()).normalize();
+                let twist_ang = (2.0 * q_twist.x.atan2(q_twist.w)).clamp(-max_twist, max_twist);
+                let q_twist_c = Quat::from_rotation_x(twist_ang);
+
+                let mut q_sw = q_swing;
+                if q_sw.w < 0.0 {
+                    q_sw = -q_sw;
+                }
+                let sw_ang = 2.0 * q_sw.xyz().length().atan2(q_sw.w);
+                let q_sw_c = if sw_ang > max_swing && sw_ang > 1e-5 {
+                    Quat::from_axis_angle(q_sw.xyz().normalize(), max_swing)
+                } else {
+                    q_sw
+                };
+                self.node_r[u_idx] = (rest * q_sw_c * q_twist_c).normalize();
+            }
+
+            if let Some(&l_idx) = self.bone_idx.get(&format!("{side}LowerArm")) {
+                let rest = self.node_rest_r[l_idx];
+                let mut q_rel = (rest.inverse() * self.node_r[l_idx]).normalize();
+                if q_rel.w < 0.0 {
+                    q_rel = -q_rel;
+                }
+                let (mut ey, mut ex, mut ez) = q_rel.to_euler(glam::EulerRot::YXZ);
+                if sign < 0.0 {
+                    ey = ey.clamp(-128.0_f32.to_radians(), 5.0_f32.to_radians());
+                } else {
+                    ey = ey.clamp(-5.0_f32.to_radians(), 128.0_f32.to_radians());
+                }
+                ex = ex.clamp(-55.0_f32.to_radians(), 55.0_f32.to_radians());
+                ez = ez.clamp(-12.0_f32.to_radians(), 12.0_f32.to_radians());
+                let q_clamped = Quat::from_euler(glam::EulerRot::YXZ, ey, ex, ez).normalize();
+                self.node_r[l_idx] = (rest * q_clamped).normalize();
+            }
+
+            if let Some(&h_idx) = self.bone_idx.get(&format!("{side}Hand")) {
+                let rest = self.node_rest_r[h_idx];
+                let mut q_rel = (rest.inverse() * self.node_r[h_idx]).normalize();
+                if q_rel.w < 0.0 {
+                    q_rel = -q_rel;
+                }
+                let ang = 2.0 * q_rel.xyz().length().atan2(q_rel.w);
+                if ang > max_wrist && ang > 1e-5 {
+                    let q_c = Quat::from_axis_angle(q_rel.xyz().normalize(), max_wrist);
+                    self.node_r[h_idx] = (rest * q_c).normalize();
+                }
+            }
+        }
+        self.update_global_poses();
+    }
+
+    #[allow(dead_code)]
+    pub fn reset_arm_smoother(&mut self) {
+        self.has_prev_arm = false;
+    }
+
+    pub fn smooth_arm_post_solve(&mut self, dt: f32) {
+        const ARM_BONES: [&str; 6] = [
+            "LeftUpperArm",
+            "LeftLowerArm",
+            "LeftHand",
+            "RightUpperArm",
+            "RightLowerArm",
+            "RightHand",
+        ];
+        if !self.has_prev_arm || dt <= 0.0 {
+            for (k, &bname) in ARM_BONES.iter().enumerate() {
+                if let Some(&idx) = self.bone_idx.get(bname) {
+                    self.prev_arm_r[k] = self.node_r[idx];
+                    self.prev_frame_arm_r[k] = self.node_r[idx];
+                }
+            }
+            self.has_prev_arm = true;
+            return;
+        }
+        self.prev_frame_arm_r = self.prev_arm_r;
+        let dt_c = dt.clamp(0.001, 0.05);
+        let damp = 1.0 - (-10.0 * dt_c).exp();
+        let max_step = 2.1 * dt_c;
+        for (k, &bname) in ARM_BONES.iter().enumerate() {
+            let Some(&idx) = self.bone_idx.get(bname) else {
+                continue;
+            };
+            let prev = self.prev_arm_r[k].normalize();
+            let mut tgt = self.node_r[idx].normalize();
+            if prev.dot(tgt) < 0.0 {
+                tgt = -tgt;
+            }
+            let ang = prev.angle_between(tgt);
+            let filtered = if ang < 1e-5 {
+                tgt
+            } else {
+                let t = if ang > max_step {
+                    damp.min(max_step / ang)
+                } else {
+                    damp
+                };
+                prev.slerp(tgt, t.clamp(0.0, 1.0)).normalize()
+            };
+            self.node_r[idx] = filtered;
+            self.prev_arm_r[k] = filtered;
+        }
+        self.update_global_poses();
+        self.resolve_arm_arm_self_collision(4);
+        for (k, &bname) in ARM_BONES.iter().enumerate() {
+            if let Some(&idx) = self.bone_idx.get(bname) {
+                self.prev_arm_r[k] = self.node_r[idx].normalize();
+            }
+        }
+    }
+
     fn push_point_out_of_keytar_obb(
-        p_sp: Vec3,
-        sh_sp: Vec3,
+        p_kt: Vec3,
+        p_sp_orig: Vec3,
+        sh_sp_orig: Vec3,
+        kt_cur_local: Mat4,
         max_reach: f32,
         side: &str,
-        radius: f32,
+        kt_radius: f32,
+        raw_radius: f32,
         center_k: Vec3,
         half_k: Vec3,
         is_neck: bool,
     ) -> (bool, Vec3, f32) {
         let r_tilt = Mat3::from_rotation_z(-11.0_f32.to_radians());
-        let p_k = r_tilt.transpose() * p_sp;
-        let he = half_k + Vec3::splat(radius);
+        let p_k = r_tilt.transpose() * p_kt;
+        let he = half_k + Vec3::splat(kt_radius);
         let d = p_k - center_k;
         if d.x.abs() >= he.x || d.y.abs() >= he.y || d.z.abs() >= he.z {
-            return (false, p_sp, 0.0);
+            return (false, p_kt, 0.0);
         }
+
+        let side_face = if !is_neck {
+            ((center_k.x + he.x) - p_k.x, Vec3::new(center_k.x + he.x, p_k.y, p_k.z))
+        } else {
+            (p_k.x - (center_k.x - he.x), Vec3::new(center_k.x - he.x, p_k.y, p_k.z))
+        };
+        let candidates = [
+            (p_k.z - (center_k.z - he.z), Vec3::new(p_k.x, p_k.y, center_k.z - he.z)),
+            ((center_k.z + he.z) - p_k.z, Vec3::new(p_k.x, p_k.y, center_k.z + he.z)),
+            ((center_k.y + he.y) - p_k.y, Vec3::new(p_k.x, center_k.y + he.y, p_k.z)),
+            (p_k.y - (center_k.y - he.y), Vec3::new(p_k.x, center_k.y - he.y, p_k.z)),
+            side_face,
+        ];
 
         let mut best_cost = 1e9_f32;
         let mut best_k = p_k;
         let mut best_pen = 0.0_f32;
-        let reach_lim = max_reach * 0.985;
 
-        if p_k.z > (center_k.z + he.z * 0.35) && p_k.x.abs() > 0.135 {
-            let p_back = Vec3::new(p_k.x, p_k.y, center_k.z + he.z);
-            let pen_back = (center_k.z + he.z) - p_k.z;
-            if pen_back < best_cost {
-                best_cost = pen_back;
-                best_k = p_back;
-                best_pen = pen_back;
+        for (pen, cand_k) in candidates {
+            let cand_sp = kt_cur_local.transform_point3(r_tilt * cand_k);
+            let mut cost = pen;
+            let over_reach = ((cand_sp - sh_sp_orig).length() - max_reach * 1.06).max(0.0);
+            cost += over_reach * 2.5;
+            let v_orig = (p_sp_orig - sh_sp_orig).normalize_or_zero();
+            let v_cand = (cand_sp - sh_sp_orig).normalize_or_zero();
+            if v_orig.length_squared() > 0.5 && v_cand.length_squared() > 0.5 {
+                let cos_rot = v_orig.dot(v_cand).clamp(-1.0, 1.0);
+                cost += (1.0 - cos_rot) * 0.18;
             }
-        }
-
-        let p_front = Vec3::new(p_k.x, p_k.y, center_k.z - he.z);
-        if (r_tilt * p_front - sh_sp).length() <= reach_lim {
-            let pen_front = p_k.z - (center_k.z - he.z);
-            let cost_front = pen_front * 0.85;
-            if cost_front < best_cost {
-                best_cost = cost_front;
-                best_k = p_front;
-                best_pen = pen_front;
-            }
-        }
-
-        let p_up = Vec3::new(p_k.x, center_k.y + he.y, p_k.z);
-        let pen_up = (center_k.y + he.y) - p_k.y;
-        if (r_tilt * p_up - sh_sp).length() <= reach_lim && pen_up < best_cost {
-            best_cost = pen_up;
-            best_k = p_up;
-            best_pen = pen_up;
-        }
-
-        if p_k.y < center_k.y - 0.03 {
-            let p_down = Vec3::new(p_k.x, center_k.y - he.y, p_k.z);
-            if (r_tilt * p_down - sh_sp).length() <= reach_lim {
-                let pen_down = p_k.y - (center_k.y - he.y);
-                let cost_down = pen_down * 1.05;
-                if cost_down < best_cost {
-                    best_cost = cost_down;
-                    best_k = p_down;
-                    best_pen = pen_down;
+            if cand_sp.y >= -0.14 && cand_sp.y <= 0.26 {
+                let r_tor = Vec2::new(cand_sp.x, cand_sp.z + 0.015).length();
+                let min_tor = 0.096 + raw_radius;
+                if r_tor < min_tor {
+                    cost += (min_tor - r_tor) * 3.5;
                 }
             }
-        }
-
-        if !is_neck && side == "Right" && p_k.x > 0.10 {
-            let p_side = Vec3::new(center_k.x + he.x, p_k.y, p_k.z);
-            if (r_tilt * p_side - sh_sp).length() <= reach_lim {
-                let pen_side = he.x - d.x.abs();
-                if pen_side < best_cost {
-                    best_cost = pen_side;
-                    best_k = p_side;
-                    best_pen = pen_side;
-                }
+            if cand_sp.z > 0.07 {
+                cost += (cand_sp.z - 0.07) * 3.5;
             }
-        } else if is_neck && side == "Left" && p_k.x < -0.52 {
-            let p_side_l = Vec3::new(center_k.x - he.x, p_k.y, p_k.z);
-            if (r_tilt * p_side_l - sh_sp).length() <= reach_lim {
-                let pen_side_l = he.x - d.x.abs();
-                if pen_side_l < best_cost {
-                    best_cost = pen_side_l;
-                    best_k = p_side_l;
-                    best_pen = pen_side_l;
-                }
+            if cand_sp.z > 0.13 {
+                cost += (cand_sp.z - 0.13) * 8.0;
             }
-        }
-
-        if best_cost >= 1e8 {
-            best_k = p_up;
-            best_pen = pen_up;
+            if cand_sp.z < 0.02 {
+                cost *= 0.90;
+            }
+            if (side == "Right" && cand_sp.x > 0.08) || (side == "Left" && cand_sp.x < -0.08) {
+                cost *= 0.94;
+            }
+            if cand_sp.y > sh_sp_orig.y + 0.06 && p_sp_orig.y < sh_sp_orig.y + 0.02 {
+                cost += (cand_sp.y - sh_sp_orig.y) * 1.5;
+            }
+            if cand_sp.y < p_sp_orig.y {
+                cost *= 0.92;
+            }
+            if cost < best_cost {
+                best_cost = cost;
+                best_k = cand_k;
+                best_pen = pen;
+            }
         }
 
         (true, r_tilt * best_k, best_pen)
@@ -1204,60 +2265,85 @@ impl VrmAvatar {
         let mut hit = false;
         let mut max_pen = 0.0_f32;
 
-        if cur_sp.y >= -0.14 && cur_sp.y <= 0.26 {
+        if cur_sp.y >= -0.22 && cur_sp.y <= 0.28 {
+            let fade_lo = ((cur_sp.y + 0.22) / 0.08).clamp(0.0, 1.0);
+            let fade_hi = ((0.28 - cur_sp.y) / 0.04).clamp(0.0, 1.0);
+            let f_raw = fade_lo.min(fade_hi);
+            let fade = f_raw * f_raw * (3.0 - 2.0 * f_raw);
             let cz = -0.015_f32;
             let dx = cur_sp.x;
             let dz = cur_sp.z - cz;
             let dist_xz = (dx * dx + dz * dz).sqrt();
-            let r_torso = 0.096 + radius;
+            let r_torso = (0.096 + radius) * fade;
             if dist_xz < r_torso {
                 max_pen = max_pen.max(r_torso - dist_xz);
                 hit = true;
-                let dir_xz = if dx.abs() < 0.04 || dist_xz < 1e-4 {
-                    let out_x = if side == "Left" { -1.0 } else { 1.0 };
-                    Vec2::new(out_x * 0.85, -0.52).normalize()
-                } else {
-                    Vec2::new(dx, dz).normalize()
-                };
+                let out_x = if side == "Left" { -1.0_f32 } else { 1.0_f32 };
+                let side_x = dx * out_x;
+                let eff_x = out_x * side_x.max(0.055);
+                let eff_z = dz.min(0.030);
+                let dir_xz = Vec2::new(eff_x, eff_z).normalize();
                 cur_sp.x = dir_xz.x * r_torso;
                 cur_sp.z = cz + dir_xz.y * r_torso;
             }
         }
 
-        if self.keytar_mode == KeytarMode::Front {
-            let kt_rad = if self.using_forma_keytar { radius + 0.012 } else { radius };
-            let b_c = if self.using_forma_keytar {
-                Vec3::new(0.050, -0.015, -0.176)
-            } else {
-                Vec3::new(0.053, -0.020, -0.236 + self.keytar_snug_z)
-            };
-            let b_h = if self.using_forma_keytar {
-                Vec3::new(0.275, 0.114, 0.034)
-            } else {
-                Vec3::new(0.305, 0.128, 0.098)
-            };
-            let (h1, pos1, pen1) = Self::push_point_out_of_keytar_obb(cur_sp, sh_sp, max_reach, side, kt_rad, b_c, b_h, false);
-            if h1 {
+        // Arm vs continuous Neck -> HeadTop capsule self-collision in Spine-local space
+        if let (Some(&nk_idx), Some(&hd_idx)) = (self.bone_idx.get("Neck"), self.bone_idx.get("Head")) {
+            let sp_inv = self.get_keytar_spine_frame().inverse();
+            let nk_sp = sp_inv.transform_point3(self.global_pose[nk_idx].w_axis.truncate());
+            let hd_top_sp = sp_inv.transform_point3(
+                self.global_pose[hd_idx].w_axis.truncate() + Vec3::new(0.0, 0.125, -0.005),
+            );
+            let ab = hd_top_sp - nk_sp;
+            let l2 = ab.length_squared();
+            let t_seg = if l2 > 1e-8 { ((cur_sp - nk_sp).dot(ab) / l2).clamp(0.0, 1.0) } else { 0.0 };
+            let cap_pt = nk_sp + ab * t_seg;
+            let r_cap = (0.062 + 0.044 * t_seg) + radius;
+            let dc = cur_sp - cap_pt;
+            let dist_c = dc.length();
+            if dist_c < r_cap {
+                max_pen = max_pen.max(r_cap - dist_c);
                 hit = true;
-                cur_sp = pos1;
+                let dir_c = if dist_c > 1e-4 {
+                    dc / dist_c
+                } else {
+                    Vec3::new(if side == "Left" { -1.0 } else { 1.0 }, -0.2, -0.5).normalize()
+                };
+                cur_sp = cap_pt + dir_c * r_cap;
+            }
+        }
+
+        if self.keytar_mode != KeytarMode::Hidden {
+            let kt_extra = 0.038_f32;
+            let kt_rad = if self.using_forma_keytar { radius + kt_extra + 0.016 } else { radius };
+            let [(b_c, b_h), (n_c, n_h)] = self.keytar_obb_defs();
+            let sp_frame = self.get_keytar_spine_frame();
+            let kt_cur_local = sp_frame.inverse() * self.get_keytar_current_frame_skel();
+            let kt_cur_inv = kt_cur_local.inverse();
+            let mut cur_kt = kt_cur_inv.transform_point3(cur_sp);
+            let mut cur_sp_mid = cur_sp;
+            let mut hit_kt = false;
+            let (h1, pos1, pen1) = Self::push_point_out_of_keytar_obb(
+                cur_kt, cur_sp_mid, sh_sp, kt_cur_local, max_reach, side, kt_rad, radius, b_c, b_h, false,
+            );
+            if h1 {
+                hit_kt = true;
+                cur_kt = pos1;
+                cur_sp_mid = kt_cur_local.transform_point3(cur_kt);
                 max_pen = max_pen.max(pen1);
             }
-
-            let n_c = if self.using_forma_keytar {
-                Vec3::new(-0.405, 0.002, -0.175)
-            } else {
-                Vec3::new(-0.469, 0.025, -0.240 + self.keytar_snug_z)
-            };
-            let n_h = if self.using_forma_keytar {
-                Vec3::new(0.220, 0.042, 0.026)
-            } else {
-                Vec3::new(0.205, 0.085, 0.044)
-            };
-            let (h2, pos2, pen2) = Self::push_point_out_of_keytar_obb(cur_sp, sh_sp, max_reach, side, kt_rad, n_c, n_h, true);
+            let (h2, pos2, pen2) = Self::push_point_out_of_keytar_obb(
+                cur_kt, cur_sp_mid, sh_sp, kt_cur_local, max_reach, side, kt_rad, radius, n_c, n_h, true,
+            );
             if h2 {
-                hit = true;
-                cur_sp = pos2;
+                hit_kt = true;
+                cur_kt = pos2;
                 max_pen = max_pen.max(pen2);
+            }
+            if hit_kt {
+                hit = true;
+                cur_sp = kt_cur_local.transform_point3(cur_kt);
             }
         }
         (hit, cur_sp, max_pen)
@@ -1270,7 +2356,126 @@ impl VrmAvatar {
         let kt_xform = self.get_keytar_spine_frame();
         let kt_inv = kt_xform.inverse();
 
-        for side in ["Left", "Right"] {
+        for _outer_round in 0..2 {
+            for side in ["Left", "Right"] {
+                let u_key = format!("{side}UpperArm");
+                let l_key = format!("{side}LowerArm");
+                let h_key = format!("{side}Hand");
+                let (Some(&u_idx), Some(&l_idx), Some(&h_idx)) = (
+                    self.bone_idx.get(&u_key),
+                    self.bone_idx.get(&l_key),
+                    self.bone_idx.get(&h_key),
+                ) else {
+                    continue;
+                };
+                let sh0 = self.global_pose[u_idx].w_axis.truncate();
+                let el0 = self.global_pose[l_idx].w_axis.truncate();
+                let ha0 = self.global_pose[h_idx].w_axis.truncate();
+                let arm_u_len = (el0 - sh0).length();
+                let arm_l_len = (ha0 - el0).length();
+                let max_reach = arm_u_len + arm_l_len;
+
+                for _ in 0..14 {
+                    let mut sh_skel = self.global_pose[u_idx].w_axis.truncate();
+                    let mut el_skel = self.global_pose[l_idx].w_axis.truncate();
+                    let mut ha_skel = self.global_pose[h_idx].w_axis.truncate();
+                    let mut sh_sp = kt_inv.transform_point3(sh_skel);
+                    let u_mid_sp = kt_inv.transform_point3(sh_skel.lerp(el_skel, 0.55));
+                    let (hit_um, pos_um, _) = self.push_point_out_of_obstacles(u_mid_sp, sh_sp, arm_u_len * 0.55, side, 0.054);
+                    if hit_um {
+                        self.aim_bone_toward(&u_key, sh_skel, sh_skel.lerp(el_skel, 0.55), kt_xform.transform_point3(pos_um), 0.85);
+                        self.update_global_poses();
+                        sh_skel = self.global_pose[u_idx].w_axis.truncate();
+                        el_skel = self.global_pose[l_idx].w_axis.truncate();
+                        ha_skel = self.global_pose[h_idx].w_axis.truncate();
+                        sh_sp = kt_inv.transform_point3(sh_skel);
+                    }
+
+                    let el_sp = kt_inv.transform_point3(el_skel);
+                    let (hit_el, pos_el, _) = self.push_point_out_of_obstacles(el_sp, sh_sp, arm_u_len, side, 0.054);
+                    if hit_el {
+                        self.aim_bone_toward(&u_key, sh_skel, el_skel, kt_xform.transform_point3(pos_el), 0.95);
+                        self.update_global_poses();
+                        sh_skel = self.global_pose[u_idx].w_axis.truncate();
+                        el_skel = self.global_pose[l_idx].w_axis.truncate();
+                        ha_skel = self.global_pose[h_idx].w_axis.truncate();
+                        sh_sp = kt_inv.transform_point3(sh_skel);
+                    }
+
+                    let tip_dir = (ha_skel - el_skel).normalize_or_zero();
+                    let palm_side = tip_dir.cross(Vec3::Y).normalize_or(Vec3::X);
+                    let samples = [
+                        (0.35_f32, el_skel.lerp(ha_skel, 0.35), 0.056_f32, arm_u_len + 0.35 * arm_l_len, true, 0u8),
+                        (0.70_f32, el_skel.lerp(ha_skel, 0.70), 0.054_f32, arm_u_len + 0.70 * arm_l_len, false, 0u8),
+                        (1.00_f32, ha_skel, 0.052_f32, max_reach, false, 0u8),
+                        (1.00_f32, ha_skel + tip_dir * 0.088, 0.044_f32, max_reach + 0.088, false, 1u8),
+                        (1.00_f32, ha_skel + tip_dir * 0.048 + palm_side * 0.034, 0.040_f32, max_reach + 0.055, false, 2u8),
+                        (1.00_f32, ha_skel + tip_dir * 0.048 - palm_side * 0.034, 0.040_f32, max_reach + 0.055, false, 3u8),
+                    ];
+
+                    let mut best_pen = 0.0_f32;
+                    let mut best_pos_sp = Vec3::ZERO;
+                    let mut best_sample = samples[0];
+                    for s in samples {
+                        let p_sp = kt_inv.transform_point3(s.1);
+                        let (hit, pos_sp, pen) = self.push_point_out_of_obstacles(p_sp, sh_sp, s.3, side, s.2);
+                        if hit && pen > best_pen {
+                            best_pen = pen;
+                            best_pos_sp = pos_sp;
+                            best_sample = s;
+                        }
+                    }
+
+                    if best_pen > 0.0 {
+                        let tgt_skel = kt_xform.transform_point3(best_pos_sp);
+                        let unreachable = (tgt_skel - el_skel).length() > arm_l_len * 1.15;
+                        let u_weight = if best_sample.4 || unreachable { 0.85 } else { 0.55 };
+                        self.aim_bone_toward(&u_key, sh_skel, best_sample.1, tgt_skel, u_weight);
+                        self.update_global_poses();
+
+                        let el_now = self.global_pose[l_idx].w_axis.truncate();
+                        let ha_now = self.global_pose[h_idx].w_axis.truncate();
+                        let td_now = (ha_now - el_now).normalize_or_zero();
+                        let ps_now = td_now.cross(Vec3::Y).normalize_or(Vec3::X);
+                        let cur_pt_after = match best_sample.5 {
+                            1 => ha_now + td_now * 0.088,
+                            2 => ha_now + td_now * 0.048 + ps_now * 0.034,
+                            3 => ha_now + td_now * 0.048 - ps_now * 0.034,
+                            _ => el_now.lerp(ha_now, best_sample.0),
+                        };
+                        self.aim_bone_toward(&l_key, el_now, cur_pt_after, tgt_skel, 1.0);
+                        self.update_global_poses();
+                    } else if !hit_el && !hit_um {
+                        break;
+                    }
+                }
+            }
+
+            self.resolve_arm_arm_self_collision(8);
+        }
+
+        self.resolve_leg_self_collisions();
+        self.resolve_leg_self_collisions();
+        self.clamp_arm_anatomical_limits();
+        self.resolve_arm_arm_self_collision(6);
+        self.measure_arm_penetration()
+    }
+
+    pub fn resolve_arm_keytar_post_smooth(&mut self) {
+        if self.keytar_mode == KeytarMode::Hidden || !self.bone_idx.contains_key("Spine") {
+            return;
+        }
+        let sp_frame = self.get_keytar_spine_frame();
+        let sp_inv = sp_frame.inverse();
+        let kt_cur_local = sp_inv * self.get_keytar_current_frame_skel();
+        let kt_cur_inv = kt_cur_local.inverse();
+        let [(b_c, b_h), (n_c, n_h)] = self.keytar_obb_defs();
+        let kt_rad = 0.038_f32;
+        let mut any_hit = false;
+
+        for round in 0..2 {
+            let mut round_hit = false;
+            for side in ["Left", "Right"] {
             let u_key = format!("{side}UpperArm");
             let l_key = format!("{side}LowerArm");
             let h_key = format!("{side}Hand");
@@ -1288,67 +2493,452 @@ impl VrmAvatar {
             let arm_l_len = (ha0 - el0).length();
             let max_reach = arm_u_len + arm_l_len;
 
-            for _ in 0..12 {
-                let mut sh_skel = self.global_pose[u_idx].w_axis.truncate();
-                let mut el_skel = self.global_pose[l_idx].w_axis.truncate();
-                let mut ha_skel = self.global_pose[h_idx].w_axis.truncate();
-                let mut sh_sp = kt_inv.transform_point3(sh_skel);
-                let el_sp = kt_inv.transform_point3(el_skel);
-
-                let (hit_el, pos_el, _) = self.push_point_out_of_obstacles(el_sp, sh_sp, arm_u_len, side, 0.054);
-                if hit_el {
-                    self.aim_bone_toward(&u_key, sh_skel, el_skel, kt_xform.transform_point3(pos_el), 0.95);
-                    self.update_global_poses();
-                    sh_skel = self.global_pose[u_idx].w_axis.truncate();
-                    el_skel = self.global_pose[l_idx].w_axis.truncate();
-                    ha_skel = self.global_pose[h_idx].w_axis.truncate();
-                    sh_sp = kt_inv.transform_point3(sh_skel);
-                }
-
+            for _ in 0..14 {
+                let sh_skel = self.global_pose[u_idx].w_axis.truncate();
+                let el_skel = self.global_pose[l_idx].w_axis.truncate();
+                let ha_skel = self.global_pose[h_idx].w_axis.truncate();
+                let sh_sp = sp_inv.transform_point3(sh_skel);
                 let tip_dir = (ha_skel - el_skel).normalize_or_zero();
-                let samples = [
-                    (0.45_f32, el_skel.lerp(ha_skel, 0.45), 0.056_f32, arm_u_len + 0.45 * arm_l_len, true, false),
-                    (0.78_f32, el_skel.lerp(ha_skel, 0.78), 0.054_f32, arm_u_len + 0.78 * arm_l_len, false, false),
-                    (1.00_f32, ha_skel, 0.052_f32, max_reach, false, false),
-                    (1.00_f32, ha_skel + tip_dir * 0.070, 0.040_f32, max_reach + 0.070, false, true),
+                let palm_side = tip_dir.cross(Vec3::Y).normalize_or(Vec3::X);
+
+                let pts = [
+                    (el_skel, 0.0_f32, arm_u_len, true, 0u8),
+                    (el_skel.lerp(ha_skel, 0.35), 0.35_f32, arm_u_len + 0.35 * arm_l_len, false, 0u8),
+                    (el_skel.lerp(ha_skel, 0.70), 0.70_f32, arm_u_len + 0.70 * arm_l_len, false, 0u8),
+                    (ha_skel, 1.00_f32, max_reach, false, 0u8),
+                    (ha_skel + tip_dir * 0.088, 1.00_f32, max_reach + 0.088, false, 1u8),
+                    (ha_skel + tip_dir * 0.048 + palm_side * 0.032, 1.00_f32, max_reach + 0.055, false, 2u8),
+                    (ha_skel + tip_dir * 0.048 - palm_side * 0.032, 1.00_f32, max_reach + 0.055, false, 3u8),
                 ];
 
                 let mut best_pen = 0.0_f32;
-                let mut best_pos_sp = Vec3::ZERO;
-                let mut best_sample = samples[0];
-                for s in samples {
-                    let p_sp = kt_inv.transform_point3(s.1);
-                    let (hit, pos_sp, pen) = self.push_point_out_of_obstacles(p_sp, sh_sp, s.3, side, s.2);
-                    if hit && pen > best_pen {
-                        best_pen = pen;
-                        best_pos_sp = pos_sp;
-                        best_sample = s;
+                let mut best_tgt_sp = Vec3::ZERO;
+                let mut best_pt = pts[0];
+
+                for pt in pts {
+                    let p_sp = sp_inv.transform_point3(pt.0);
+                    let mut p_kt = kt_cur_inv.transform_point3(p_sp);
+                    let mut p_sp_cur = p_sp;
+                    let mut pen_pt = 0.0_f32;
+                    let (h1, pos1, pen1) = Self::push_point_out_of_keytar_obb(
+                        p_kt, p_sp_cur, sh_sp, kt_cur_local, pt.2, side, kt_rad, kt_rad, b_c, b_h, false,
+                    );
+                    if h1 {
+                        p_kt = pos1;
+                        p_sp_cur = kt_cur_local.transform_point3(p_kt);
+                        pen_pt = pen_pt.max(pen1);
+                    }
+                    let (h2, pos2, pen2) = Self::push_point_out_of_keytar_obb(
+                        p_kt, p_sp_cur, sh_sp, kt_cur_local, pt.2, side, kt_rad, kt_rad, n_c, n_h, true,
+                    );
+                    if h2 {
+                        p_kt = pos2;
+                        p_sp_cur = kt_cur_local.transform_point3(p_kt);
+                        pen_pt = pen_pt.max(pen2);
+                    }
+                    if pen_pt > best_pen {
+                        best_pen = pen_pt;
+                        best_tgt_sp = p_sp_cur;
+                        best_pt = pt;
                     }
                 }
 
-                if best_pen > 0.0 {
-                    let tgt_skel = kt_xform.transform_point3(best_pos_sp);
-                    let unreachable = (tgt_skel - el_skel).length() > arm_l_len * 1.15;
-                    let u_weight = if best_sample.4 || unreachable { 0.85 } else { 0.55 };
-                    self.aim_bone_toward(&u_key, sh_skel, best_sample.1, tgt_skel, u_weight);
+                if best_pen <= 1e-4 {
+                    break;
+                }
+                any_hit = true;
+                round_hit = true;
+                let tgt_skel = sp_frame.transform_point3(best_tgt_sp);
+                if best_pt.3 {
+                    self.aim_bone_toward(&u_key, sh_skel, el_skel, tgt_skel, 0.80);
                     self.update_global_poses();
-
+                } else {
+                    self.aim_bone_toward(&u_key, sh_skel, best_pt.0, tgt_skel, 0.80);
+                    self.update_global_poses();
                     let el_now = self.global_pose[l_idx].w_axis.truncate();
                     let ha_now = self.global_pose[h_idx].w_axis.truncate();
-                    let cur_pt_after = if best_sample.5 {
-                        ha_now + (ha_now - el_now).normalize_or_zero() * 0.070
-                    } else {
-                        el_now.lerp(ha_now, best_sample.0)
+                    let td_now = (ha_now - el_now).normalize_or_zero();
+                    let ps_now = td_now.cross(Vec3::Y).normalize_or(Vec3::X);
+                    let cur_pt_after = match best_pt.4 {
+                        1 => ha_now + td_now * 0.088,
+                        2 => ha_now + td_now * 0.048 + ps_now * 0.032,
+                        3 => ha_now + td_now * 0.048 - ps_now * 0.032,
+                        _ => el_now.lerp(ha_now, best_pt.1),
                     };
                     self.aim_bone_toward(&l_key, el_now, cur_pt_after, tgt_skel, 1.0);
                     self.update_global_poses();
-                } else if !hit_el {
-                    break;
                 }
+            }
+            }
+            if round == 0 && round_hit {
+                self.resolve_arm_arm_self_collision(8);
+            } else if !round_hit {
+                break;
             }
         }
 
-        self.measure_arm_penetration()
+        if any_hit {
+            if self.has_prev_arm {
+                const ARM_BONES: [&str; 6] = [
+                    "LeftUpperArm",
+                    "LeftLowerArm",
+                    "LeftHand",
+                    "RightUpperArm",
+                    "RightLowerArm",
+                    "RightHand",
+                ];
+                let max_post_ang = 4.1_f32.to_radians();
+                for (k, &bname) in ARM_BONES.iter().enumerate() {
+                    if let Some(&idx) = self.bone_idx.get(bname) {
+                        let prev_f = self.prev_frame_arm_r[k].normalize();
+                        let mut cur = self.node_r[idx].normalize();
+                        if prev_f.dot(cur) < 0.0 {
+                            cur = -cur;
+                        }
+                        let ang = prev_f.angle_between(cur);
+                        let capped = if ang > max_post_ang && ang > 1e-5 {
+                            prev_f.slerp(cur, (max_post_ang / ang).clamp(0.0, 1.0)).normalize()
+                        } else {
+                            cur
+                        };
+                        self.node_r[idx] = capped;
+                        self.prev_arm_r[k] = capped;
+                    }
+                }
+                self.update_global_poses();
+                let prev_kt_pen = self.measure_arm_keytar_bone_penetration();
+                let mut snap_arm: [Option<Quat>; 6] = [None; 6];
+                for (k, &bname) in ARM_BONES.iter().enumerate() {
+                    if let Some(&idx) = self.bone_idx.get(bname) {
+                        snap_arm[k] = Some(self.node_r[idx]);
+                    }
+                }
+                self.resolve_arm_arm_self_collision(8);
+                if self.measure_arm_keytar_bone_penetration() > prev_kt_pen + 0.0002 {
+                    let mut sep_arm: [Option<Quat>; 6] = [None; 6];
+                    for (k, &bname) in ARM_BONES.iter().enumerate() {
+                        if let Some(&idx) = self.bone_idx.get(bname) {
+                            sep_arm[k] = Some(self.node_r[idx]);
+                        }
+                    }
+                    for k in 0..3 {
+                        if let (Some(&idx), Some(q)) = (self.bone_idx.get(ARM_BONES[k]), snap_arm[k]) {
+                            self.node_r[idx] = q;
+                        }
+                    }
+                    self.update_global_poses();
+                    if self.measure_arm_keytar_bone_penetration() > prev_kt_pen + 0.0002 {
+                        for k in 0..3 {
+                            if let (Some(&idx), Some(q)) = (self.bone_idx.get(ARM_BONES[k]), sep_arm[k]) {
+                                self.node_r[idx] = q;
+                            }
+                        }
+                        for k in 3..6 {
+                            if let (Some(&idx), Some(q)) = (self.bone_idx.get(ARM_BONES[k]), snap_arm[k]) {
+                                self.node_r[idx] = q;
+                            }
+                        }
+                        self.update_global_poses();
+                        if self.measure_arm_keytar_bone_penetration() > prev_kt_pen + 0.0002 {
+                            for k in 0..3 {
+                                if let (Some(&idx), Some(q)) = (self.bone_idx.get(ARM_BONES[k]), snap_arm[k]) {
+                                    self.node_r[idx] = q;
+                                }
+                            }
+                            self.update_global_poses();
+                        }
+                    }
+                }
+                for (k, &bname) in ARM_BONES.iter().enumerate() {
+                    if let Some(&idx) = self.bone_idx.get(bname) {
+                        self.prev_arm_r[k] = self.node_r[idx].normalize();
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn measure_arm_keytar_bone_penetration(&self) -> f32 {
+        let Some(kt_skel) = self.keytar_tilted_frame_skel() else {
+            return 0.0;
+        };
+        let kt_inv = kt_skel.inverse();
+        let obbs = self.keytar_obb_defs();
+        let mut max_pen = 0.0_f32;
+        for side in ["Left", "Right"] {
+            let (Some(&l_idx), Some(&h_idx)) = (
+                self.bone_idx.get(&format!("{side}LowerArm")),
+                self.bone_idx.get(&format!("{side}Hand")),
+            ) else {
+                continue;
+            };
+            let el = self.global_pose[l_idx].w_axis.truncate();
+            let ha = self.global_pose[h_idx].w_axis.truncate();
+            let td = (ha - el).normalize_or_zero();
+            let ps = td.cross(Vec3::Y).normalize_or(Vec3::X);
+            let pts = [
+                el,
+                el.lerp(ha, 0.35),
+                el.lerp(ha, 0.70),
+                ha,
+                ha + td * 0.088,
+                ha + td * 0.048 + ps * 0.032,
+                ha + td * 0.048 - ps * 0.032,
+            ];
+            for pt in pts {
+                let pk = kt_inv.transform_point3(pt);
+                for &(c, h) in &obbs {
+                    let he = h + Vec3::splat(0.028);
+                    let d = (pk - c).abs();
+                    if d.x < he.x && d.y < he.y && d.z < he.z {
+                        max_pen = max_pen.max((he.x - d.x).min(he.y - d.y).min(he.z - d.z));
+                    }
+                }
+            }
+        }
+        max_pen
+    }
+
+    pub fn extract_tactile_obs_16(&self) -> [f32; 16] {
+        let mut out = [0.0_f32; 16];
+        out[0] = self.strap_phys.s.clamp(0.0, 1.0);
+        out[1] = self.strap_phys.s_vel.clamp(-3.0, 3.0);
+        out[2] = self.strap_phys.l_grip.clamp(0.0, 1.0);
+        out[3] = self.strap_phys.r_grip.clamp(0.0, 1.0);
+        out[4] = self.strap_phys.swing_pitch.clamp(-0.5, 0.5);
+        out[5] = self.strap_phys.swing_roll.clamp(-0.5, 0.5);
+
+        if !self.bone_idx.contains_key("Spine") {
+            return out;
+        }
+        let sp_frame = self.get_keytar_spine_frame();
+        let sp_inv = sp_frame.inverse();
+
+        let palm_sp = |side: &str| -> Option<Vec3> {
+            let l_idx = *self.bone_idx.get(&format!("{side}LowerArm"))?;
+            let h_idx = *self.bone_idx.get(&format!("{side}Hand"))?;
+            let el = self.global_pose[l_idx].w_axis.truncate();
+            let ha = self.global_pose[h_idx].w_axis.truncate();
+            let palm = ha + (ha - el).normalize_or_zero() * 0.035;
+            Some(sp_inv.transform_point3(palm))
+        };
+
+        let l_palm = palm_sp("Left");
+        let r_palm = palm_sp("Right");
+
+        let min_strap_dist = |p_opt: Option<Vec3>| -> f32 {
+            let Some(p) = p_opt else { return 1.0 };
+            let mut best_d2 = 1.0_f32;
+            for k in 5..32 {
+                let f = (k as f32) / 36.0;
+                let sp_pt = self.sample_dynamic_strap_point_sp(f);
+                if sp_pt.z < -0.015 {
+                    best_d2 = best_d2.min(sp_pt.distance_squared(p));
+                }
+            }
+            best_d2.sqrt().clamp(0.0, 1.0)
+        };
+        out[6] = min_strap_dist(l_palm);
+        out[7] = min_strap_dist(r_palm);
+
+        let side_kt_clear = |side: &str| -> f32 {
+            let Some(kt_skel) = self.keytar_tilted_frame_skel() else {
+                return 0.5;
+            };
+            let (Some(&l_idx), Some(&h_idx)) = (
+                self.bone_idx.get(&format!("{side}LowerArm")),
+                self.bone_idx.get(&format!("{side}Hand")),
+            ) else {
+                return 0.5;
+            };
+            let kt_inv = kt_skel.inverse();
+            let obbs = self.keytar_obb_defs();
+            let el = self.global_pose[l_idx].w_axis.truncate();
+            let ha = self.global_pose[h_idx].w_axis.truncate();
+            let td = (ha - el).normalize_or_zero();
+            let ps = td.cross(Vec3::Y).normalize_or(Vec3::X);
+            let pts = [
+                ha,
+                ha + td * 0.088,
+                ha + td * 0.048 + ps * 0.032,
+                ha + td * 0.048 - ps * 0.032,
+            ];
+            let mut min_clear = 0.5_f32;
+            for pt in pts {
+                let pk = kt_inv.transform_point3(pt);
+                for &(c, h) in &obbs {
+                    let he = h + Vec3::splat(0.028);
+                    let q = (pk - c).abs() - he;
+                    let signed_d = if q.x < 0.0 && q.y < 0.0 && q.z < 0.0 {
+                        q.x.max(q.y).max(q.z)
+                    } else {
+                        q.max(Vec3::ZERO).length()
+                    };
+                    min_clear = min_clear.min(signed_d);
+                }
+            }
+            min_clear.clamp(-0.2, 0.5)
+        };
+        out[8] = side_kt_clear("Left");
+        out[9] = side_kt_clear("Right");
+
+        if let Some(lp) = l_palm {
+            out[10] = lp.x.clamp(-1.0, 1.0);
+            out[11] = lp.y.clamp(-1.0, 1.0);
+            out[12] = lp.z.clamp(-1.0, 1.0);
+        }
+        if let Some(rp) = r_palm {
+            out[13] = rp.x.clamp(-1.0, 1.0);
+            out[14] = rp.y.clamp(-1.0, 1.0);
+            out[15] = rp.z.clamp(-1.0, 1.0);
+        }
+        out
+    }
+
+    pub fn extract_vrm_bone_quats_22(&self) -> [f32; 88] {
+        const BONES_22: [&str; 22] = [
+            "Hips",
+            "LeftUpperLeg",
+            "RightUpperLeg",
+            "Spine",
+            "LeftLowerLeg",
+            "RightLowerLeg",
+            "Chest",
+            "LeftFoot",
+            "RightFoot",
+            "UpperChest",
+            "LeftToes",
+            "RightToes",
+            "Neck",
+            "LeftShoulder",
+            "RightShoulder",
+            "Head",
+            "LeftUpperArm",
+            "RightUpperArm",
+            "LeftLowerArm",
+            "RightLowerArm",
+            "LeftHand",
+            "RightHand",
+        ];
+        let mut out = [0.0_f32; 88];
+        for (i, &bname) in BONES_22.iter().enumerate() {
+            let q = if let Some(&idx) = self.bone_idx.get(bname) {
+                let rest = self.node_rest_r[idx];
+                (rest.inverse() * self.node_r[idx]).normalize()
+            } else {
+                Quat::IDENTITY
+            };
+            let off = i * 4;
+            out[off] = q.x;
+            out[off + 1] = q.y;
+            out[off + 2] = q.z;
+            out[off + 3] = q.w;
+        }
+        out
+    }
+
+    pub fn resolve_arm_arm_self_collision(&mut self, iters: usize) {
+        let (
+            Some(&lu), Some(&ll), Some(&lh),
+            Some(&ru), Some(&rl), Some(&rh),
+        ) = (
+            self.bone_idx.get("LeftUpperArm"),
+            self.bone_idx.get("LeftLowerArm"),
+            self.bone_idx.get("LeftHand"),
+            self.bone_idx.get("RightUpperArm"),
+            self.bone_idx.get("RightLowerArm"),
+            self.bone_idx.get("RightHand"),
+        ) else {
+            return;
+        };
+
+        for _ in 0..iters {
+            let l_sh = self.global_pose[lu].w_axis.truncate();
+            let l_el = self.global_pose[ll].w_axis.truncate();
+            let l_ha = self.global_pose[lh].w_axis.truncate();
+            let l_tip = l_ha + (l_ha - l_el).normalize_or_zero() * 0.105;
+
+            let r_sh = self.global_pose[ru].w_axis.truncate();
+            let r_el = self.global_pose[rl].w_axis.truncate();
+            let r_ha = self.global_pose[rh].w_axis.truncate();
+            let r_tip = r_ha + (r_ha - r_el).normalize_or_zero() * 0.105;
+
+            let l_caps = [(l_el, l_ha, 0.048_f32), (l_ha, l_tip, 0.044_f32)];
+            let r_caps = [(r_el, r_ha, 0.048_f32), (r_ha, r_tip, 0.044_f32)];
+
+            let mut best_pen = 0.0_f32;
+            let mut best_l = Vec3::ZERO;
+            let mut best_r = Vec3::ZERO;
+            let mut best_dir = Vec3::NEG_X;
+
+            for (la, lb, lr) in l_caps {
+                for (ra, rb, rr) in r_caps {
+                    let (pl, pr) = seg_seg_closest_v(la, lb, ra, rb);
+                    let diff = pl - pr;
+                    let dist = diff.length();
+                    let min_d = lr + rr;
+                    if dist < min_d {
+                        let pen = min_d - dist;
+                        if pen > best_pen {
+                            best_pen = pen;
+                            best_l = pl;
+                            best_r = pr;
+                            best_dir = if dist > 1e-4 { diff / dist } else { Vec3::NEG_X };
+                        }
+                    }
+                }
+            }
+
+            if best_pen <= 1e-4 {
+                break;
+            }
+            let sep = best_dir * (best_pen * 0.58);
+            self.aim_bone_toward("LeftUpperArm", l_sh, best_l, best_l + sep, 0.55);
+            self.aim_bone_toward("RightUpperArm", r_sh, best_r, best_r - sep, 0.55);
+            self.update_global_poses();
+
+            let l_el2 = self.global_pose[ll].w_axis.truncate();
+            let r_el2 = self.global_pose[rl].w_axis.truncate();
+            self.aim_bone_toward("LeftLowerArm", l_el2, best_l, best_l + sep, 0.75);
+            self.aim_bone_toward("RightLowerArm", r_el2, best_r, best_r - sep, 0.75);
+            self.update_global_poses();
+        }
+    }
+
+    pub fn resolve_leg_self_collisions(&mut self) {
+        let (Some(&lu), Some(&ll), Some(&lf), Some(&ru), Some(&rl), Some(&rf)) = (
+            self.bone_idx.get("LeftUpperLeg"),
+            self.bone_idx.get("LeftLowerLeg"),
+            self.bone_idx.get("LeftFoot"),
+            self.bone_idx.get("RightUpperLeg"),
+            self.bone_idx.get("RightLowerLeg"),
+            self.bone_idx.get("RightFoot"),
+        ) else {
+            return;
+        };
+        let l_sh = self.global_pose[lu].w_axis.truncate();
+        let r_sh = self.global_pose[ru].w_axis.truncate();
+        let l_kn = self.global_pose[ll].w_axis.truncate();
+        let r_kn = self.global_pose[rl].w_axis.truncate();
+        let l_ft = self.global_pose[lf].w_axis.truncate();
+        let r_ft = self.global_pose[rf].w_axis.truncate();
+
+        let d_kn = (l_kn - r_kn).length();
+        let d_ft = (l_ft - r_ft).length();
+        let pen_kn = (0.115 - d_kn).max(0.0);
+        let pen_ft = (0.105 - d_ft).max(0.0);
+        if pen_kn > 1e-4 || pen_ft > 1e-4 {
+            let (pt_l, pt_r, pen) = if pen_kn >= pen_ft {
+                (l_kn, r_kn, pen_kn)
+            } else {
+                (l_ft, r_ft, pen_ft)
+            };
+            let dir = (pt_l - pt_r).normalize_or(Vec3::NEG_X);
+            let sep = dir * (pen * 0.55).min(0.08);
+            self.aim_bone_toward("LeftUpperLeg", l_sh, pt_l, pt_l + sep, 0.85);
+            self.aim_bone_toward("RightUpperLeg", r_sh, pt_r, pt_r - sep, 0.85);
+            self.update_global_poses();
+        }
     }
 
     pub fn measure_arm_penetration(&self) -> f32 {
@@ -1389,13 +2979,13 @@ impl VrmAvatar {
         max_pen
     }
 
-    pub fn build_cloth_colliders(&self, is_sleeves: bool) -> FrameColliders {
+    pub fn build_cloth_colliders(&self, _is_sleeves: bool) -> FrameColliders {
         let mut c = FrameColliders::default();
-        let torso_top = if self.bone_idx.contains_key("Chest") { "Chest" } else { "UpperChest" };
+        let torso_top = if self.bone_idx.contains_key("UpperChest") { "UpperChest" } else { "Chest" };
         if let (Some(&hi), Some(&ti)) = (self.bone_idx.get("Hips"), self.bone_idx.get(torso_top)) {
             c.has_torso = true;
-            c.torso_a = self.global_pose[hi].w_axis.truncate() + Vec3::new(0.0, 0.0, -0.015);
-            c.torso_b = self.global_pose[ti].w_axis.truncate() + Vec3::new(0.0, 0.0, -0.015);
+            c.torso_a = self.global_pose[hi].w_axis.truncate();
+            c.torso_b = self.global_pose[ti].w_axis.truncate();
         }
         if let Some(&hi) = self.bone_idx.get("Head") {
             c.has_head = true;
@@ -1435,50 +3025,18 @@ impl VrmAvatar {
             c.spine_p = self.global_pose[s].w_axis.truncate();
         }
 
-        if is_sleeves && self.keytar_mode != KeytarMode::Hidden && self.bone_idx.contains_key("Spine") {
+        if self.keytar_mode != KeytarMode::Hidden && self.bone_idx.contains_key("Spine") {
             c.check_keytar = true;
-            let mut kt = self.get_keytar_spine_frame();
-            if self.keytar_mode == KeytarMode::Back {
-                let off = if self.using_forma_keytar {
-                    Mat4::from_rotation_y(std::f32::consts::PI)
-                        * Mat4::from_translation(Vec3::new(0.0, 0.06, 0.03))
-                } else {
-                    Mat4::from_rotation_y(std::f32::consts::PI)
-                        * Mat4::from_translation(Vec3::new(0.0, -0.06, 0.06))
-                };
-                // Match Godot Transform3D(Basis(UP, PI), offset)
-                let back_t = if self.using_forma_keytar {
-                    Mat4::from_translation(Vec3::new(0.0, 0.06, 0.03)) * Mat4::from_rotation_y(std::f32::consts::PI)
-                } else {
-                    Mat4::from_translation(Vec3::new(0.0, -0.06, 0.06)) * Mat4::from_rotation_y(std::f32::consts::PI)
-                };
-                let _ = off;
-                kt = kt * back_t;
-            }
+            let kt = self.get_keytar_current_frame_skel();
             c.kt_bx = kt.x_axis.truncate();
             c.kt_by = kt.y_axis.truncate();
             c.kt_bz = kt.z_axis.truncate();
             c.kt_orig = kt.w_axis.truncate();
-            c.kt_body_c = if self.using_forma_keytar {
-                Vec3::new(0.050, -0.015, -0.176)
-            } else {
-                Vec3::new(0.053, -0.020, -0.236 + self.keytar_snug_z)
-            };
-            c.kt_body_h = if self.using_forma_keytar {
-                Vec3::new(0.282, 0.122, 0.042)
-            } else {
-                Vec3::new(0.313, 0.136, 0.106)
-            };
-            c.kt_neck_c = if self.using_forma_keytar {
-                Vec3::new(-0.405, 0.002, -0.175)
-            } else {
-                Vec3::new(-0.469, 0.025, -0.240 + self.keytar_snug_z)
-            };
-            c.kt_neck_h = if self.using_forma_keytar {
-                Vec3::new(0.226, 0.048, 0.032)
-            } else {
-                Vec3::new(0.213, 0.093, 0.052)
-            };
+            let [(b_c, b_h), (n_c, n_h)] = self.keytar_obb_defs();
+            c.kt_body_c = b_c;
+            c.kt_body_h = b_h;
+            c.kt_neck_c = n_c;
+            c.kt_neck_h = n_h;
         }
         c
     }
@@ -1550,7 +3108,124 @@ impl VrmAvatar {
         (pen_before, pen_after)
     }
 
+    fn init_skin_collider_samples(&mut self) {
+        use std::collections::HashSet;
+
+        let arm_nodes: HashSet<usize> = [
+            "LeftUpperArm",
+            "LeftLowerArm",
+            "LeftHand",
+            "RightUpperArm",
+            "RightLowerArm",
+            "RightHand",
+        ]
+        .iter()
+        .filter_map(|name| self.bone_idx.get(*name).copied())
+        .collect();
+
+        let mut skin_arm_joints: Vec<HashSet<u16>> = Vec::with_capacity(self.skins_joints.len());
+        for joints in &self.skins_joints {
+            let mut jset = HashSet::new();
+            for (ji, &node_idx) in joints.iter().enumerate() {
+                if arm_nodes.contains(&node_idx) {
+                    jset.insert(ji as u16);
+                }
+            }
+            skin_arm_joints.push(jset);
+        }
+
+        let mut seen: HashSet<(String, usize)> = HashSet::new();
+        let mut samples = Vec::new();
+        for (pi, p) in self.primitives.iter().enumerate() {
+            if !p.visible || p.cloth_binding.is_some() {
+                continue;
+            }
+            let Some(si) = p.skin_idx else {
+                continue;
+            };
+            let arm_j = &skin_arm_joints[si];
+            let mut uniq_verts: Vec<usize> = p.indices.iter().map(|&idx| idx as usize).collect();
+            uniq_verts.sort_unstable();
+            uniq_verts.dedup();
+
+            let mut body_counter = 0usize;
+            for v_idx in uniq_verts {
+                if v_idx >= p.rest_pos.len() {
+                    continue;
+                }
+                if !seen.insert((p.mesh_name.clone(), v_idx)) {
+                    continue;
+                }
+                let w = p.weights[v_idx];
+                if w[0] + w[1] + w[2] + w[3] < 1e-4 {
+                    continue;
+                }
+                let rp = p.rest_pos[v_idx];
+                if rp.y < 0.35 || rp.y > 1.50 {
+                    continue;
+                }
+                let j = p.joints[v_idx];
+                let mut arm_w = 0.0_f32;
+                for k in 0..4 {
+                    if w[k] > 1e-4 && arm_j.contains(&j[k]) {
+                        arm_w += w[k];
+                    }
+                }
+                let is_arm_region = arm_w >= 0.05 || (rp.x.abs() > 0.13 && rp.y >= 1.12 && rp.y <= 1.46);
+                if is_arm_region {
+                    samples.push((si, pi, v_idx));
+                } else {
+                    if body_counter % 4 == 0 && rp.y >= 0.42 && rp.y <= 1.45 {
+                        samples.push((si, pi, v_idx));
+                    }
+                    body_counter += 1;
+                }
+            }
+        }
+        self.skin_collider_samples = samples;
+    }
+
+    #[allow(dead_code)]
+    fn refresh_skin_surface_colliders(&mut self) {
+        self.skin_colliders.clear();
+        let mut skin_mats: Vec<Vec<Mat4>> = Vec::with_capacity(self.skins_joints.len());
+        for (si, joints) in self.skins_joints.iter().enumerate() {
+            let ibms = &self.skins_inv_bind[si];
+            let mut mats = Vec::with_capacity(joints.len());
+            for (ji, &node_idx) in joints.iter().enumerate() {
+                mats.push(self.global_pose[node_idx] * ibms[ji]);
+            }
+            skin_mats.push(mats);
+        }
+
+        for &(si, pi, v_idx) in &self.skin_collider_samples {
+            let p = &self.primitives[pi];
+            let mats = &skin_mats[si];
+            let j = p.joints[v_idx];
+            let w = p.weights[v_idx];
+            let rp = p.rest_pos[v_idx];
+            let rn = p.rest_norm[v_idx];
+            let mut pos = Vec3::ZERO;
+            let mut norm = Vec3::ZERO;
+            for k in 0..4 {
+                if w[k] > 1e-5 {
+                    let m = mats[j[k] as usize];
+                    pos += m.transform_point3(rp) * w[k];
+                    norm += m.transform_vector3(rn) * w[k];
+                }
+            }
+            if pos.y >= 0.35 && pos.y <= 1.50 {
+                self.skin_colliders.push_sample(pos, norm);
+            }
+        }
+        self.skin_colliders.build_index();
+    }
+
     pub fn step_cloth(&mut self, delta: f32, reset_cloth: bool) {
+        self.step_cloth_with_substeps(delta, reset_cloth, None);
+    }
+
+    pub fn step_cloth_with_substeps(&mut self, delta: f32, reset_cloth: bool, n_substeps: Option<usize>) {
         let root_m = Mat4::from_translation(self.root_pos) * Mat4::from_rotation_y(self.root_yaw);
         let root_rot = Mat3::from_mat4(root_m);
         let g_skel = root_rot.transpose() * Vec3::new(0.0, -9.8, 0.0);
@@ -1563,11 +3238,27 @@ impl VrmAvatar {
                 self.sleeve_bone_mats[bi] = self.global_pose[nb] * self.sleeve_inv_bind[bi];
             }
             if reset_cloth {
-                for i in 0..40 {
-                    sim.step(1.0 / 60.0, g_skel, &self.sleeve_bone_mats, &sleeve_coll, i == 0, None);
+                for i in 0..50 {
+                    sim.step_with_skin(
+                        1.0 / 60.0,
+                        g_skel,
+                        &self.sleeve_bone_mats,
+                        &sleeve_coll,
+                        i == 0,
+                        None,
+                        Some(&self.skin_colliders),
+                    );
                 }
             } else {
-                sim.step(delta, g_skel, &self.sleeve_bone_mats, &sleeve_coll, false, None);
+                sim.step_with_skin(
+                    delta,
+                    g_skel,
+                    &self.sleeve_bone_mats,
+                    &sleeve_coll,
+                    false,
+                    n_substeps,
+                    Some(&self.skin_colliders),
+                );
             }
         }
 
@@ -1576,11 +3267,27 @@ impl VrmAvatar {
                 self.skirt_bone_mats[bi] = self.global_pose[nb] * self.skirt_inv_bind[bi];
             }
             if reset_cloth {
-                for i in 0..40 {
-                    sim.step(1.0 / 60.0, g_skel, &self.skirt_bone_mats, &skirt_coll, i == 0, None);
+                for i in 0..50 {
+                    sim.step_with_skin(
+                        1.0 / 60.0,
+                        g_skel,
+                        &self.skirt_bone_mats,
+                        &skirt_coll,
+                        i == 0,
+                        None,
+                        Some(&self.skin_colliders),
+                    );
                 }
             } else {
-                sim.step(delta, g_skel, &self.skirt_bone_mats, &skirt_coll, false, None);
+                sim.step_with_skin(
+                    delta,
+                    g_skel,
+                    &self.skirt_bone_mats,
+                    &skirt_coll,
+                    false,
+                    n_substeps,
+                    Some(&self.skin_colliders),
+                );
             }
         }
     }
@@ -1610,6 +3317,26 @@ impl VrmAvatar {
 
     pub fn set_keytar_mode(&mut self, mode: KeytarMode) {
         self.keytar_mode = mode;
+        match mode {
+            KeytarMode::Front | KeytarMode::Back => {
+                let t = if mode == KeytarMode::Back { 1.0 } else { 0.0 };
+                self.keytar_sling_t = t;
+                self.keytar_sling_target = t;
+                self.strap_phys.s = t;
+                self.strap_phys.s_vel = 0.0;
+                self.strap_phys.l_grip = 0.0;
+                self.strap_phys.r_grip = 0.0;
+                self.strap_phys.prev_l_palm_sp = None;
+                self.strap_phys.prev_r_palm_sp = None;
+                self.strap_phys.release_lock_t = 0.0;
+            }
+            KeytarMode::Hidden => {}
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn set_keytar_mode_immediate(&mut self, mode: KeytarMode) {
+        self.set_keytar_mode(mode);
     }
 
     #[allow(dead_code)]
@@ -1728,17 +3455,17 @@ impl VrmAvatar {
 
         self.set_skel_rot(
             "LeftUpperArm",
-            Quat::from_rotation_x((8.0 + speak_lift * 0.6).to_radians())
-                * Quat::from_rotation_z((68.0 - br * 1.4 - speak_lift).to_radians()),
+            Quat::from_rotation_x((-2.0 + speak_lift * 0.5).to_radians())
+                * Quat::from_rotation_z((64.0 - br * 1.4 - speak_lift).to_radians()),
         );
         self.set_skel_rot(
             "RightUpperArm",
-            Quat::from_rotation_x((8.0 + speak_lift * 0.6).to_radians())
-                * Quat::from_rotation_z(-(68.0 - br * 1.4 - speak_lift).to_radians()),
+            Quat::from_rotation_x((-2.0 + speak_lift * 0.5).to_radians())
+                * Quat::from_rotation_z(-(64.0 - br * 1.4 - speak_lift).to_radians()),
         );
 
-        self.set_skel_rot("LeftLowerArm", Quat::from_rotation_y((-16.0 - speak_lift * 1.5).to_radians()));
-        self.set_skel_rot("RightLowerArm", Quat::from_rotation_y((16.0 + speak_lift * 1.5).to_radians()));
+        self.set_skel_rot("LeftLowerArm", Quat::from_rotation_y((-10.0 - speak_lift * 1.5).to_radians()));
+        self.set_skel_rot("RightLowerArm", Quat::from_rotation_y((10.0 + speak_lift * 1.5).to_radians()));
 
         self.set_skel_rot("LeftHand", Quat::from_rotation_z(8.0_f32.to_radians()));
         self.set_skel_rot("RightHand", Quat::from_rotation_z(-8.0_f32.to_radians()));
@@ -1790,9 +3517,13 @@ impl VrmAvatar {
         let n_bands = ((h + step - 1) / step) as usize;
         let mut bands = vec![(i32::MAX, i32::MIN); n_bands];
 
-        let mut project_slice = |verts: &[Vertex], stride: usize| {
+        let mut project_slice = |verts: &[GpuVertex], stride: usize| {
+            let n_mats = self.gpu_skin_mats.len();
             for v in verts.iter().step_by(stride) {
-                let clip = view_proj * Vec4::new(v.pos[0], v.pos[1], v.pos[2], 1.0);
+                let ji = (v.joints[0] as usize).min(n_mats.saturating_sub(1));
+                let m = Mat4::from_cols_array_2d(&self.gpu_skin_mats[ji]);
+                let wp = m.transform_point3(Vec3::from_array(v.pos));
+                let clip = view_proj * Vec4::new(wp.x, wp.y, wp.z, 1.0);
                 if clip.w <= 0.001 {
                     continue;
                 }
@@ -1816,19 +3547,16 @@ impl VrmAvatar {
 
         for prim in &self.primitives {
             if prim.visible {
-                project_slice(&prim.dyn_verts, 3);
+                project_slice(&prim.gpu_verts, 24);
             }
         }
         if self.keytar_mode != KeytarMode::Hidden {
             for prop in &self.keytar_prims {
-                if prop.is_strap && self.keytar_mode == KeytarMode::Back {
-                    continue;
-                }
-                project_slice(&prop.dyn_verts, 3);
+                project_slice(&prop.gpu_verts, 8);
             }
         }
         for prop in &self.acc_prims {
-            project_slice(&prop.dyn_verts, 4);
+            project_slice(&prop.gpu_verts, 12);
         }
 
         let pad_x = 8_i32;
@@ -1869,6 +3597,580 @@ impl VrmAvatar {
             }
         }
         rects
+    }
+
+    fn init_gpu_skinning_data(&mut self) {
+        self.mat_shield_kinds = self
+            .materials
+            .iter()
+            .map(|m| {
+                let name = m.name.to_lowercase();
+                if name.contains("body") && name.contains("skin") {
+                    1.0
+                } else if name.contains("cloth")
+                    || name.contains("foxtail")
+                    || name.contains("onepiece")
+                    || name.contains("hair")
+                {
+                    2.0
+                } else {
+                    0.0
+                }
+            })
+            .collect();
+
+        // Slot 0 = IDENTITY (world-space cloth/strap), Slot 1 = root_m (fallback)
+        let mut next_slot = 2usize;
+        self.gpu_skin_offsets.clear();
+        for joints in &self.skins_joints {
+            self.gpu_skin_offsets.push(next_slot);
+            next_slot += joints.len();
+        }
+
+        self.gpu_prim_rigid_slot = vec![0; self.primitives.len()];
+        for (pid, prim) in self.primitives.iter().enumerate() {
+            if prim.cloth_binding.is_none() && prim.skin_idx.is_none() {
+                self.gpu_prim_rigid_slot[pid] = next_slot;
+                next_slot += 1;
+            }
+        }
+
+        self.gpu_keytar_slot = vec![0; self.keytar_prims.len()];
+        for (ki, prop) in self.keytar_prims.iter().enumerate() {
+            if !prop.is_strap {
+                self.gpu_keytar_slot[ki] = next_slot;
+                next_slot += 1;
+            }
+        }
+
+        self.gpu_acc_slot = vec![0; self.acc_prims.len()];
+        for ai in 0..self.acc_prims.len() {
+            self.gpu_acc_slot[ai] = next_slot;
+            next_slot += 1;
+        }
+
+        assert!(next_slot <= u16::MAX as usize, "GPU skin slot overflow: {next_slot}");
+        self.gpu_skin_mats = vec![Mat4::IDENTITY.to_cols_array_2d(); next_slot];
+
+        for (pid, prim) in self.primitives.iter_mut().enumerate() {
+            prim.morph_sparse = prim
+                .morph_targets
+                .iter()
+                .map(|mt| {
+                    let mut entries = Vec::new();
+                    for (vi, (&dp, &dn)) in mt.pos_deltas.iter().zip(mt.norm_deltas.iter()).enumerate() {
+                        if dp.length_squared() > 1e-12 || dn.length_squared() > 1e-12 {
+                            entries.push((vi as u32, dp, dn));
+                        }
+                    }
+                    entries
+                })
+                .collect();
+
+            let n_v = prim.rest_pos.len();
+            prim.gpu_verts = Vec::with_capacity(n_v);
+            for i in 0..n_v {
+                let (joints, weights) = if prim.is_dynamic_vb {
+                    ([0u16, 0, 0, 0], [1.0_f32, 0.0, 0.0, 0.0])
+                } else if let Some(si) = prim.skin_idx {
+                    let base = self.gpu_skin_offsets[si];
+                    let orig_j = prim.joints[i];
+                    let orig_w = prim.weights[i];
+                    let wsum: f32 = orig_w.iter().copied().filter(|&w| w > 0.0001).sum();
+                    if wsum < 0.001 {
+                        ([1u16, 0, 0, 0], [1.0_f32, 0.0, 0.0, 0.0])
+                    } else {
+                        let mut gj = [0u16; 4];
+                        let mut gw = [0.0_f32; 4];
+                        for k in 0..4 {
+                            if orig_w[k] > 0.0001 {
+                                gj[k] = (base + orig_j[k] as usize) as u16;
+                                gw[k] = orig_w[k];
+                            }
+                        }
+                        (gj, gw)
+                    }
+                } else {
+                    ([self.gpu_prim_rigid_slot[pid] as u16, 0, 0, 0], [1.0_f32, 0.0, 0.0, 0.0])
+                };
+                prim.gpu_verts.push(GpuVertex {
+                    pos: prim.rest_pos[i].to_array(),
+                    normal: prim.rest_norm[i].to_array(),
+                    uv: prim.dyn_verts[i].uv,
+                    joints,
+                    weights,
+                });
+            }
+        }
+
+        for (ki, prop) in self.keytar_prims.iter_mut().enumerate() {
+            let slot = self.gpu_keytar_slot[ki] as u16;
+            prop.gpu_verts = (0..prop.dyn_verts.len())
+                .map(|i| GpuVertex {
+                    pos: prop.rest_pos[i].to_array(),
+                    normal: prop.rest_norm[i].to_array(),
+                    uv: prop.dyn_verts[i].uv,
+                    joints: [slot, 0, 0, 0],
+                    weights: [1.0, 0.0, 0.0, 0.0],
+                })
+                .collect();
+        }
+
+        for (ai, prop) in self.acc_prims.iter_mut().enumerate() {
+            let slot = self.gpu_acc_slot[ai] as u16;
+            prop.gpu_verts = (0..prop.dyn_verts.len())
+                .map(|i| GpuVertex {
+                    pos: prop.rest_pos[i].to_array(),
+                    normal: prop.rest_norm[i].to_array(),
+                    uv: prop.dyn_verts[i].uv,
+                    joints: [slot, 0, 0, 0],
+                    weights: [1.0, 0.0, 0.0, 0.0],
+                })
+                .collect();
+        }
+
+        self.morph_dirty = vec![true; self.primitives.len()];
+        self.prev_morph_weights = self.morph_weights.iter().map(|mw| vec![0.0; mw.len()]).collect();
+        self.sync_gpu_skin_and_morphs();
+    }
+
+    pub fn sync_gpu_skin_and_morphs(&mut self) {
+        let root_m = Mat4::from_translation(self.root_pos) * Mat4::from_rotation_y(self.root_yaw);
+        self.gpu_skin_mats[0] = Mat4::IDENTITY.to_cols_array_2d();
+        self.gpu_skin_mats[1] = root_m.to_cols_array_2d();
+
+        for (si, joints) in self.skins_joints.iter().enumerate() {
+            let base = self.gpu_skin_offsets[si];
+            let ibms = &self.skins_inv_bind[si];
+            for (ji, &node_idx) in joints.iter().enumerate() {
+                self.gpu_skin_mats[base + ji] = (root_m * self.global_pose[node_idx] * ibms[ji]).to_cols_array_2d();
+            }
+        }
+
+        for (pid, prim) in self.primitives.iter().enumerate() {
+            let slot = self.gpu_prim_rigid_slot[pid];
+            if slot != 0 {
+                let node_idx = prim.fixed_node.unwrap_or(0);
+                self.gpu_skin_mats[slot] = (root_m * self.global_pose[node_idx]).to_cols_array_2d();
+            }
+        }
+
+        if self.bone_idx.contains_key("Spine") {
+            let sp_frame = self.get_keytar_spine_frame();
+            if self.keytar_mode != KeytarMode::Hidden {
+                let kt_world = root_m * self.get_keytar_current_frame_skel();
+                for (ki, prop) in self.keytar_prims.iter().enumerate() {
+                    let slot = self.gpu_keytar_slot[ki];
+                    if slot != 0 {
+                        self.gpu_skin_mats[slot] = (kt_world * prop.local_xform).to_cols_array_2d();
+                    }
+                }
+            }
+            let acc_world = root_m * sp_frame;
+            for (ai, prop) in self.acc_prims.iter().enumerate() {
+                let slot = self.gpu_acc_slot[ai];
+                self.gpu_skin_mats[slot] = (acc_world * prop.local_xform).to_cols_array_2d();
+            }
+        }
+
+        if let Some(kt_skel) = self.keytar_tilted_frame_skel() {
+            let kw = root_m * kt_skel;
+            let obbs = self.keytar_obb_defs();
+            self.gpu_kt_shield = KeytarShieldUniform {
+                kt_world: kw.to_cols_array_2d(),
+                kt_world_inv: kw.inverse().to_cols_array_2d(),
+                obb0_c: [obbs[0].0.x, obbs[0].0.y, obbs[0].0.z, 0.0],
+                obb0_h: [obbs[0].1.x, obbs[0].1.y, obbs[0].1.z, 0.0],
+                obb1_c: [obbs[1].0.x, obbs[1].0.y, obbs[1].0.z, 0.0],
+                obb1_h: [obbs[1].1.x, obbs[1].1.y, obbs[1].1.z, 0.0],
+                flags: [1.0, if self.keytar_sling_t > 0.5 { 1.0 } else { 0.0 }, 0.0, 0.0],
+            };
+        } else {
+            self.gpu_kt_shield.flags[0] = 0.0;
+        }
+
+        for pid in 0..self.primitives.len() {
+            let prim = &mut self.primitives[pid];
+            if !prim.visible {
+                continue;
+            }
+            if prim.is_dynamic_vb {
+                for (gv, dv) in prim.gpu_verts.iter_mut().zip(prim.dyn_verts.iter()) {
+                    gv.pos = dv.pos;
+                    gv.normal = dv.normal;
+                }
+            } else if prim.has_morphs_static {
+                let mw = &self.morph_weights[pid];
+                let prev = &mut self.prev_morph_weights[pid];
+                let changed = mw.iter().zip(prev.iter()).any(|(&a, &b)| (a - b).abs() > 1e-4);
+                if changed {
+                    for i in 0..prim.rest_pos.len() {
+                        prim.gpu_verts[i].pos = prim.rest_pos[i].to_array();
+                        prim.gpu_verts[i].normal = prim.rest_norm[i].to_array();
+                    }
+                    for (ti, &w) in mw.iter().enumerate() {
+                        if w > 1e-4 {
+                            for &(vi, dp, dn) in &prim.morph_sparse[ti] {
+                                let gv = &mut prim.gpu_verts[vi as usize];
+                                gv.pos[0] += dp.x * w;
+                                gv.pos[1] += dp.y * w;
+                                gv.pos[2] += dp.z * w;
+                                gv.normal[0] += dn.x * w;
+                                gv.normal[1] += dn.y * w;
+                                gv.normal[2] += dn.z * w;
+                            }
+                        }
+                    }
+                    for gv in &mut prim.gpu_verts {
+                        gv.normal = Vec3::from_array(gv.normal).normalize_or(Vec3::Y).to_array();
+                    }
+                    prev.copy_from_slice(mw);
+                    self.morph_dirty[pid] = true;
+                }
+            }
+        }
+
+        if self.keytar_mode != KeytarMode::Hidden {
+            for prop in &mut self.keytar_prims {
+                if prop.is_strap {
+                    for (gv, dv) in prop.gpu_verts.iter_mut().zip(prop.dyn_verts.iter()) {
+                        gv.pos = dv.pos;
+                        gv.normal = dv.normal;
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn evaluate_desktop_frame(&mut self) {
+        let root_m = Mat4::from_translation(self.root_pos) * Mat4::from_rotation_y(self.root_yaw);
+        let root_rot = Mat3::from_mat4(root_m);
+
+        for pid in 0..self.primitives.len() {
+            if !self.primitives[pid].visible || !self.primitives[pid].is_dynamic_vb {
+                continue;
+            }
+            let mut wrote_cloth = false;
+            if let Some((zone, surf_idx)) = self.primitives[pid].cloth_binding {
+                let sim = if zone == ClothZone::Sleeves {
+                    self.sleeve_sim.as_ref()
+                } else {
+                    self.skirt_sim.as_ref()
+                };
+                if let Some(s) = sim {
+                    let prim = &mut self.primitives[pid];
+                    s.write_vertex_slice(surf_idx, &mut prim.dyn_verts);
+                    for v in &mut prim.dyn_verts {
+                        let wp = root_m.transform_point3(Vec3::from_array(v.pos));
+                        let wn = (root_rot * Vec3::from_array(v.normal)).normalize_or(Vec3::Y);
+                        v.pos = wp.to_array();
+                        v.normal = wn.to_array();
+                    }
+                    wrote_cloth = true;
+                }
+            }
+            if !wrote_cloth {
+                if let Some(si) = self.primitives[pid].skin_idx {
+                let joints = &self.skins_joints[si];
+                let ibms = &self.skins_inv_bind[si];
+                let mats: Vec<Mat4> = joints
+                    .iter()
+                    .enumerate()
+                    .map(|(ji, &node_idx)| root_m * self.global_pose[node_idx] * ibms[ji])
+                    .collect();
+                let prim = &mut self.primitives[pid];
+                for i in 0..prim.rest_pos.len() {
+                    let p = prim.rest_pos[i];
+                    let n = prim.rest_norm[i];
+                    let js = prim.joints[i];
+                    let ws = prim.weights[i];
+                    let mut wp = Vec3::ZERO;
+                    let mut wn = Vec3::ZERO;
+                    let mut wsum = 0.0_f32;
+                    for k in 0..4 {
+                        let w = ws[k];
+                        if w > 0.0001 {
+                            let m = mats[js[k] as usize];
+                            wp += m.transform_point3(p) * w;
+                            wn += (Mat3::from_mat4(m) * n) * w;
+                            wsum += w;
+                        }
+                    }
+                    if wsum < 0.001 {
+                        wp = root_m.transform_point3(p);
+                        wn = root_rot * n;
+                    }
+                    prim.dyn_verts[i].pos = wp.to_array();
+                    prim.dyn_verts[i].normal = wn.normalize_or(Vec3::Y).to_array();
+                }
+                }
+            }
+        }
+
+        self.apply_cloth_and_strap_shields(root_m, root_rot, false);
+        self.sync_gpu_skin_and_morphs();
+    }
+
+    fn apply_cloth_and_strap_shields(&mut self, root_m: Mat4, root_rot: Mat3, apply_rigid_body_shields: bool) {
+        let gp = |name: &str| -> Option<Vec3> {
+            self.bone_idx
+                .get(name)
+                .map(|&idx| root_m.transform_point3(self.global_pose[idx].w_axis.truncate()))
+        };
+        let lua = gp("LeftUpperArm");
+        let lla = gp("LeftLowerArm");
+        let lha = gp("LeftHand");
+        let rua = gp("RightUpperArm");
+        let rla = gp("RightLowerArm");
+        let rha = gp("RightHand");
+        let hips = gp("Hips");
+        let uchest = gp("UpperChest").or_else(|| gp("Chest"));
+        let head_c = gp("Head").map(|h| h + root_rot * Vec3::new(0.0, 0.07, 0.0));
+        let l_uleg = gp("LeftUpperLeg");
+        let l_lleg = gp("LeftLowerLeg");
+        let r_uleg = gp("RightUpperLeg");
+        let r_lleg = gp("RightLowerLeg");
+
+        let lr_sep = if let (Some(lla_p), Some(rla_p), Some(lha_p), Some(rha_p)) = (lla, rla, lha, rha) {
+            let d_arm = (lla_p - rla_p).length().min((lha_p - rha_p).length());
+            if d_arm < 0.40 {
+                let mid = 0.5 * (lha_p + rha_p);
+                let n_lr = (lha_p - rha_p).normalize_or(root_rot * Vec3::NEG_X);
+                let w_sep = ((0.40 - d_arm) / 0.16).clamp(0.0, 1.0);
+                Some((mid, n_lr, w_sep))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let kt_skel_opt = self.keytar_tilted_frame_skel();
+        let kt_world_pair = kt_skel_opt.map(|ks| {
+            let kw = root_m * ks;
+            (kw, kw.inverse(), self.keytar_obb_defs())
+        });
+        let z_l_arm = kt_world_pair
+            .as_ref()
+            .and_then(|(_, kinv, _)| lla.map(|p| kinv.transform_point3(p).z))
+            .unwrap_or(0.0);
+        let z_r_arm = kt_world_pair
+            .as_ref()
+            .and_then(|(_, kinv, _)| rla.map(|p| kinv.transform_point3(p).z))
+            .unwrap_or(0.0);
+        let is_back = self.keytar_sling_t > 0.5;
+
+        let body_and_arm_pass = |wp: Vec3, is_left: bool, rest_ax: f32| -> Vec3 {
+            let mut out = wp;
+            if is_left {
+                if let (Some(a), Some(b)) = (lua, lla) { out = push_tapered_capsule_v(out, a, b, 0.050, 0.049); }
+                if let (Some(a), Some(b)) = (lla, lha) { out = push_tapered_capsule_v(out, a, b, 0.049, 0.048); }
+            } else {
+                if let (Some(a), Some(b)) = (rua, rla) { out = push_tapered_capsule_v(out, a, b, 0.050, 0.049); }
+                if let (Some(a), Some(b)) = (rla, rha) { out = push_tapered_capsule_v(out, a, b, 0.049, 0.048); }
+            }
+            if is_left {
+                if let (Some(a), Some(b)) = (rua, rla) { out = push_tapered_capsule_v(out, a, b, 0.056, 0.056); }
+                if let (Some(a), Some(b)) = (rla, rha) { out = push_tapered_capsule_v(out, a, b, 0.056, 0.052); }
+            } else {
+                if let (Some(a), Some(b)) = (lua, lla) { out = push_tapered_capsule_v(out, a, b, 0.056, 0.056); }
+                if let (Some(a), Some(b)) = (lla, lha) { out = push_tapered_capsule_v(out, a, b, 0.056, 0.052); }
+            }
+            if rest_ax >= 0.175 {
+                if let (Some(a), Some(b)) = (hips, uchest) {
+                    out = push_tapered_capsule_v(out, a, b, 0.096, 0.096);
+                }
+                if let Some(hc) = head_c {
+                    let d = out - hc;
+                    let len = d.length();
+                    if len < 0.104 {
+                        out = hc + d.normalize_or(Vec3::Y) * 0.104;
+                    }
+                }
+            }
+            if let (Some(a), Some(b)) = (l_uleg, l_lleg) {
+                out = push_tapered_capsule_v(out, a, b, 0.074, 0.066);
+            }
+            if let (Some(a), Some(b)) = (r_uleg, r_lleg) {
+                out = push_tapered_capsule_v(out, a, b, 0.074, 0.066);
+            }
+            if let Some((mid, n_lr, w_sep)) = lr_sep {
+                let signed = (out - mid).dot(n_lr);
+                let factor = 0.88 * w_sep;
+                if is_left && signed < 0.012 {
+                    out += n_lr * ((0.012 - signed) * factor);
+                } else if !is_left && signed > -0.012 {
+                    out -= n_lr * ((signed + 0.012) * factor);
+                }
+            }
+            for _ in 0..8 {
+                if is_left {
+                    if let (Some(a), Some(b)) = (lua, lla) { out = push_tapered_capsule_v(out, a, b, 0.0475, 0.0468); }
+                    if let (Some(a), Some(b)) = (lla, lha) { out = push_tapered_capsule_v(out, a, b, 0.0468, 0.0460); }
+                } else {
+                    if let (Some(a), Some(b)) = (rua, rla) { out = push_tapered_capsule_v(out, a, b, 0.0475, 0.0468); }
+                    if let (Some(a), Some(b)) = (rla, rha) { out = push_tapered_capsule_v(out, a, b, 0.0468, 0.0460); }
+                }
+                if rest_ax >= 0.175 {
+                    if let (Some(a), Some(b)) = (hips, uchest) {
+                        out = push_tapered_capsule_v(out, a, b, 0.0928, 0.0928);
+                    }
+                    if let Some(hc) = head_c {
+                        let d = out - hc;
+                        let len = d.length();
+                        if len < 0.1008 {
+                            out = hc + d.normalize_or(Vec3::Y) * 0.1008;
+                        }
+                    }
+                }
+            }
+            out
+        };
+
+        for prim in &mut self.primitives {
+            if !prim.visible {
+                continue;
+            }
+            if prim.mesh_name == "IrohaWideSleeves" {
+                for i in 0..prim.dyn_verts.len() {
+                    let rest_ax = prim.rest_pos[i].x.abs();
+                    if rest_ax < 0.145 {
+                        continue;
+                    }
+                    let is_left = prim.rest_pos[i].x < 0.0;
+                    let mut wp = Vec3::from_array(prim.dyn_verts[i].pos);
+                    for _ in 0..2 {
+                        wp = body_and_arm_pass(wp, is_left, rest_ax);
+                        if let Some((kw, kinv, obbs)) = kt_world_pair {
+                            let prefer_front = if is_left { z_l_arm < obbs[0].0.z } else { z_r_arm < obbs[0].0.z };
+                            let pk = kinv.transform_point3(wp);
+                            let pk_out = push_out_of_keytar_pair(pk, obbs, 0.004, prefer_front);
+                            if pk_out != pk {
+                                wp = kw.transform_point3(pk_out);
+                            }
+                        }
+                    }
+                    let wp_cand = body_and_arm_pass(wp, is_left, rest_ax);
+                    if let Some((kw, kinv, obbs)) = kt_world_pair {
+                        let p_chk = kinv.transform_point3(wp_cand);
+                        let in_kt = obbs.iter().any(|&(c, h)| {
+                            let d = (p_chk - c).abs();
+                            d.x < h.x + 0.0005 && d.y < h.y + 0.0005 && d.z < h.z + 0.0005
+                        });
+                        if !in_kt {
+                            wp = wp_cand;
+                        } else {
+                            let prefer_front = if is_left { z_l_arm < obbs[0].0.z } else { z_r_arm < obbs[0].0.z };
+                            let mut w_slide = wp_cand;
+                            for _ in 0..5 {
+                                let pk_s = kinv.transform_point3(w_slide);
+                                let pk_o = push_out_of_keytar_pair(pk_s, obbs, 0.0008, prefer_front);
+                                if pk_o != pk_s {
+                                    w_slide = kw.transform_point3(pk_o);
+                                }
+                                if is_left {
+                                    if let (Some(a), Some(b)) = (lua, lla) { w_slide = push_tapered_capsule_v(w_slide, a, b, 0.0478, 0.0472); }
+                                    if let (Some(a), Some(b)) = (lla, lha) { w_slide = push_tapered_capsule_v(w_slide, a, b, 0.0472, 0.0464); }
+                                } else {
+                                    if let (Some(a), Some(b)) = (rua, rla) { w_slide = push_tapered_capsule_v(w_slide, a, b, 0.0478, 0.0472); }
+                                    if let (Some(a), Some(b)) = (rla, rha) { w_slide = push_tapered_capsule_v(w_slide, a, b, 0.0472, 0.0464); }
+                                }
+                                if rest_ax >= 0.175 {
+                                    if let (Some(a), Some(b)) = (hips, uchest) {
+                                        w_slide = push_tapered_capsule_v(w_slide, a, b, 0.0928, 0.0928);
+                                    }
+                                    if let Some(hc) = head_c {
+                                        let d = w_slide - hc;
+                                        let len = d.length();
+                                        if len < 0.1008 {
+                                            w_slide = hc + d.normalize_or(Vec3::Y) * 0.1008;
+                                        }
+                                    }
+                                }
+                            }
+                            let pk_fin = kinv.transform_point3(w_slide);
+                            let pk_fin_o = push_out_of_keytar_pair(pk_fin, obbs, 0.0006, prefer_front);
+                            if pk_fin_o != pk_fin {
+                                w_slide = kw.transform_point3(pk_fin_o);
+                            }
+                            wp = w_slide;
+                        }
+                    } else {
+                        wp = wp_cand;
+                    }
+                    prim.dyn_verts[i].pos = wp.to_array();
+                }
+                continue;
+            }
+
+            if let Some((kw, kinv, obbs)) = kt_world_pair {
+                let sk = self.mat_shield_kinds[prim.material_idx];
+                if sk < 0.5 {
+                    continue;
+                }
+                if !apply_rigid_body_shields && !prim.is_dynamic_vb {
+                    continue;
+                }
+                let is_body_skin = sk < 1.5;
+                let margin = if is_body_skin { 0.005 } else { 0.009 };
+                let prefer_front_surf = if is_body_skin { !is_back } else { is_back };
+                for i in 0..prim.dyn_verts.len() {
+                    let wp = Vec3::from_array(prim.dyn_verts[i].pos);
+                    let pk = kinv.transform_point3(wp);
+                    let pk_out = push_out_of_keytar_pair(pk, obbs, margin, prefer_front_surf);
+                    if pk_out != pk {
+                        prim.dyn_verts[i].pos = kw.transform_point3(pk_out).to_array();
+                    }
+                }
+            }
+        }
+
+        if self.bone_idx.contains_key("Spine") && self.keytar_mode != KeytarMode::Hidden {
+            let sp_frame = self.get_keytar_spine_frame();
+            let kt_strap_world = root_m * sp_frame;
+            let kt_strap_rot = Mat3::from_mat4(kt_strap_world);
+
+            const N_SEG: usize = 36;
+            const N_RING: usize = 8;
+            let has_strap = self.keytar_prims.iter().any(|p| p.is_strap);
+            let mut strap_c = Vec::new();
+            if has_strap {
+                strap_c.reserve(N_SEG + 1);
+                for s in 0..=N_SEG {
+                    strap_c.push(self.sample_dynamic_strap_point_sp((s as f32) / (N_SEG as f32)));
+                }
+            }
+
+            for prop in &mut self.keytar_prims {
+                if prop.is_strap && strap_c.len() == N_SEG + 1 && prop.dyn_verts.len() == (N_SEG + 1) * N_RING {
+                    for s in 0..=N_SEG {
+                        let c = strap_c[s];
+                        let prev = strap_c[s.saturating_sub(1)];
+                        let next = strap_c[(s + 1).min(N_SEG)];
+                        let tang = (next - prev).normalize_or(Vec3::X);
+                        let mut rad = Vec3::new(c.x, 0.0, c.z + 0.010);
+                        if s >= 10 && s <= 26 && c.y > 0.25 {
+                            rad = Vec3::new(c.x * 0.4, c.y - 0.19, c.z + 0.01);
+                        }
+                        let mut n_out = (rad - tang * rad.dot(tang)).normalize_or(Vec3::Z);
+                        if n_out.length_squared() < 0.5 {
+                            n_out = tang.cross(Vec3::Y).normalize_or(Vec3::Z);
+                        }
+                        let b_side = tang.cross(n_out).normalize_or(Vec3::Y);
+                        for r in 0..N_RING {
+                            let ang = (r as f32) * std::f32::consts::TAU / (N_RING as f32);
+                            let ca = ang.cos();
+                            let sa = ang.sin();
+                            let local_n = (b_side * ca * 0.25 + n_out * sa).normalize_or(n_out);
+                            let p_sp = c + b_side * (0.016 * ca) + n_out * (0.004 * sa);
+                            let idx = s * N_RING + r;
+                            prop.dyn_verts[idx].pos = kt_strap_world.transform_point3(p_sp).to_array();
+                            prop.dyn_verts[idx].normal = (kt_strap_rot * local_n).normalize_or(Vec3::Y).to_array();
+                        }
+                    }
+                }
+            }
+        }
     }
 
     pub fn evaluate_world_vertices(&mut self) {
@@ -1957,20 +4259,13 @@ impl VrmAvatar {
             }
         }
 
-        // Update Forma Keytar & Accessories attached to Spine
-        if self.bone_idx.contains_key("Spine") {
-            let sp_frame = self.get_keytar_spine_frame();
-            let kt_mode_m = match self.keytar_mode {
-                KeytarMode::Front => Mat4::IDENTITY,
-                KeytarMode::Back => {
-                    Mat4::from_translation(Vec3::new(0.0, 0.06, 0.03))
-                        * Mat4::from_rotation_y(std::f32::consts::PI)
-                }
-                KeytarMode::Hidden => Mat4::IDENTITY,
-            };
-            let kt_world = root_m * sp_frame * kt_mode_m;
+        self.apply_cloth_and_strap_shields(root_m, root_rot, true);
+
+        // Update rigid Keytar & Accessories in dyn_verts for headless CPU geometry audits
+        if self.bone_idx.contains_key("Spine") && self.keytar_mode != KeytarMode::Hidden {
+            let kt_world = root_m * self.get_keytar_current_frame_skel();
             for prop in &mut self.keytar_prims {
-                if self.keytar_mode == KeytarMode::Hidden || (prop.is_strap && self.keytar_mode == KeytarMode::Back) {
+                if prop.is_strap {
                     continue;
                 }
                 let m = kt_world * prop.local_xform;
@@ -1980,7 +4275,9 @@ impl VrmAvatar {
                     prop.dyn_verts[i].normal = (rot * prop.rest_norm[i]).normalize_or(Vec3::Y).to_array();
                 }
             }
-
+        }
+        if self.bone_idx.contains_key("Spine") {
+            let sp_frame = self.get_keytar_spine_frame();
             let acc_world = root_m * sp_frame;
             for prop in &mut self.acc_prims {
                 let m = acc_world * prop.local_xform;
@@ -1991,5 +4288,678 @@ impl VrmAvatar {
                 }
             }
         }
+        self.sync_gpu_skin_and_morphs();
+    }
+
+    pub fn measure_sleeve_keytar_penetration(&self) -> f32 {
+        let Some(kt_skel) = self.keytar_tilted_frame_skel() else {
+            return 0.0;
+        };
+        let root_m = Mat4::from_translation(self.root_pos) * Mat4::from_rotation_y(self.root_yaw);
+        let kt_world_inv = (root_m * kt_skel).inverse();
+        let obbs = self.keytar_obb_defs();
+        let mut max_pen = 0.0_f32;
+        for prim in &self.primitives {
+            if !prim.visible || prim.mesh_name != "IrohaWideSleeves" {
+                continue;
+            }
+            for v in &prim.dyn_verts {
+                let p_k = kt_world_inv.transform_point3(Vec3::from_array(v.pos));
+                for &(c, h) in &obbs {
+                    let d = (p_k - c).abs();
+                    if d.x < h.x && d.y < h.y && d.z < h.z {
+                        let pen = (h.x - d.x).min(h.y - d.y).min(h.z - d.z);
+                        max_pen = max_pen.max(pen);
+                    }
+                }
+            }
+        }
+        max_pen
+    }
+
+    pub fn measure_self_collision_metrics(&self) -> [f32; 3] {
+        // [arm_arm_pen, sleeve_arm_pen, sleeve_kt_pen]
+        let mut arm_arm = 0.0_f32;
+        if let (Some(&ll), Some(&lh), Some(&rl), Some(&rh)) = (
+            self.bone_idx.get("LeftLowerArm"),
+            self.bone_idx.get("LeftHand"),
+            self.bone_idx.get("RightLowerArm"),
+            self.bone_idx.get("RightHand"),
+        ) {
+            let l_el = self.global_pose[ll].w_axis.truncate();
+            let l_ha = self.global_pose[lh].w_axis.truncate();
+            let l_tip = l_ha + (l_ha - l_el).normalize_or_zero() * 0.105;
+            let r_el = self.global_pose[rl].w_axis.truncate();
+            let r_ha = self.global_pose[rh].w_axis.truncate();
+            let r_tip = r_ha + (r_ha - r_el).normalize_or_zero() * 0.105;
+            let l_caps = [(l_el, l_ha, 0.044_f32), (l_ha, l_tip, 0.040_f32)];
+            let r_caps = [(r_el, r_ha, 0.044_f32), (r_ha, r_tip, 0.040_f32)];
+            for (la, lb, lr) in l_caps {
+                for (ra, rb, rr) in r_caps {
+                    let (pl, pr) = seg_seg_closest_v(la, lb, ra, rb);
+                    arm_arm = arm_arm.max((lr + rr) - (pl - pr).length());
+                }
+            }
+        }
+
+        let root_m = Mat4::from_translation(self.root_pos) * Mat4::from_rotation_y(self.root_yaw);
+        let mut sleeve_arm = 0.0_f32;
+        if let (Some(&lu), Some(&ll), Some(&lh), Some(&ru), Some(&rl), Some(&rh)) = (
+            self.bone_idx.get("LeftUpperArm"),
+            self.bone_idx.get("LeftLowerArm"),
+            self.bone_idx.get("LeftHand"),
+            self.bone_idx.get("RightUpperArm"),
+            self.bone_idx.get("RightLowerArm"),
+            self.bone_idx.get("RightHand"),
+        ) {
+            let lua = root_m.transform_point3(self.global_pose[lu].w_axis.truncate());
+            let lla = root_m.transform_point3(self.global_pose[ll].w_axis.truncate());
+            let lha = root_m.transform_point3(self.global_pose[lh].w_axis.truncate());
+            let rua = root_m.transform_point3(self.global_pose[ru].w_axis.truncate());
+            let rla = root_m.transform_point3(self.global_pose[rl].w_axis.truncate());
+            let rha = root_m.transform_point3(self.global_pose[rh].w_axis.truncate());
+            for prim in &self.primitives {
+                if !prim.visible || prim.mesh_name != "IrohaWideSleeves" {
+                    continue;
+                }
+                for (i, v) in prim.dyn_verts.iter().enumerate() {
+                    if prim.rest_pos[i].x.abs() < 0.145 {
+                        continue;
+                    }
+                    let wp = Vec3::from_array(v.pos);
+                    let (a0, b0, c0) = if prim.rest_pos[i].x < 0.0 {
+                        (lua, lla, lha)
+                    } else {
+                        (rua, rla, rha)
+                    };
+                    let d1 = seg_dist_v(wp, a0, b0);
+                    let d2 = seg_dist_v(wp, b0, c0);
+                    sleeve_arm = sleeve_arm.max(0.0465 - d1).max(0.0455 - d2);
+                }
+            }
+        }
+        [arm_arm, sleeve_arm, self.measure_sleeve_keytar_penetration()]
+    }
+
+    pub fn audit_all_collisions(&self) -> SimCollisionReport {
+        let [arm_arm, sleeve_arm, wide_sleeves_kt] = self.measure_self_collision_metrics();
+        let mut rep = SimCollisionReport {
+            hands_arms_kt: self.measure_arm_keytar_bone_penetration(),
+            arm_arm,
+            sleeve_arm,
+            wide_sleeves_kt,
+            ..Default::default()
+        };
+
+        let root_m = Mat4::from_translation(self.root_pos) * Mat4::from_rotation_y(self.root_yaw);
+        let root_rot = Mat3::from_mat4(root_m);
+        let gp = |name: &str| -> Option<Vec3> {
+            self.bone_idx
+                .get(name)
+                .map(|&idx| root_m.transform_point3(self.global_pose[idx].w_axis.truncate()))
+        };
+        let hips = gp("Hips");
+        let uchest = gp("UpperChest").or_else(|| gp("Chest"));
+        let neck = gp("Neck");
+        let head_top = gp("Head").map(|h| h + root_rot * Vec3::new(0.0, 0.125, -0.005));
+        let head_c = gp("Head").map(|h| h + root_rot * Vec3::new(0.0, 0.07, 0.0));
+        let l_uleg = gp("LeftUpperLeg");
+        let l_lleg = gp("LeftLowerLeg");
+        let l_foot = gp("LeftFoot");
+        let r_uleg = gp("RightUpperLeg");
+        let r_lleg = gp("RightLowerLeg");
+        let r_foot = gp("RightFoot");
+
+        if let (Some(lk), Some(rk)) = (l_lleg, r_lleg) {
+            rep.leg_leg = rep.leg_leg.max(0.110 - (lk - rk).length());
+        }
+        if let (Some(lf), Some(rf)) = (l_foot, r_foot) {
+            rep.leg_leg = rep.leg_leg.max(0.100 - (lf - rf).length());
+        }
+
+        for side in ["Left", "Right"] {
+            if let (Some(el), Some(ha)) = (gp(&format!("{side}LowerArm")), gp(&format!("{side}Hand"))) {
+                let tip = ha + (ha - el).normalize_or_zero() * 0.065;
+                for pt in [ha, tip] {
+                    if let (Some(a), Some(b)) = (hips, uchest) {
+                        rep.arm_torso_head = rep.arm_torso_head.max(0.095 - seg_dist_v(pt, a, b));
+                    }
+                    if let (Some(nk), Some(ht)) = (neck, head_top) {
+                        rep.arm_torso_head = rep.arm_torso_head.max(0.080 - seg_dist_v(pt, nk, ht));
+                    }
+                }
+            }
+        }
+
+        let kt_pair = self.keytar_tilted_frame_skel().map(|kt_skel| {
+            ((root_m * kt_skel).inverse(), self.keytar_obb_defs())
+        });
+
+        for prim in &self.primitives {
+            if !prim.visible {
+                continue;
+            }
+            if prim.mesh_name == "IrohaWideSleeves" {
+                for (i, v) in prim.dyn_verts.iter().enumerate() {
+                    if prim.rest_pos[i].x.abs() < 0.175 {
+                        continue;
+                    }
+                    let wp = Vec3::from_array(v.pos);
+                    if let (Some(a), Some(b)) = (hips, uchest) {
+                        rep.sleeve_torso_head = rep.sleeve_torso_head.max(0.092 - seg_dist_v(wp, a, b));
+                    }
+                    if let Some(hc) = head_c {
+                        rep.sleeve_torso_head = rep.sleeve_torso_head.max(0.100 - (wp - hc).length());
+                    }
+                }
+                continue;
+            }
+
+            let mname = self.materials[prim.material_idx].name.to_lowercase();
+            let is_skirt = prim.mesh_name == "IrohaSoftSkirt";
+            let is_foxtail = mname.contains("foxtail");
+            let is_skin = mname.contains("body") && mname.contains("skin");
+            let is_cloth = mname.contains("cloth") || mname.contains("onepiece");
+            let is_hair = mname.contains("hair");
+
+            if is_skirt {
+                for v in &prim.dyn_verts {
+                    let wp = Vec3::from_array(v.pos);
+                    if let (Some(a), Some(b)) = (l_uleg, l_lleg) {
+                        let d = seg_dist_v(wp, a, b);
+                        rep.skirt_leg = rep.skirt_leg.max(0.068 - d);
+                    }
+                    if let (Some(a), Some(b)) = (r_uleg, r_lleg) {
+                        let d = seg_dist_v(wp, a, b);
+                        rep.skirt_leg = rep.skirt_leg.max(0.068 - d);
+                    }
+                }
+            }
+
+            let Some((ref kt_world_inv, obbs)) = kt_pair else {
+                continue;
+            };
+            if !is_skirt && !is_foxtail && !is_skin && !is_cloth && !is_hair {
+                continue;
+            }
+            for v in &prim.dyn_verts {
+                let p_k = kt_world_inv.transform_point3(Vec3::from_array(v.pos));
+                let mut p = 0.0_f32;
+                for &(c, h) in &obbs {
+                    let d = (p_k - c).abs();
+                    if d.x < h.x && d.y < h.y && d.z < h.z {
+                        p = p.max((h.x - d.x).min(h.y - d.y).min(h.z - d.z));
+                    }
+                }
+                if p <= 0.0 {
+                    continue;
+                }
+                if is_skirt {
+                    rep.skirt_kt = rep.skirt_kt.max(p);
+                } else if is_foxtail {
+                    rep.foxtail_kt = rep.foxtail_kt.max(p);
+                } else if is_skin {
+                    rep.hands_arms_kt = rep.hands_arms_kt.max(p);
+                } else if is_hair {
+                    rep.hair_kt = rep.hair_kt.max(p);
+                } else if is_cloth {
+                    rep.torso_clothes_kt = rep.torso_clothes_kt.max(p);
+                }
+            }
+        }
+        rep
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SimCollisionReport {
+    pub hands_arms_kt: f32,
+    pub torso_clothes_kt: f32,
+    pub wide_sleeves_kt: f32,
+    pub skirt_kt: f32,
+    pub foxtail_kt: f32,
+    pub hair_kt: f32,
+    pub arm_arm: f32,
+    pub arm_torso_head: f32,
+    pub leg_leg: f32,
+    pub sleeve_arm: f32,
+    pub sleeve_torso_head: f32,
+    pub skirt_leg: f32,
+}
+
+impl SimCollisionReport {
+    pub fn max_keytar_pen(&self) -> f32 {
+        self.hands_arms_kt
+            .max(self.torso_clothes_kt)
+            .max(self.wide_sleeves_kt)
+            .max(self.skirt_kt)
+            .max(self.foxtail_kt)
+            .max(self.hair_kt)
+    }
+
+    pub fn merge_max(&mut self, o: &Self) {
+        self.hands_arms_kt = self.hands_arms_kt.max(o.hands_arms_kt);
+        self.torso_clothes_kt = self.torso_clothes_kt.max(o.torso_clothes_kt);
+        self.wide_sleeves_kt = self.wide_sleeves_kt.max(o.wide_sleeves_kt);
+        self.skirt_kt = self.skirt_kt.max(o.skirt_kt);
+        self.foxtail_kt = self.foxtail_kt.max(o.foxtail_kt);
+        self.hair_kt = self.hair_kt.max(o.hair_kt);
+        self.arm_arm = self.arm_arm.max(o.arm_arm);
+        self.arm_torso_head = self.arm_torso_head.max(o.arm_torso_head);
+        self.leg_leg = self.leg_leg.max(o.leg_leg);
+        self.sleeve_arm = self.sleeve_arm.max(o.sleeve_arm);
+        self.sleeve_torso_head = self.sleeve_torso_head.max(o.sleeve_torso_head);
+        self.skirt_leg = self.skirt_leg.max(o.skirt_leg);
+    }
+}
+
+pub fn push_out_of_keytar_pair(
+    p_k: Vec3,
+    obbs: [(Vec3, Vec3); 2],
+    margin: f32,
+    prefer_front_z: bool,
+) -> Vec3 {
+    let mut cur = p_k;
+    for _pass in 0..2 {
+        for (idx, &(c, h)) in obbs.iter().enumerate() {
+            let he = h + Vec3::splat(margin);
+            let d = cur - c;
+            if d.x.abs() >= he.x || d.y.abs() >= he.y || d.z.abs() >= he.z {
+                continue;
+            }
+            let pen_z_front = cur.z - (c.z - he.z);
+            let pen_z_back = (c.z + he.z) - cur.z;
+            let pen_y_top = (c.y + he.y) - cur.y;
+            let pen_y_bot = cur.y - (c.y - he.y);
+            let pen_x_pos = (c.x + he.x) - cur.x;
+            let pen_x_neg = cur.x - (c.x - he.x);
+
+            let (z_pref_pen, z_pref_val) = if prefer_front_z {
+                (pen_z_front, c.z - he.z)
+            } else {
+                (pen_z_back, c.z + he.z)
+            };
+
+            let mut p_out = Vec3::new(cur.x, cur.y, z_pref_val);
+            let mut best_alt = z_pref_pen;
+            // Disallow exiting into the internal seam between Body OBB (0) and Neck OBB (1)
+            let cands = [
+                (pen_y_top, Vec3::new(cur.x, c.y + he.y, cur.z), true),
+                (pen_y_bot, Vec3::new(cur.x, c.y - he.y, cur.z), true),
+                (pen_x_pos, Vec3::new(c.x + he.x, cur.y, cur.z), idx != 1),
+                (pen_x_neg, Vec3::new(c.x - he.x, cur.y, cur.z), idx != 0),
+            ];
+            for (pen, cand, allowed) in cands {
+                if allowed && pen + 0.012 < best_alt && pen < z_pref_pen * 0.70 {
+                    best_alt = pen;
+                    p_out = cand;
+                }
+            }
+            cur = p_out;
+        }
+    }
+    cur
+}
+
+#[inline]
+fn seg_dist_v(p: Vec3, a: Vec3, b: Vec3) -> f32 {
+    let ab = b - a;
+    let l2 = ab.length_squared();
+    let t = if l2 > 1e-10 { ((p - a).dot(ab) / l2).clamp(0.0, 1.0) } else { 0.0 };
+    (p - (a + ab * t)).length()
+}
+
+#[inline]
+fn seg_seg_closest_v(a0: Vec3, a1: Vec3, b0: Vec3, b1: Vec3) -> (Vec3, Vec3) {
+    let d1 = a1 - a0;
+    let d2 = b1 - b0;
+    let r = a0 - b0;
+    let a = d1.dot(d1);
+    let e = d2.dot(d2);
+    let f = d2.dot(r);
+    let (s, t) = if a <= 1e-10 && e <= 1e-10 {
+        (0.0_f32, 0.0_f32)
+    } else if a <= 1e-10 {
+        (0.0_f32, (f / e).clamp(0.0, 1.0))
+    } else {
+        let c = d1.dot(r);
+        if e <= 1e-10 {
+            ((-c / a).clamp(0.0, 1.0), 0.0_f32)
+        } else {
+            let b = d1.dot(d2);
+            let denom = a * e - b * b;
+            let mut s_v = if denom.abs() > 1e-10 {
+                ((b * f - c * e) / denom).clamp(0.0, 1.0)
+            } else {
+                0.0_f32
+            };
+            let mut t_v = (b * s_v + f) / e;
+            if t_v < 0.0 {
+                t_v = 0.0;
+                s_v = (-c / a).clamp(0.0, 1.0);
+            } else if t_v > 1.0 {
+                t_v = 1.0;
+                s_v = ((b - c) / a).clamp(0.0, 1.0);
+            }
+            (s_v, t_v)
+        }
+    };
+    (a0 + d1 * s, b0 + d2 * t)
+}
+
+#[inline]
+fn push_tapered_capsule_v(p: Vec3, a: Vec3, b: Vec3, ra: f32, rb: f32) -> Vec3 {
+    let ab = b - a;
+    let l2 = ab.length_squared();
+    let t = if l2 > 1e-10 { ((p - a).dot(ab) / l2).clamp(0.0, 1.0) } else { 0.0 };
+    let c = a + ab * t;
+    let r = ra + (rb - ra) * t;
+    let diff = p - c;
+    let d2 = diff.length_squared();
+    if d2 < r * r {
+        let dir = if d2 > 1e-10 { diff / d2.sqrt() } else { Vec3::Y };
+        return c + dir * r;
+    }
+    p
+}
+
+#[allow(dead_code)]
+pub fn push_vertex_out_of_obb_smooth(
+    p_k: Vec3,
+    center: Vec3,
+    half: Vec3,
+    margin: f32,
+    prefer_front_z: bool,
+) -> Vec3 {
+    let he = half + Vec3::splat(margin);
+    let cushion = 0.020_f32;
+    let he_soft = he + Vec3::splat(cushion);
+    let d = p_k - center;
+    if d.x.abs() >= he_soft.x || d.y.abs() >= he_soft.y || d.z.abs() >= he_soft.z {
+        return p_k;
+    }
+
+    let pen_z_front = p_k.z - (center.z - he.z);
+    let pen_z_back = (center.z + he.z) - p_k.z;
+    let pen_y_top = (center.y + he.y) - p_k.y;
+    let pen_y_bot = p_k.y - (center.y - he.y);
+    let pen_x_pos = (center.x + he.x) - p_k.x;
+    let pen_x_neg = p_k.x - (center.x - he.x);
+
+    let (z_pref_pen, z_pref_val) = if prefer_front_z {
+        (pen_z_front, center.z - he.z)
+    } else {
+        (pen_z_back, center.z + he.z)
+    };
+
+    let mut p_out = Vec3::new(p_k.x, p_k.y, z_pref_val);
+    let mut best_alt = z_pref_pen;
+    for (pen, cand) in [
+        (pen_y_top, Vec3::new(p_k.x, center.y + he.y, p_k.z)),
+        (pen_y_bot, Vec3::new(p_k.x, center.y - he.y, p_k.z)),
+        (pen_x_pos, Vec3::new(center.x + he.x, p_k.y, p_k.z)),
+        (pen_x_neg, Vec3::new(center.x - he.x, p_k.y, p_k.z)),
+    ] {
+        if pen + 0.015 < best_alt && pen < z_pref_pen * 0.65 {
+            best_alt = pen;
+            p_out = cand;
+        }
+    }
+
+    let inside_hard = d.x.abs() < he.x && d.y.abs() < he.y && d.z.abs() < he.z;
+    if inside_hard {
+        return p_out;
+    }
+    let sx = ((he_soft.x - d.x.abs()) / cushion).clamp(0.0, 1.0);
+    let sy = ((he_soft.y - d.y.abs()) / cushion).clamp(0.0, 1.0);
+    let sz = ((he_soft.z - d.z.abs()) / cushion).clamp(0.0, 1.0);
+    let t = sx.min(sy).min(sz);
+    let blend = t * t * (3.0 - 2.0 * t);
+    let dir = (p_out - p_k).normalize_or(Vec3::Z);
+    p_k + dir * (0.006 * blend * blend)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn keytar_obb_shield_pushes_penetrating_vertex_cleanly() {
+        let center = Vec3::new(0.052, -0.007, -0.172);
+        let half = Vec3::new(0.272, 0.114, 0.038);
+        let inside = Vec3::new(0.05, 0.0, -0.16);
+        let out_back = push_vertex_out_of_obb_smooth(inside, center, half, 0.012, false);
+        assert!(out_back.z >= center.z + half.z + 0.012 - 1e-5, "Expected back exit: {:?}", out_back);
+        let out_front = push_vertex_out_of_obb_smooth(inside, center, half, 0.012, true);
+        assert!(out_front.z <= center.z - half.z - 0.012 + 1e-5, "Expected front exit: {:?}", out_front);
+    }
+
+    #[test]
+    fn arm_arm_and_keytar_sling_helpers_work_cleanly() {
+        // Verify push_tapered_capsule_v keeps sleeve vertices outside forearm radius
+        let a = Vec3::new(-0.30, 1.30, 0.02);
+        let b = Vec3::new(-0.50, 1.30, 0.02);
+        let inside_arm = Vec3::new(-0.40, 1.31, 0.02);
+        let pushed = push_tapered_capsule_v(inside_arm, a, b, 0.052, 0.048);
+        assert!(seg_dist_v(pushed, a, b) >= 0.050 - 1e-4);
+    }
+
+    #[test]
+    fn clamp_arm_limits_and_post_solve_smoother_prevent_twitching() {
+        // Test elbow hyperextension clamp + twist clamp + angular rate cap on a minimal avatar
+        let vrm_path = std::path::Path::new("../avatar-godot/assets/models/iroha_softcloth.vrm");
+        let mut av = VrmAvatar::load(vrm_path, None, None, KeytarMode::Front).expect("load vrm");
+        let ru = av.bone_idx["RightUpperArm"];
+        let rl = av.bone_idx["RightLowerArm"];
+
+        // Inject extreme 100-deg shoulder twist + 45-deg backward elbow hyperextension
+        av.node_r[ru] = av.node_rest_r[ru] * Quat::from_rotation_x(100.0_f32.to_radians());
+        av.node_r[rl] = av.node_rest_r[rl] * Quat::from_rotation_y(-45.0_f32.to_radians());
+        av.clamp_arm_anatomical_limits();
+
+        let rel_u = (av.node_rest_r[ru].inverse() * av.node_r[ru]).normalize();
+        let twist_deg = (2.0 * rel_u.x.atan2(rel_u.w)).abs().to_degrees();
+        assert!(twist_deg <= 56.0, "Shoulder twist should clamp <= 55 deg, got {twist_deg}");
+
+        let rel_l = (av.node_rest_r[rl].inverse() * av.node_r[rl]).normalize();
+        let (ey, _, _) = rel_l.to_euler(glam::EulerRot::YXZ);
+        assert!(ey >= -5.5_f32.to_radians(), "Right elbow hyperextension should clamp >= -5 deg, got {}", ey.to_degrees());
+
+        // Test post-solve smoother caps a 90-deg jump at 60 FPS to <= 4.5 deg/frame
+        av.reset_arm_smoother();
+        av.smooth_arm_post_solve(1.0 / 60.0);
+        let prev = av.node_r[ru];
+        av.node_r[ru] = prev * Quat::from_rotation_z(90.0_f32.to_radians());
+        av.smooth_arm_post_solve(1.0 / 60.0);
+        let step_deg = prev.angle_between(av.node_r[ru]).to_degrees();
+        assert!(step_deg <= 2.3, "Post-solve step should cap <= 2.3 deg/f, got {step_deg}");
+    }
+
+    #[test]
+    fn arm_arm_continuous_capsule_prevents_hand_and_finger_clipping() {
+        let vrm_path = std::path::Path::new("../avatar-godot/assets/models/iroha_softcloth.vrm");
+        let mut av = VrmAvatar::load(vrm_path, None, None, KeytarMode::Front).expect("load vrm");
+        av.apply_natural_pose(0.0, false, 0.0, 0.0);
+        av.update_global_poses();
+        // Force both hands to collide across chest midline
+        let lh = av.bone_idx["LeftHand"];
+        let rh = av.bone_idx["RightHand"];
+        let l_ha = av.global_pose[lh].w_axis.truncate();
+        let r_ha = av.global_pose[rh].w_axis.truncate();
+        let mid = 0.5 * (l_ha + r_ha) + Vec3::new(0.0, 0.05, -0.20);
+        av.solve_two_bone_arm_ik("Left", mid, Vec3::new(-0.4, -0.7, 0.5).normalize(), 1.0);
+        av.solve_two_bone_arm_ik("Right", mid, Vec3::new(0.4, -0.7, 0.5).normalize(), 1.0);
+        av.resolve_arm_keytar_collisions();
+        av.smooth_arm_post_solve(1.0 / 60.0);
+        let pen = av.measure_self_collision_metrics()[0];
+        assert!(pen <= 0.001, "Continuous 4-pair capsule arm_arm should be <= 0.001 m, got {pen}");
+    }
+
+    #[test]
+    fn dynamic_strap_connects_live_pins_across_sling() {
+        let vrm_path = std::path::Path::new("../avatar-godot/assets/models/iroha_softcloth.vrm");
+        let mut av = VrmAvatar::load(vrm_path, None, None, KeytarMode::Front).expect("load vrm");
+        av.apply_natural_pose(0.0, false, 0.0, 0.0);
+        av.update_global_poses();
+        let sp_inv = av.get_keytar_spine_frame().inverse();
+        for t_val in [0.0_f32, 0.5, 1.0] {
+            av.keytar_sling_t = t_val;
+            let kt_loc = sp_inv * av.get_keytar_current_frame_skel();
+            let pin_l = kt_loc.transform_point3(Vec3::new(-0.220, 0.040, -0.148));
+            let pin_r = kt_loc.transform_point3(Vec3::new(0.250, -0.050, -0.145));
+            let p0 = av.sample_dynamic_strap_point_sp(0.0);
+            let p1 = av.sample_dynamic_strap_point_sp(1.0);
+            assert!((p0 - pin_l).length() < 1e-4, "Strap start must match pin_l at t={t_val}");
+            assert!((p1 - pin_r).length() < 1e-4, "Strap end must match pin_r at t={t_val}");
+            for k in 4..=32 {
+                let pm = av.sample_dynamic_strap_point_sp((k as f32) / 36.0);
+                if pm.y >= -0.12 && pm.y <= 0.27 {
+                    let r_xz = Vec2::new(pm.x, pm.z + 0.015).length();
+                    assert!(r_xz >= 0.130, "Strap clipped torso at t={t_val} k={k}: r_xz={r_xz}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn causal_strap_physics_requires_hand_pull_to_move_keytar() {
+        let vrm_path = std::path::Path::new("../avatar-godot/assets/models/iroha_softcloth.vrm");
+        let mut av = VrmAvatar::load(vrm_path, None, None, KeytarMode::Front).expect("load vrm");
+        let dt = 1.0 / 60.0_f32;
+        av.apply_natural_pose(0.0, false, 0.0, 0.0);
+        av.update_global_poses();
+
+        // 1. Negative control: un-gripped idle pose MUST NOT move the keytar off Front (s == 0.0)
+        for f in 0..90 {
+            av.apply_natural_pose(f as f32 * dt, false, 0.0, 0.0);
+            av.update_global_poses();
+            av.step_keytar_strap_physics(dt);
+        }
+        assert!(av.strap_phys.s < 0.01, "Keytar moved by itself without hand pull: s={}", av.strap_phys.s);
+
+        // 2. Forward causal test: move hands along high-right front strap UP -> hauls keytar to Back (s >= 0.90) with zero keytar clipping
+        let sp_frame = av.get_keytar_spine_frame();
+        for f in 0..290 {
+            let p = ((f as f32) / 140.0).clamp(0.0, 1.0);
+            let tgt_l_sp = Vec3::new(-0.125 + 0.080 * p, 0.185 + 0.040 * p, -0.220 + 0.052 * p);
+            let tgt_r_sp = Vec3::new(0.175 - 0.075 * p, 0.215 + 0.080 * p, -0.155 + 0.015 * p);
+            av.apply_natural_pose(0.0, false, 0.0, 0.0);
+            av.update_global_poses();
+            av.solve_two_bone_arm_ik("Left", sp_frame.transform_point3(tgt_l_sp), Vec3::new(-0.5, -0.7, 0.5).normalize(), 1.0);
+            av.solve_two_bone_arm_ik("Right", sp_frame.transform_point3(tgt_r_sp), Vec3::new(0.5, -0.7, 0.5).normalize(), 1.0);
+            av.resolve_arm_keytar_post_smooth();
+            av.step_keytar_strap_physics(dt);
+            av.resolve_arm_keytar_post_smooth();
+            assert!(av.measure_arm_keytar_bone_penetration() <= 0.0005, "Keytar clipped hand at f={f}");
+        }
+        assert!(av.strap_phys.s >= 0.90, "Hand pull UP-RIGHT should haul keytar to Back, got s={}", av.strap_phys.s);
+
+        // 3. Reverse causal test: move hands along front strap DOWN -> hauls keytar back to Front (s <= 0.10)
+        for f in 0..210 {
+            let p = ((f as f32) / 140.0).clamp(0.0, 1.0);
+            let tgt_l_sp = Vec3::new(-0.045 - 0.085 * p, 0.225 - 0.045 * p, -0.168 - 0.057 * p);
+            let tgt_r_sp = Vec3::new(0.100 + 0.080 * p, 0.295 - 0.085 * p, -0.140 - 0.025 * p);
+            av.apply_natural_pose(0.0, false, 0.0, 0.0);
+            av.update_global_poses();
+            av.solve_two_bone_arm_ik("Left", sp_frame.transform_point3(tgt_l_sp), Vec3::new(-0.5, -0.7, 0.5).normalize(), 1.0);
+            av.solve_two_bone_arm_ik("Right", sp_frame.transform_point3(tgt_r_sp), Vec3::new(0.5, -0.7, 0.5).normalize(), 1.0);
+            av.resolve_arm_keytar_post_smooth();
+            av.step_keytar_strap_physics(dt);
+            av.resolve_arm_keytar_post_smooth();
+            assert!(av.measure_arm_keytar_bone_penetration() <= 0.0005, "Keytar clipped hand on return at f={f}");
+        }
+        assert!(av.strap_phys.s <= 0.10, "Hand pull DOWN-LEFT should haul keytar to Front, got s={}", av.strap_phys.s);
+    }
+
+    #[test]
+    fn obs_telemetry_extracts_valid_tactile_and_unit_quats() {
+        let vrm_path = std::path::Path::new("../avatar-godot/assets/models/iroha_softcloth.vrm");
+        let mut av = VrmAvatar::load(vrm_path, None, None, KeytarMode::Front).expect("load vrm");
+        av.apply_natural_pose(0.0, false, 0.0, 0.0);
+        av.update_global_poses();
+        let tac = av.extract_tactile_obs_16();
+        assert!(tac.iter().all(|v| v.is_finite()), "tactile contains non-finite value");
+        assert!(tac[6] > 0.0 && tac[7] > 0.0);
+        assert!(tac[8] > 0.0 && tac[9] > 0.0);
+        let quats = av.extract_vrm_bone_quats_22();
+        for i in 0..22 {
+            let off = i * 4;
+            let n = (quats[off].powi(2) + quats[off + 1].powi(2) + quats[off + 2].powi(2) + quats[off + 3].powi(2)).sqrt();
+            assert!((n - 1.0).abs() < 1e-4, "bone {i} quat norm={n}");
+        }
+    }
+
+    #[test]
+    fn gpu_skinning_matches_cpu_world_vertices() {
+        let vrm_path = std::path::Path::new("../avatar-godot/assets/models/iroha_softcloth.vrm");
+        let mut av = VrmAvatar::load(vrm_path, None, None, KeytarMode::Hidden).expect("load vrm");
+        av.root_yaw = std::f32::consts::PI;
+        av.apply_natural_pose(0.42, true, 0.12, -0.05);
+        av.set_blink(0.5);
+        av.set_mouth_vowels(0.6, 0.0, 0.2, 0.0, 0.0);
+        av.update_global_poses();
+        av.step_cloth_with_substeps(1.0 / 60.0, false, Some(4));
+
+        // 1) Desktop GPU path
+        av.evaluate_desktop_frame();
+        let gpu_positions: Vec<Vec<Vec3>> = av
+            .primitives
+            .iter()
+            .map(|p| {
+                p.gpu_verts
+                    .iter()
+                    .step_by(31)
+                    .map(|gv| {
+                        let mut m = Mat4::ZERO;
+                        for k in 0..4 {
+                            let w = gv.weights[k];
+                            if w > 0.0 {
+                                m += Mat4::from_cols_array_2d(&av.gpu_skin_mats[gv.joints[k] as usize]) * w;
+                            }
+                        }
+                        m.transform_point3(Vec3::from_array(gv.pos))
+                    })
+                    .collect()
+            })
+            .collect();
+
+        // 2) Reference CPU world vertices path
+        av.evaluate_world_vertices();
+        for (pid, prim) in av.primitives.iter().enumerate() {
+            if !prim.visible {
+                continue;
+            }
+            for (si, dv) in prim.dyn_verts.iter().step_by(31).enumerate() {
+                let cpu_p = Vec3::from_array(dv.pos);
+                let gpu_p = gpu_positions[pid][si];
+                let err = cpu_p.distance(gpu_p);
+                assert!(err < 1e-4, "prim {} ({}) sample {} mismatch err={}", pid, prim.mesh_name, si, err);
+            }
+        }
+    }
+
+    #[test]
+    fn strap_pinch_deforms_toward_gripping_fingers_and_keeps_pins_fixed() {
+        let vrm_path = std::path::Path::new("../avatar-godot/assets/models/iroha_softcloth.vrm");
+        let kt_path = std::path::Path::new("../avatar-godot/assets/models/iroha_keytar_forma.glb");
+        let mut av = VrmAvatar::load(vrm_path, Some(kt_path), None, KeytarMode::Front).expect("load vrm");
+        av.apply_natural_pose(0.0, false, 0.0, 0.0);
+        av.update_global_poses();
+
+        let base_mid = av.sample_base_strap_point_sp(0.72);
+        let base_p0 = av.sample_base_strap_point_sp(0.0);
+        let base_p1 = av.sample_base_strap_point_sp(1.0);
+
+        av.strap_phys.r_grip = 0.9;
+        av.strap_phys.r_grip_f = 0.72;
+        av.strap_phys.r_pinch_sp = base_mid + Vec3::new(0.0, 0.0, -0.05);
+
+        let def_mid = av.sample_dynamic_strap_point_sp(0.72);
+        let def_p0 = av.sample_dynamic_strap_point_sp(0.0);
+        let def_p1 = av.sample_dynamic_strap_point_sp(1.0);
+
+        assert!(base_mid.distance(def_mid) >= 0.035, "strap did not pinch toward fingers: disp={}", base_mid.distance(def_mid));
+        assert!(base_p0.distance(def_p0) < 1e-4, "pin 0 moved");
+        assert!(base_p1.distance(def_p1) < 1e-4, "pin 1 moved");
     }
 }

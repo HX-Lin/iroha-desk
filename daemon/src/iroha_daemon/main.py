@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import asyncio
+import hmac
+import json
 import os
 import random
 import re
@@ -12,16 +14,46 @@ from typing import Literal
 
 import httpx
 from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
+from fastapi.responses import HTMLResponse, JSONResponse
 from pydantic import BaseModel
 
 from .config import Settings
 from .memory import MemoryStore
+from .mobile_ui import MOBILE_CONSOLE_HTML
 from .motion import MotionEngine
 from .rewriter import PersonaRewriter
 from .stt import STTEngine
 from .tools import ToolExecutor, build_dynamic_system_prompt
 from .tts import TTSEngine
 from .workspace_watcher import WorkspaceWatcher
+
+
+def prune_old_screen_images(messages: list[dict], keep_latest: int = 2) -> None:
+    """Fold older multimodal image_url blocks in-place to protect 2B model context."""
+    keep = max(1, keep_latest)
+    kept = 0
+    for msg in reversed(messages):
+        if msg.get("role") != "user":
+            continue
+        content = msg.get("content")
+        if not isinstance(content, list):
+            continue
+        has_img = any(isinstance(p, dict) and p.get("type") == "image_url" for p in content)
+        if not has_img:
+            continue
+        if kept < keep:
+            kept += 1
+            continue
+        new_parts = []
+        folded = False
+        for p in content:
+            if isinstance(p, dict) and p.get("type") == "image_url":
+                folded = True
+            else:
+                new_parts.append(p)
+        if folded:
+            new_parts.append({"type": "text", "text": "[已折叠较早历史截图以节省上下文]"})
+            msg["content"] = new_parts
 
 
 class NotifyRequest(BaseModel):
@@ -141,9 +173,20 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     motion = MotionEngine(
         runtime_dir=cfg.motion_runtime_dir,
         idle_unload_sec=cfg.tts_idle_unload_sec,
+        obs_shm_path=cfg.motion_obs_shm_path,
     )
     memory = MemoryStore(cfg.memory_db_path)
-    tool_executor = ToolExecutor(cfg.workspace_root, memory)
+    tool_executor = ToolExecutor(
+        cfg.workspace_root,
+        memory,
+        cu_helper_bin=cfg.cu_helper_bin,
+        computer_use_enabled=cfg.computer_use_enabled,
+        max_gui_actions=cfg.computer_use_max_gui_actions,
+        keenable_api_key=cfg.keenable_api_key,
+        tavily_api_key=cfg.tavily_api_key,
+        exa_api_key=cfg.exa_api_key,
+        crawl4ai_api_key=cfg.crawl4ai_api_key,
+    )
     chat_history: list[dict[str, str]] = []
     autonomous_mode = (
         cfg.autonomous_mode
@@ -151,7 +194,86 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         else "idle_gentle"
     )
     current_avatar_state = "FULL"
+    current_keytar_mode = "front"
+    keytar_return_task: asyncio.Task[None] | None = None
     last_interaction_ts = 0.0
+    dance_intents = frozenset({"dance_groove", "dance_salsa", "dance_music", "dance_swing", "twirl", "clap_sway"})
+
+    async def _run_closed_loop_sling(
+        intent: str,
+        target_back: bool,
+        source: str,
+    ) -> dict | None:
+        nonlocal current_keytar_mode
+        live_obs = motion.read_live_obs()
+        if motion.model_version == "v5_closed_loop" and live_obs is not None:
+            last_payload: dict | None = None
+            for step in range(9):
+                live_obs = motion.read_live_obs()
+                if live_obs is not None:
+                    if (target_back and live_obs.s >= 0.96) or ((not target_back) and live_obs.s <= 0.04):
+                        current_keytar_mode = "back" if target_back else "front"
+                        break
+                payload, _meta = await motion.generate_closed_loop_step(
+                    intent,
+                    live_obs,
+                    step_idx=step,
+                    chunk_frames=16,
+                )
+                if payload is None:
+                    break
+                last_payload = payload
+                await hub.broadcast({"source": source, **payload})
+                await asyncio.sleep(1.30)
+            current_keytar_mode = "back" if target_back else "front"
+            return last_payload
+
+        payload = await motion.generate(intent, n_frames=44, continuous=True)
+        current_keytar_mode = "back" if target_back else "front"
+        if payload is not None:
+            await hub.broadcast({"source": source, **payload})
+        await asyncio.sleep(3.8)
+        return payload
+
+    async def _broadcast_motion_with_keytar(
+        intent: str,
+        n_frames: int,
+        source: str,
+        continuous: bool = True,
+    ) -> dict | None:
+        nonlocal current_keytar_mode, keytar_return_task
+        if keytar_return_task is not None and not keytar_return_task.done():
+            keytar_return_task.cancel()
+            keytar_return_task = None
+
+        is_dance = intent in dance_intents
+        avail = motion.available_intents
+        if is_dance and current_keytar_mode == "front" and "sling_keytar_back" in avail:
+            await _run_closed_loop_sling("sling_keytar_back", target_back=True, source=source)
+
+        m_payload = await motion.generate(intent, n_frames=n_frames, continuous=continuous)
+        if m_payload is None:
+            return None
+        await hub.broadcast({"source": source, **m_payload})
+
+        if is_dance and current_keytar_mode == "back" and "sling_keytar_front" in avail:
+            fps = float(m_payload.get("fps") or 24.0)
+            dur = len(m_payload.get("frames") or []) / max(fps, 1.0)
+            wait_sec = max(2.5, dur + 1.5)
+
+            async def _auto_return_front() -> None:
+                nonlocal current_keytar_mode
+                try:
+                    await asyncio.sleep(wait_sec)
+                    if current_avatar_state in ("SLEEP", "SPEAKING") or current_keytar_mode != "back":
+                        return
+                    await _run_closed_loop_sling("sling_keytar_front", target_back=False, source="idle_auto")
+                except asyncio.CancelledError:
+                    pass
+
+            keytar_return_task = asyncio.create_task(_auto_return_front())
+
+        return m_payload
 
     async def _on_workspace_change(busy: bool) -> None:
         await hub.broadcast({"type": "workspace_busy", "busy": busy})
@@ -202,7 +324,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     autonomous_mode == "dialogue_only"
                     or not motion.is_available
                     or hub.client_count <= 0
-                    or current_avatar_state == "SLEEP"
+                    or current_avatar_state in ("SLEEP", "SPEAKING")
                     or (time.monotonic() - last_interaction_ts) <= 10.0
                 ):
                     continue
@@ -210,10 +332,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     pairs = [(i, w) for i, w in zip(idle_intents, idle_weights) if i != last_idle_intent]
                     intent = random.choices([i for i, _ in pairs], weights=[w for _, w in pairs], k=1)[0]
                     last_idle_intent = intent
-                    m_payload = await motion.generate(intent, n_frames=80)
+                    m_payload = await _broadcast_motion_with_keytar(intent, n_frames=80, source="idle_auto")
                     if m_payload is not None:
                         print(f"[iroha-daemon] idle_auto -> {intent} ({len(m_payload['frames'])}f)", flush=True)
-                        await hub.broadcast({"source": "idle_auto", **m_payload})
                 except Exception:
                     pass
 
@@ -237,6 +358,37 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.state.memory = memory
     app.state.tools = tool_executor
 
+    @app.middleware("http")
+    async def remote_token_guard(request: Request, call_next):
+        token = cfg.remote_api_token
+        if token and request.url.path not in ("/", "/mobile", "/health"):
+            client_host = request.client.host if request.client else ""
+            is_forwarded = bool(
+                request.headers.get("x-forwarded-for") or request.headers.get("tailscale-user-login")
+            )
+            is_direct_loopback = client_host in ("127.0.0.1", "::1", "testclient") and not is_forwarded
+            if not is_direct_loopback:
+                auth_hdr = request.headers.get("authorization", "")
+                bearer = auth_hdr[7:].strip() if auth_hdr.lower().startswith("bearer ") else ""
+                supplied = (request.headers.get("x-iroha-token") or bearer or "").strip()
+                if not supplied or not hmac.compare_digest(supplied, token):
+                    return JSONResponse({"detail": "Unauthorized"}, status_code=401)
+        return await call_next(request)
+
+    @app.get("/", response_class=HTMLResponse)
+    @app.get("/mobile", response_class=HTMLResponse)
+    async def mobile_console() -> HTMLResponse:
+        return HTMLResponse(MOBILE_CONSOLE_HTML)
+
+    @app.get("/screen")
+    async def get_screen(grid: bool = True) -> dict:
+        res = await tool_executor.execute_step("look_at_screen", json.dumps({"grid": grid}))
+        try:
+            meta = json.loads(res.content)
+        except Exception:
+            meta = {"ok": res.ok, "raw": res.content}
+        return {"ok": res.ok, "image_data_url": res.image_data_url, "meta": meta}
+
     @app.get("/health")
     async def health() -> dict:
         return {
@@ -248,6 +400,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             "stt_loaded": stt.is_loaded,
             "motion_available": motion.is_available,
             "motion_loaded": motion.is_loaded,
+            "motion_version": motion.model_version,
+            "motion_closed_loop": motion.model_version == "v5_closed_loop",
+            "obs_stream_live": motion.read_live_obs() is not None,
             "autonomous_mode": autonomous_mode,
             "voice_recording": stt.is_recording,
             "default_language": cfg.default_language,
@@ -260,6 +415,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             "chat_max_tokens": cfg.chat_max_tokens,
             "chat_temperature": cfg.chat_temperature,
             "chat_enable_tools": cfg.chat_enable_tools,
+            "computer_use_enabled": cfg.computer_use_enabled,
+            "cu_helper_available": tool_executor.cu_helper_available,
+            "tool_catalog_count": len(tool_executor.catalog_summary()),
+            "search_providers": tool_executor.configured_search_providers(),
+            "remote_auth_enabled": bool(cfg.remote_api_token),
             **{f"memory_{k}": v for k, v in memory.stats().items()},
         }
 
@@ -308,6 +468,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             "stt_loaded": stt.is_loaded,
             "motion_available": motion.is_available,
             "motion_loaded": motion.is_loaded,
+            "motion_version": motion.model_version,
+            "motion_closed_loop": motion.model_version == "v5_closed_loop",
+            "obs_stream_live": motion.read_live_obs() is not None,
             "autonomous_mode": autonomous_mode,
             "voice_recording": stt.is_recording,
             "ws_clients": hub.client_count,
@@ -334,6 +497,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         rewrite: bool = True,
         speak: bool = True,
         desktop_notify: bool = True,
+        preserve_display: bool = False,
     ) -> dict:
         nonlocal last_interaction_ts
         last_interaction_ts = time.monotonic()
@@ -345,6 +509,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             enable_llm=rewrite,
             language=lang,
         )
+        final_display_text = message.strip() if preserve_display and message.strip() else rw.display_text
 
         tts_out = (
             await tts.synthesize(rw.spoken_text, emotion=rw.emotion, language=lang)
@@ -355,9 +520,15 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             tts_out.duration_sec if tts_out else max(2.0, min(len(rw.spoken_text) * 0.14, 8.0))
         )
 
-        if motion.is_available and rw.motion != "idle":
+        if motion.is_available and (rw.motion != "idle" or (tts_out and tts_out.audio_path)):
             try:
-                m_payload = await motion.generate(rw.motion, n_frames=64)
+                m_intent = rw.motion if rw.motion != "idle" else "nod"
+                m_payload = await motion.generate(
+                    m_intent,
+                    n_frames=64,
+                    emotion=rw.emotion,
+                    audio_path=tts_out.audio_path if tts_out else None,
+                )
                 if m_payload is not None:
                     await hub.broadcast({"source": source, **m_payload})
             except Exception:
@@ -366,7 +537,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         ws_payload = {
             "type": "speak",
             "text": rw.spoken_text,
-            "display_text": rw.display_text,
+            "display_text": final_display_text,
             "emotion": rw.emotion,
             "motion": rw.motion,
             "language": lang,
@@ -381,7 +552,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 proc = await asyncio.create_subprocess_exec(
                     "notify-send",
                     title,
-                    rw.display_text,
+                    final_display_text[:200],
                     stdout=asyncio.subprocess.DEVNULL,
                     stderr=asyncio.subprocess.DEVNULL,
                 )
@@ -392,7 +563,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         return {
             "status": "dispatched",
             "spoken_text": rw.spoken_text,
-            "display_text": rw.display_text,
+            "display_text": final_display_text,
             "emotion": rw.emotion,
             "language": lang,
             "rewritten_by_llm": rw.rewritten_by_llm,
@@ -462,16 +633,20 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         ]
 
         tools_used: list[str] = []
+        active_tool_names: list[str] = ["search_tools"]
+        gui_actions_used = 0
         had_tool_error = False
         first_failed_reasoning = ""
         first_failed_reply = ""
         reply_text = ""
         reasoning_text = ""
         max_steps = cfg.chat_max_tool_steps if use_tools else 1
+        tool_executor.clear_abort()
 
         try:
             async with httpx.AsyncClient(timeout=cfg.chat_timeout_sec) as client:
                 for _step in range(max_steps):
+                    prune_old_screen_images(messages, keep_latest=cfg.chat_max_history_images)
                     payload: dict = {
                         "model": cfg.llama_model,
                         "temperature": cfg.chat_temperature,
@@ -482,7 +657,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                         "messages": messages,
                     }
                     if use_tools and _step < max_steps - 1:
-                        payload["tools"] = tool_executor.schemas
+                        payload["tools"] = tool_executor.schemas_for_names(active_tool_names)
 
                     resp = await client.post(
                         f"{cfg.llama_base_url.rstrip('/')}/chat/completions",
@@ -507,26 +682,40 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                         }
                     )
                     pending_images: list[str] = []
+                    aborted_loop = False
                     for tc in tool_calls:
                         fn = tc.get("function") or {}
                         t_name = str(fn.get("name") or "")
                         t_args = str(fn.get("arguments") or "{}")
                         tools_used.append(t_name)
-                        t_res, t_ok, img_url = await tool_executor.execute(t_name, t_args)
-                        if not t_ok and not had_tool_error:
+                        step_res = await tool_executor.execute_step(
+                            t_name, t_args, gui_actions_used=gui_actions_used
+                        )
+                        if step_res.is_gui_action:
+                            gui_actions_used += 1
+                        for act_name in step_res.activated_tools:
+                            if act_name not in active_tool_names:
+                                active_tool_names.append(act_name)
+                        if not step_res.ok and not had_tool_error:
                             had_tool_error = True
                             first_failed_reasoning = step_reasoning
-                            first_failed_reply = f"{t_name}({t_args}) -> {t_res}"
+                            first_failed_reply = f"{t_name}({t_args}) -> {step_res.content}"
                         messages.append(
                             {
                                 "role": "tool",
                                 "tool_call_id": str(tc.get("id") or f"call_{_step}"),
                                 "name": t_name,
-                                "content": t_res,
+                                "content": step_res.content,
                             }
                         )
-                        if img_url:
-                            pending_images.append(img_url)
+                        if step_res.image_data_url:
+                            pending_images.append(step_res.image_data_url)
+                        if step_res.aborted:
+                            aborted_loop = True
+                            reply_text = "已安全中止桌面操作（触发操作上限或急停开关）。"
+                            break
+                    if aborted_loop:
+                        break
                     if pending_images:
                         img_parts: list[dict] = [{"type": "text", "text": "这是刚截取的当前桌面屏幕画面，请结合画面回答我的问题。"}]
                         for u in pending_images:
@@ -567,12 +756,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 rewrite=True,
                 speak=True,
                 desktop_notify=desktop_notify,
+                preserve_display=True,
             )
         return {
             "reply": reply_text,
             "reasoning": reasoning_text,
             "thinking_enabled": use_thinking,
             "tools_used": tools_used,
+            "activated_tools": active_tool_names,
             "episode_id": episode_id,
             "speech": speech,
         }
@@ -590,6 +781,23 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             max_tokens=req.max_tokens,
             enable_tools=req.enable_tools,
         )
+
+    @app.get("/tools")
+    async def list_tools() -> dict:
+        tools = tool_executor.catalog_summary()
+        return {
+            "initial_tools": ["search_tools"],
+            "catalog_count": len(tools),
+            "computer_use_enabled": cfg.computer_use_enabled,
+            "cu_helper_available": tool_executor.cu_helper_available,
+            "search_providers": tool_executor.configured_search_providers(),
+            "tools": tools,
+        }
+
+    @app.post("/computer-use/abort")
+    async def abort_computer_use() -> dict:
+        tool_executor.request_abort()
+        return {"ok": True, "aborted": True}
 
     @app.get("/memory")
     async def get_memory(limit: int = 20) -> dict:
@@ -694,6 +902,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         return {
             "available": motion.is_available,
             "loaded": motion.is_loaded,
+            "model_version": motion.model_version,
+            "motion_closed_loop": motion.model_version == "v5_closed_loop",
+            "obs_stream_live": motion.read_live_obs() is not None,
             "autonomous_mode": autonomous_mode,
             "intents": motion.available_intents,
             "runtime_dir": str(cfg.motion_runtime_dir),
@@ -710,10 +921,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         if not motion.is_available:
             raise HTTPException(status_code=503, detail="Motion ONNX runtime bundle not found.")
         n_frames = max(16, min(req.frames, 128))
-        m_payload = await motion.generate(req.intent, n_frames=n_frames)
+        m_payload = await _broadcast_motion_with_keytar(req.intent, n_frames=n_frames, source="manual")
         if m_payload is None:
             raise HTTPException(status_code=500, detail="Motion generation failed.")
-        await hub.broadcast({"source": "manual", **m_payload})
         return {
             "status": "ok",
             "intent": m_payload["intent"],
@@ -730,6 +940,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @app.post("/keytar")
     async def set_keytar_mode(req: KeytarRequest) -> dict:
+        nonlocal current_keytar_mode, keytar_return_task
+        if keytar_return_task is not None and not keytar_return_task.done():
+            keytar_return_task.cancel()
+            keytar_return_task = None
+        current_keytar_mode = req.mode
         await hub.broadcast({"type": "keytar_mode", "mode": req.mode})
         return {"status": "ok", "mode": req.mode, "ws_clients": hub.client_count}
 

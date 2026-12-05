@@ -2,10 +2,16 @@ use anyhow::{Context, Result};
 use bytemuck::{Pod, Zeroable};
 use glam::{Mat4, Vec3, Vec4};
 use raw_window_handle::{RawDisplayHandle, RawWindowHandle};
+use std::path::Path;
+use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::Arc;
 use wgpu::util::DeviceExt;
 
-use crate::cloth::Vertex;
-use crate::vrm::{KeytarMode, MaterialDef, TextureData, VrmAvatar};
+use crate::obs_stream::{
+    write_obs_packet, OBS_BONE_QUATS_DIM, OBS_IMG_SIZE, OBS_RGB_BYTES, OBS_SHM_PATH,
+    OBS_TACTILE_DIM,
+};
+use crate::vrm::{GpuVertex, KeytarMode, MaterialDef, TextureData, VrmAvatar};
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -25,6 +31,8 @@ struct MaterialUniform {
     emissive_color: [f32; 4],
     params0: [f32; 4],
     params1: [f32; 4],
+    params2: [f32; 4],
+    params3: [f32; 4],
 }
 
 struct GpuMesh {
@@ -33,13 +41,19 @@ struct GpuMesh {
     index_count: u32,
     mat_idx: usize,
     alpha_mode: u32,
+    outline_width: f32,
 }
 
 struct CoreResources {
+    cam_bgl: wgpu::BindGroupLayout,
     cam_buf: wgpu::Buffer,
     cam_bg: wgpu::BindGroup,
+    skin_mats_buf: wgpu::Buffer,
+    kt_shield_buf: wgpu::Buffer,
+    skin_bg: wgpu::BindGroup,
     mat_bgs: Vec<wgpu::BindGroup>,
     pipe_opaque: wgpu::RenderPipeline,
+    pipe_outline: wgpu::RenderPipeline,
     pipe_blend: wgpu::RenderPipeline,
     avatar_meshes: Vec<GpuMesh>,
     keytar_meshes: Vec<(GpuMesh, bool)>,
@@ -60,15 +74,39 @@ struct WindowedState {
     egui_renderer: egui_wgpu::Renderer,
 }
 
+struct ObsReadbackSlot {
+    front_buf: wgpu::Buffer,
+    side_buf: wgpu::Buffer,
+    state: Arc<AtomicU8>, // 0 = Idle, 1 = Pending, 2 = Ready
+    pending_maps: Arc<AtomicU8>,
+    seq: u64,
+    keytar_mode: u32,
+    tactile: [f32; OBS_TACTILE_DIM],
+    bone_quats: [f32; OBS_BONE_QUATS_DIM],
+}
+
+struct ObsCaptureResources {
+    msaa_tex: wgpu::Texture,
+    resolve_tex: wgpu::Texture,
+    depth_tex: wgpu::Texture,
+    cam_front_bg: wgpu::BindGroup,
+    cam_side_bg: wgpu::BindGroup,
+    padded_bpr: u32,
+    slots: [ObsReadbackSlot; 2],
+    next_seq: u64,
+}
+
 pub struct WgpuRenderer {
     pub adapter_name: String,
     device: wgpu::Device,
     queue: wgpu::Queue,
     core: CoreResources,
+    core_format: wgpu::TextureFormat,
     msaa_tex: wgpu::Texture,
     depth_tex: wgpu::Texture,
     offscreen: Option<OffscreenTargets>,
     windowed: Option<WindowedState>,
+    obs: ObsCaptureResources,
     width: u32,
     height: u32,
 }
@@ -101,12 +139,14 @@ impl WgpuRenderer {
         let core = Self::init_core(&device, &queue, avatar, format, false);
         let (msaa_tex, resolve_tex, depth_tex, readback_buf, padded_bpr) =
             Self::create_offscreen_targets(&device, format, width, height);
+        let obs = Self::init_obs_resources(&device, &core, format);
 
         Ok(Self {
             adapter_name,
             device,
             queue,
             core,
+            core_format: format,
             msaa_tex,
             depth_tex,
             offscreen: Some(OffscreenTargets {
@@ -115,6 +155,7 @@ impl WgpuRenderer {
                 padded_bpr,
             }),
             windowed: None,
+            obs,
             width,
             height,
         })
@@ -188,7 +229,7 @@ impl WgpuRenderer {
             present_mode,
             alpha_mode,
             view_formats: vec![],
-            desired_maximum_frame_latency: 2,
+            desired_maximum_frame_latency: 1,
         };
         surface.configure(&device, &config);
 
@@ -197,12 +238,14 @@ impl WgpuRenderer {
 
         let (msaa_tex, depth_tex) = Self::create_msaa_depth(&device, format, width.max(1), height.max(1));
         let egui_renderer = egui_wgpu::Renderer::new(&device, format, None, 1, false);
+        let obs = Self::init_obs_resources(&device, &core, format);
 
         Ok(Self {
             adapter_name,
             device,
             queue,
             core,
+            core_format: format,
             msaa_tex,
             depth_tex,
             offscreen: None,
@@ -212,6 +255,7 @@ impl WgpuRenderer {
                 alpha_mode_name: format!("{alpha_mode:?}"),
                 egui_renderer,
             }),
+            obs,
             width: width.max(1),
             height: height.max(1),
         })
@@ -273,7 +317,7 @@ impl WgpuRenderer {
             entries: &[
                 wgpu::BindGroupLayoutEntry {
                     binding: 0,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
                     ty: wgpu::BindingType::Buffer {
                         ty: wgpu::BufferBindingType::Uniform,
                         has_dynamic_offset: false,
@@ -310,14 +354,40 @@ impl WgpuRenderer {
             ],
         });
 
+        let skin_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("SkinBGL"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::VERTEX,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::VERTEX,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+            ],
+        });
+
         let pipe_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("MToonPipeLayout"),
-            bind_group_layouts: &[&cam_bgl, &mat_bgl],
+            bind_group_layouts: &[&cam_bgl, &mat_bgl, &skin_bgl],
             push_constant_ranges: &[],
         });
 
         let vbuf_layout = wgpu::VertexBufferLayout {
-            array_stride: std::mem::size_of::<Vertex>() as u64,
+            array_stride: std::mem::size_of::<GpuVertex>() as u64,
             step_mode: wgpu::VertexStepMode::Vertex,
             attributes: &[
                 wgpu::VertexAttribute {
@@ -334,6 +404,16 @@ impl WgpuRenderer {
                     offset: 24,
                     shader_location: 2,
                     format: wgpu::VertexFormat::Float32x2,
+                },
+                wgpu::VertexAttribute {
+                    offset: 32,
+                    shader_location: 3,
+                    format: wgpu::VertexFormat::Uint16x4,
+                },
+                wgpu::VertexAttribute {
+                    offset: 40,
+                    shader_location: 4,
+                    format: wgpu::VertexFormat::Float32x4,
                 },
             ],
         };
@@ -381,6 +461,46 @@ impl WgpuRenderer {
         };
 
         let pipe_opaque = make_pipeline(None, true, "PipeOpaque");
+        let pipe_outline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("PipeOutline"),
+            layout: Some(&pipe_layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs_outline"),
+                buffers: std::slice::from_ref(&vbuf_layout),
+                compilation_options: Default::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs_outline"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: color_format,
+                    blend: None,
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: Default::default(),
+            }),
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                front_face: wgpu::FrontFace::Ccw,
+                cull_mode: Some(wgpu::Face::Front),
+                ..Default::default()
+            },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: wgpu::TextureFormat::Depth24Plus,
+                depth_write_enabled: true,
+                depth_compare: wgpu::CompareFunction::LessEqual,
+                stencil: wgpu::StencilState::default(),
+                bias: wgpu::DepthBiasState::default(),
+            }),
+            multisample: wgpu::MultisampleState {
+                count: 4,
+                mask: !0,
+                alpha_to_coverage_enabled: false,
+            },
+            multiview: None,
+            cache: None,
+        });
         let blend_state = if premultiply_alpha {
             wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING
         } else {
@@ -406,6 +526,37 @@ impl WgpuRenderer {
                 binding: 0,
                 resource: cam_buf.as_entire_binding(),
             }],
+        });
+
+        let id_mat = Mat4::IDENTITY.to_cols_array_2d();
+        let skin_mats_bytes: &[u8] = if avatar.gpu_skin_mats.is_empty() {
+            bytemuck::bytes_of(&id_mat)
+        } else {
+            bytemuck::cast_slice(&avatar.gpu_skin_mats)
+        };
+        let skin_mats_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("SkinMatsBuf"),
+            contents: skin_mats_bytes,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+        });
+        let kt_shield_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("KtShieldBuf"),
+            contents: bytemuck::bytes_of(&avatar.gpu_kt_shield),
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        });
+        let skin_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("SkinBG"),
+            layout: &skin_bgl,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: skin_mats_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: kt_shield_buf.as_entire_binding(),
+                },
+            ],
         });
 
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
@@ -436,19 +587,26 @@ impl WgpuRenderer {
         let mat_bgs: Vec<wgpu::BindGroup> = avatar
             .materials
             .iter()
-            .map(|m| Self::create_mat_bg(device, &mat_bgl, m, &tex_views, &white_tex, &sampler))
+            .enumerate()
+            .map(|(mi, m)| {
+                let sk = avatar.mat_shield_kinds.get(mi).copied().unwrap_or(0.0);
+                Self::create_mat_bg(device, &mat_bgl, m, sk, &tex_views, &white_tex, &sampler)
+            })
             .collect();
 
         let avatar_meshes = avatar
             .primitives
             .iter()
             .map(|p| {
+                let mat = &avatar.materials[p.material_idx];
                 Self::create_gpu_mesh(
                     device,
-                    &p.dyn_verts,
+                    &p.gpu_verts,
                     &p.indices,
                     p.material_idx,
-                    avatar.materials[p.material_idx].alpha_mode,
+                    mat.alpha_mode,
+                    mat.outline_width,
+                    p.is_dynamic_vb || p.has_morphs_static,
                 )
             })
             .collect();
@@ -457,13 +615,16 @@ impl WgpuRenderer {
             .keytar_prims
             .iter()
             .map(|p| {
+                let mat = &avatar.materials[p.material_idx];
                 (
                     Self::create_gpu_mesh(
                         device,
-                        &p.dyn_verts,
+                        &p.gpu_verts,
                         &p.indices,
                         p.material_idx,
-                        avatar.materials[p.material_idx].alpha_mode,
+                        mat.alpha_mode,
+                        mat.outline_width,
+                        p.is_strap,
                     ),
                     p.is_strap,
                 )
@@ -474,21 +635,29 @@ impl WgpuRenderer {
             .acc_prims
             .iter()
             .map(|p| {
+                let mat = &avatar.materials[p.material_idx];
                 Self::create_gpu_mesh(
                     device,
-                    &p.dyn_verts,
+                    &p.gpu_verts,
                     &p.indices,
                     p.material_idx,
-                    avatar.materials[p.material_idx].alpha_mode,
+                    mat.alpha_mode,
+                    mat.outline_width,
+                    false,
                 )
             })
             .collect();
 
         CoreResources {
+            cam_bgl,
             cam_buf,
             cam_bg,
+            skin_mats_buf,
+            kt_shield_buf,
+            skin_bg,
             mat_bgs,
             pipe_opaque,
+            pipe_outline,
             pipe_blend,
             avatar_meshes,
             keytar_meshes,
@@ -540,6 +709,7 @@ impl WgpuRenderer {
         device: &wgpu::Device,
         layout: &wgpu::BindGroupLayout,
         m: &MaterialDef,
+        shield_kind: f32,
         tex_views: &[wgpu::TextureView],
         white_tex: &wgpu::TextureView,
         sampler: &wgpu::Sampler,
@@ -556,6 +726,8 @@ impl WgpuRenderer {
                 m.roughness,
                 m.alpha_mode as f32,
             ],
+            params2: [m.mat_kind as f32, m.outline_width, m.rim_boost, m.hair_spec],
+            params3: [shield_kind, 0.0, 0.0, 0.0],
         };
         let buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("MatBuf"),
@@ -590,15 +762,22 @@ impl WgpuRenderer {
 
     fn create_gpu_mesh(
         device: &wgpu::Device,
-        verts: &[Vertex],
+        verts: &[GpuVertex],
         indices: &[u32],
         mat_idx: usize,
         alpha_mode: u32,
+        outline_width: f32,
+        dynamic_vb: bool,
     ) -> GpuMesh {
+        let usage = if dynamic_vb {
+            wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST
+        } else {
+            wgpu::BufferUsages::VERTEX
+        };
         let vb = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("DynVB"),
+            label: Some(if dynamic_vb { "DynVB" } else { "StaticVB" }),
             contents: bytemuck::cast_slice(verts),
-            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            usage,
         });
         let ib = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("IB"),
@@ -611,6 +790,7 @@ impl WgpuRenderer {
             index_count: indices.len() as u32,
             mat_idx,
             alpha_mode,
+            outline_width,
         }
     }
 
@@ -683,7 +863,7 @@ impl WgpuRenderer {
 
     pub fn view_proj_matrix(&self, cam_pos: Vec3, target: Vec3, fov_y_deg: f32) -> Mat4 {
         let aspect = self.width as f32 / self.height.max(1) as f32;
-        let proj = Mat4::perspective_rh(fov_y_deg.to_radians(), aspect, 0.05, 50.0);
+        let proj = Mat4::perspective_rh(fov_y_deg.to_radians(), aspect, 0.20, 12.0);
         let view = Mat4::look_at_rh(cam_pos, target, Vec3::Y);
         proj * view
     }
@@ -704,29 +884,291 @@ impl WgpuRenderer {
         self.queue.write_buffer(&self.core.cam_buf, 0, bytemuck::bytes_of(&u));
     }
 
-    fn upload_dynamic_vertices(&self, avatar: &VrmAvatar) {
+    fn upload_gpu_frame(&self, avatar: &mut VrmAvatar) {
+        if !avatar.gpu_skin_mats.is_empty() {
+            self.queue.write_buffer(
+                &self.core.skin_mats_buf,
+                0,
+                bytemuck::cast_slice(&avatar.gpu_skin_mats),
+            );
+        }
+        self.queue.write_buffer(
+            &self.core.kt_shield_buf,
+            0,
+            bytemuck::bytes_of(&avatar.gpu_kt_shield),
+        );
         for (i, prim) in avatar.primitives.iter().enumerate() {
-            if prim.visible {
+            if !prim.visible {
+                continue;
+            }
+            let dirty_morph = prim.has_morphs_static && avatar.morph_dirty.get(i).copied().unwrap_or(false);
+            if prim.is_dynamic_vb || dirty_morph {
                 self.queue
-                    .write_buffer(&self.core.avatar_meshes[i].vb, 0, bytemuck::cast_slice(&prim.dyn_verts));
+                    .write_buffer(&self.core.avatar_meshes[i].vb, 0, bytemuck::cast_slice(&prim.gpu_verts));
+                if dirty_morph {
+                    avatar.morph_dirty[i] = false;
+                }
             }
         }
-        for (i, prop) in avatar.keytar_prims.iter().enumerate() {
-            if avatar.keytar_mode != KeytarMode::Hidden
-                && !(prop.is_strap && avatar.keytar_mode == KeytarMode::Back)
-            {
-                self.queue
-                    .write_buffer(&self.core.keytar_meshes[i].0.vb, 0, bytemuck::cast_slice(&prop.dyn_verts));
+        if avatar.keytar_mode != KeytarMode::Hidden {
+            for (i, prop) in avatar.keytar_prims.iter().enumerate() {
+                if prop.is_strap {
+                    self.queue
+                        .write_buffer(&self.core.keytar_meshes[i].0.vb, 0, bytemuck::cast_slice(&prop.gpu_verts));
+                }
             }
         }
-        for (i, prop) in avatar.acc_prims.iter().enumerate() {
-            self.queue
-                .write_buffer(&self.core.acc_meshes[i].vb, 0, bytemuck::cast_slice(&prop.dyn_verts));
+    }
+
+    fn init_obs_resources(
+        device: &wgpu::Device,
+        core: &CoreResources,
+        format: wgpu::TextureFormat,
+    ) -> ObsCaptureResources {
+        let size = OBS_IMG_SIZE;
+        let (msaa_tex, resolve_tex, depth_tex, _dummy_buf, padded_bpr) =
+            Self::create_offscreen_targets(device, format, size, size);
+
+        let make_obs_cam = |cam_pos: Vec3, target: Vec3, label: &str| -> wgpu::BindGroup {
+            let proj = Mat4::perspective_rh(38.0_f32.to_radians(), 1.0, 0.20, 12.0);
+            let view = Mat4::look_at_rh(cam_pos, target, Vec3::Y);
+            let vp = proj * view;
+            let u = CameraUniform {
+                view_proj: vp.to_cols_array_2d(),
+                cam_pos: [cam_pos.x, cam_pos.y, cam_pos.z, 1.0],
+                key_light_dir: [0.42, 0.56, 0.71, 0.0],
+                rim_light_dir: [-0.42, 0.45, -0.78, 0.0],
+            };
+            let buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some(label),
+                contents: bytemuck::bytes_of(&u),
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            });
+            device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some(label),
+                layout: &core.cam_bgl,
+                entries: &[wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: buf.as_entire_binding(),
+                }],
+            })
+        };
+
+        let cam_front_bg = make_obs_cam(Vec3::new(0.0, 1.05, 1.55), Vec3::new(0.0, 1.02, 0.0), "ObsCamFront");
+        let cam_side_bg = make_obs_cam(Vec3::new(1.45, 1.08, 0.45), Vec3::new(0.0, 1.02, 0.0), "ObsCamSide");
+
+        let buf_bytes = (padded_bpr * size) as u64;
+        let make_slot = |idx: usize| -> ObsReadbackSlot {
+            ObsReadbackSlot {
+                front_buf: device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some(&format!("ObsFrontBuf{idx}")),
+                    size: buf_bytes,
+                    usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                    mapped_at_creation: false,
+                }),
+                side_buf: device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some(&format!("ObsSideBuf{idx}")),
+                    size: buf_bytes,
+                    usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                    mapped_at_creation: false,
+                }),
+                state: Arc::new(AtomicU8::new(0)),
+                pending_maps: Arc::new(AtomicU8::new(0)),
+                seq: 0,
+                keytar_mode: 0,
+                tactile: [0.0; OBS_TACTILE_DIM],
+                bone_quats: [0.0; OBS_BONE_QUATS_DIM],
+            }
+        };
+
+        ObsCaptureResources {
+            msaa_tex,
+            resolve_tex,
+            depth_tex,
+            cam_front_bg,
+            cam_side_bg,
+            padded_bpr,
+            slots: [make_slot(0), make_slot(1)],
+            next_seq: 1,
         }
+    }
+
+    fn unpack_rgb128(data: &[u8], padded_bpr: u32, format: wgpu::TextureFormat) -> [u8; OBS_RGB_BYTES] {
+        let mut out = [0u8; OBS_RGB_BYTES];
+        let is_bgra = matches!(
+            format,
+            wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Bgra8UnormSrgb
+        );
+        let sz = OBS_IMG_SIZE as usize;
+        for y in 0..sz {
+            let src_row = &data[y * padded_bpr as usize..];
+            let dst_off = y * sz * 3;
+            for x in 0..sz {
+                let s = x * 4;
+                let d = dst_off + x * 3;
+                if is_bgra {
+                    out[d] = src_row[s + 2];
+                    out[d + 1] = src_row[s + 1];
+                    out[d + 2] = src_row[s];
+                } else {
+                    out[d] = src_row[s];
+                    out[d + 1] = src_row[s + 1];
+                    out[d + 2] = src_row[s + 2];
+                }
+            }
+        }
+        out
+    }
+
+    fn poll_obs_readback(&self) {
+        if !self.obs.slots.iter().any(|s| s.state.load(Ordering::Acquire) != 0) {
+            return;
+        }
+        self.device.poll(wgpu::Maintain::Poll);
+        for slot in &self.obs.slots {
+            if slot.state.load(Ordering::Acquire) == 2 {
+                let front_rgb = {
+                    let slice = slot.front_buf.slice(..);
+                    let data = slice.get_mapped_range();
+                    Self::unpack_rgb128(&data, self.obs.padded_bpr, self.core_format)
+                };
+                slot.front_buf.unmap();
+
+                let side_rgb = {
+                    let slice = slot.side_buf.slice(..);
+                    let data = slice.get_mapped_range();
+                    Self::unpack_rgb128(&data, self.obs.padded_bpr, self.core_format)
+                };
+                slot.side_buf.unmap();
+
+                let _ = write_obs_packet(
+                    Path::new(OBS_SHM_PATH),
+                    slot.seq,
+                    slot.keytar_mode,
+                    &slot.tactile,
+                    &slot.bone_quats,
+                    &front_rgb,
+                    &side_rgb,
+                );
+                slot.state.store(0, Ordering::Release);
+            }
+        }
+    }
+
+    pub fn render_dual_view_rgb128(&self, avatar: &mut VrmAvatar) -> ([u8; OBS_RGB_BYTES], [u8; OBS_RGB_BYTES]) {
+        self.upload_gpu_frame(avatar);
+        let msaa_view = self.obs.msaa_tex.create_view(&Default::default());
+        let resolve_view = self.obs.resolve_tex.create_view(&Default::default());
+        let depth_view = self.obs.depth_tex.create_view(&Default::default());
+        let bg = Vec4::new(0.08, 0.09, 0.12, 1.0);
+        let sz = OBS_IMG_SIZE;
+        let slot = &self.obs.slots[0];
+
+        let mut enc = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("ObsDualEnc"),
+        });
+
+        let copy_tex = |enc: &mut wgpu::CommandEncoder, dst_buf: &wgpu::Buffer| {
+            enc.copy_texture_to_buffer(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &self.obs.resolve_tex,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                wgpu::TexelCopyBufferInfo {
+                    buffer: dst_buf,
+                    layout: wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(self.obs.padded_bpr),
+                        rows_per_image: Some(sz),
+                    },
+                },
+                wgpu::Extent3d {
+                    width: sz,
+                    height: sz,
+                    depth_or_array_layers: 1,
+                },
+            );
+        };
+
+        Self::record_avatar_pass_with_cam(
+            &self.core,
+            &self.obs.cam_front_bg,
+            &mut enc,
+            &msaa_view,
+            &resolve_view,
+            &depth_view,
+            avatar,
+            bg,
+        );
+        copy_tex(&mut enc, &slot.front_buf);
+
+        Self::record_avatar_pass_with_cam(
+            &self.core,
+            &self.obs.cam_side_bg,
+            &mut enc,
+            &msaa_view,
+            &resolve_view,
+            &depth_view,
+            avatar,
+            bg,
+        );
+        copy_tex(&mut enc, &slot.side_buf);
+
+        self.queue.submit(std::iter::once(enc.finish()));
+
+        let f_slice = slot.front_buf.slice(..);
+        let s_slice = slot.side_buf.slice(..);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let tx2 = tx.clone();
+        f_slice.map_async(wgpu::MapMode::Read, move |res| {
+            let _ = tx.send(res);
+        });
+        s_slice.map_async(wgpu::MapMode::Read, move |res| {
+            let _ = tx2.send(res);
+        });
+        self.device.poll(wgpu::Maintain::Wait);
+        let _ = rx.recv();
+        let _ = rx.recv();
+
+        let front_rgb = {
+            let data = f_slice.get_mapped_range();
+            Self::unpack_rgb128(&data, self.obs.padded_bpr, self.core_format)
+        };
+        slot.front_buf.unmap();
+        let side_rgb = {
+            let data = s_slice.get_mapped_range();
+            Self::unpack_rgb128(&data, self.obs.padded_bpr, self.core_format)
+        };
+        slot.side_buf.unmap();
+        (front_rgb, side_rgb)
     }
 
     fn record_avatar_pass(
         core: &CoreResources,
+        enc: &mut wgpu::CommandEncoder,
+        msaa_view: &wgpu::TextureView,
+        resolve_view: &wgpu::TextureView,
+        depth_view: &wgpu::TextureView,
+        avatar: &VrmAvatar,
+        bg: Vec4,
+    ) {
+        Self::record_avatar_pass_with_cam(
+            core,
+            &core.cam_bg,
+            enc,
+            msaa_view,
+            resolve_view,
+            depth_view,
+            avatar,
+            bg,
+        );
+    }
+
+    fn record_avatar_pass_with_cam(
+        core: &CoreResources,
+        cam_bg: &wgpu::BindGroup,
         enc: &mut wgpu::CommandEncoder,
         msaa_view: &wgpu::TextureView,
         resolve_view: &wgpu::TextureView,
@@ -762,7 +1204,8 @@ impl WgpuRenderer {
         });
 
         rpass.set_pipeline(&core.pipe_opaque);
-        rpass.set_bind_group(0, &core.cam_bg, &[]);
+        rpass.set_bind_group(0, cam_bg, &[]);
+        rpass.set_bind_group(2, &core.skin_bg, &[]);
         for (i, gm) in core.avatar_meshes.iter().enumerate() {
             if avatar.primitives[i].visible && gm.alpha_mode != 2 {
                 rpass.set_bind_group(1, &core.mat_bgs[gm.mat_idx], &[]);
@@ -772,8 +1215,8 @@ impl WgpuRenderer {
             }
         }
         if avatar.keytar_mode != KeytarMode::Hidden {
-            for (gm, is_strap) in &core.keytar_meshes {
-                if !(*is_strap && avatar.keytar_mode == KeytarMode::Back) && gm.alpha_mode != 2 {
+            for (gm, _is_strap) in &core.keytar_meshes {
+                if gm.alpha_mode != 2 {
                     rpass.set_bind_group(1, &core.mat_bgs[gm.mat_idx], &[]);
                     rpass.set_vertex_buffer(0, gm.vb.slice(..));
                     rpass.set_index_buffer(gm.ib.slice(..), wgpu::IndexFormat::Uint32);
@@ -790,8 +1233,40 @@ impl WgpuRenderer {
             }
         }
 
+        // Inverted-hull anime outline pass (color-harmonized ink on opaque/cutout meshes)
+        rpass.set_pipeline(&core.pipe_outline);
+        rpass.set_bind_group(0, cam_bg, &[]);
+        rpass.set_bind_group(2, &core.skin_bg, &[]);
+        for (i, gm) in core.avatar_meshes.iter().enumerate() {
+            if avatar.primitives[i].visible && gm.alpha_mode < 2 && gm.outline_width > 0.0 {
+                rpass.set_bind_group(1, &core.mat_bgs[gm.mat_idx], &[]);
+                rpass.set_vertex_buffer(0, gm.vb.slice(..));
+                rpass.set_index_buffer(gm.ib.slice(..), wgpu::IndexFormat::Uint32);
+                rpass.draw_indexed(0..gm.index_count, 0, 0..1);
+            }
+        }
+        if avatar.keytar_mode != KeytarMode::Hidden {
+            for (gm, _is_strap) in &core.keytar_meshes {
+                if gm.alpha_mode < 2 && gm.outline_width > 0.0 {
+                    rpass.set_bind_group(1, &core.mat_bgs[gm.mat_idx], &[]);
+                    rpass.set_vertex_buffer(0, gm.vb.slice(..));
+                    rpass.set_index_buffer(gm.ib.slice(..), wgpu::IndexFormat::Uint32);
+                    rpass.draw_indexed(0..gm.index_count, 0, 0..1);
+                }
+            }
+        }
+        for gm in &core.acc_meshes {
+            if gm.alpha_mode < 2 && gm.outline_width > 0.0 {
+                rpass.set_bind_group(1, &core.mat_bgs[gm.mat_idx], &[]);
+                rpass.set_vertex_buffer(0, gm.vb.slice(..));
+                rpass.set_index_buffer(gm.ib.slice(..), wgpu::IndexFormat::Uint32);
+                rpass.draw_indexed(0..gm.index_count, 0, 0..1);
+            }
+        }
+
         rpass.set_pipeline(&core.pipe_blend);
-        rpass.set_bind_group(0, &core.cam_bg, &[]);
+        rpass.set_bind_group(0, cam_bg, &[]);
+        rpass.set_bind_group(2, &core.skin_bg, &[]);
         for (i, gm) in core.avatar_meshes.iter().enumerate() {
             if avatar.primitives[i].visible && gm.alpha_mode == 2 {
                 rpass.set_bind_group(1, &core.mat_bgs[gm.mat_idx], &[]);
@@ -802,9 +1277,9 @@ impl WgpuRenderer {
         }
     }
 
-    pub fn render_rgba8(&self, avatar: &VrmAvatar, bg: Vec4) -> Vec<u8> {
+    pub fn render_rgba8(&self, avatar: &mut VrmAvatar, bg: Vec4) -> Vec<u8> {
         let off = self.offscreen.as_ref().expect("offscreen targets required");
-        self.upload_dynamic_vertices(avatar);
+        self.upload_gpu_frame(avatar);
 
         let msaa_view = self.msaa_tex.create_view(&Default::default());
         let resolve_view = off.resolve_tex.create_view(&Default::default());
@@ -860,13 +1335,16 @@ impl WgpuRenderer {
 
     pub fn render_windowed(
         &mut self,
-        avatar: &VrmAvatar,
+        avatar: &mut VrmAvatar,
         ui_ctx: &egui::Context,
         full_output: egui::FullOutput,
         draw_avatar: bool,
+        capture_obs: bool,
     ) -> Result<()> {
+        self.poll_obs_readback();
+
         if draw_avatar {
-            self.upload_dynamic_vertices(avatar);
+            self.upload_gpu_frame(avatar);
         }
 
         let win = self.windowed.as_mut().context("windowed state missing")?;
@@ -880,6 +1358,7 @@ impl WgpuRenderer {
             Err(e) => return Err(e.into()),
         };
 
+        let suboptimal = frame.suboptimal;
         let surf_view = frame.texture.create_view(&Default::default());
         let msaa_view = self.msaa_tex.create_view(&Default::default());
         let depth_view = self.depth_tex.create_view(&Default::default());
@@ -918,7 +1397,7 @@ impl WgpuRenderer {
         }
         win.egui_renderer
             .update_buffers(&self.device, &self.queue, &mut enc, &paint_jobs, &screen_desc);
-        {
+        if !paint_jobs.is_empty() {
             let rpass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("EguiPass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -940,8 +1419,123 @@ impl WgpuRenderer {
             win.egui_renderer.free_texture(id);
         }
 
+        let mut submitted_obs_slot: Option<usize> = None;
+        if capture_obs && draw_avatar {
+            if let Some(slot_idx) = self
+                .obs
+                .slots
+                .iter()
+                .position(|s| s.state.load(Ordering::Acquire) == 0)
+            {
+                let obs_msaa = self.obs.msaa_tex.create_view(&Default::default());
+                let obs_res = self.obs.resolve_tex.create_view(&Default::default());
+                let obs_depth = self.obs.depth_tex.create_view(&Default::default());
+                let obs_bg = Vec4::new(0.08, 0.09, 0.12, 1.0);
+                let sz = OBS_IMG_SIZE;
+                let bpr = self.obs.padded_bpr;
+
+                let slot = &mut self.obs.slots[slot_idx];
+                slot.seq = self.obs.next_seq;
+                self.obs.next_seq = self.obs.next_seq.wrapping_add(1);
+                slot.keytar_mode = match avatar.keytar_mode {
+                    KeytarMode::Front => 0,
+                    KeytarMode::Back => 1,
+                    KeytarMode::Hidden => 2,
+                };
+                slot.tactile = avatar.extract_tactile_obs_16();
+                slot.bone_quats = avatar.extract_vrm_bone_quats_22();
+                slot.pending_maps.store(2, Ordering::Release);
+                slot.state.store(1, Ordering::Release);
+
+                Self::record_avatar_pass_with_cam(
+                    &self.core,
+                    &self.obs.cam_front_bg,
+                    &mut enc,
+                    &obs_msaa,
+                    &obs_res,
+                    &obs_depth,
+                    avatar,
+                    obs_bg,
+                );
+                enc.copy_texture_to_buffer(
+                    wgpu::TexelCopyTextureInfo {
+                        texture: &self.obs.resolve_tex,
+                        mip_level: 0,
+                        origin: wgpu::Origin3d::ZERO,
+                        aspect: wgpu::TextureAspect::All,
+                    },
+                    wgpu::TexelCopyBufferInfo {
+                        buffer: &slot.front_buf,
+                        layout: wgpu::TexelCopyBufferLayout {
+                            offset: 0,
+                            bytes_per_row: Some(bpr),
+                            rows_per_image: Some(sz),
+                        },
+                    },
+                    wgpu::Extent3d {
+                        width: sz,
+                        height: sz,
+                        depth_or_array_layers: 1,
+                    },
+                );
+
+                Self::record_avatar_pass_with_cam(
+                    &self.core,
+                    &self.obs.cam_side_bg,
+                    &mut enc,
+                    &obs_msaa,
+                    &obs_res,
+                    &obs_depth,
+                    avatar,
+                    obs_bg,
+                );
+                enc.copy_texture_to_buffer(
+                    wgpu::TexelCopyTextureInfo {
+                        texture: &self.obs.resolve_tex,
+                        mip_level: 0,
+                        origin: wgpu::Origin3d::ZERO,
+                        aspect: wgpu::TextureAspect::All,
+                    },
+                    wgpu::TexelCopyBufferInfo {
+                        buffer: &slot.side_buf,
+                        layout: wgpu::TexelCopyBufferLayout {
+                            offset: 0,
+                            bytes_per_row: Some(bpr),
+                            rows_per_image: Some(sz),
+                        },
+                    },
+                    wgpu::Extent3d {
+                        width: sz,
+                        height: sz,
+                        depth_or_array_layers: 1,
+                    },
+                );
+                submitted_obs_slot = Some(slot_idx);
+            }
+        }
+
         self.queue.submit(std::iter::once(enc.finish()));
+        if let Some(slot_idx) = submitted_obs_slot {
+            let slot = &self.obs.slots[slot_idx];
+            for buf in [&slot.front_buf, &slot.side_buf] {
+                let pending = Arc::clone(&slot.pending_maps);
+                let state = Arc::clone(&slot.state);
+                buf.slice(..).map_async(wgpu::MapMode::Read, move |res| {
+                    if res.is_ok() {
+                        if pending.fetch_sub(1, Ordering::AcqRel) == 1 {
+                            state.store(2, Ordering::Release);
+                        }
+                    } else {
+                        state.store(0, Ordering::Release);
+                    }
+                });
+            }
+        }
+        self.device.poll(wgpu::Maintain::Poll);
         frame.present();
+        if suboptimal {
+            win.surface.configure(&self.device, &win.config);
+        }
         Ok(())
     }
 }

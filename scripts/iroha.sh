@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+SCRIPT_PATH="$(readlink -f "${BASH_SOURCE[0]}")"
+SCRIPT_DIR="$(cd "$(dirname "$SCRIPT_PATH")" && pwd)"
 ROOT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 RUN_DIR="/tmp/iroha-desk"
 mkdir -p "$RUN_DIR"
@@ -12,6 +13,13 @@ export IROHA_LANG="${IROHA_LANG:-ja}"
 export IROHA_TTS_IDLE_UNLOAD_SEC="${IROHA_TTS_IDLE_UNLOAD_SEC:-180}"
 export LLAMA_SLEEP_IDLE_SEC="${LLAMA_SLEEP_IDLE_SEC:-180}"
 export LLAMA_PID_FILE="$RUN_DIR/llama.pid"
+
+if [[ -f "$ROOT_DIR/daemon/data/remote.env" ]]; then
+  set -a
+  # shellcheck disable=SC1091
+  source "$ROOT_DIR/daemon/data/remote.env"
+  set +a
+fi
 
 port_open() {
   local port="$1"
@@ -141,6 +149,13 @@ status_cmd() {
   else
     echo "  8081 /v1/models: DOWN"
   fi
+  if command -v tailscale >/dev/null 2>&1 && tailscale status >/dev/null 2>&1; then
+    local ts_url
+    ts_url="$(python3 -c 'import json,subprocess; d=json.loads(subprocess.check_output(["tailscale","status","--json"],text=True)); s=d.get("Self",{}); n=str(s.get("DNSName","")).rstrip("."); print(f"https://{n}/mobile" if n else "")' 2>/dev/null || true)"
+    if [[ -n "$ts_url" ]]; then
+      echo "  Tailscale Mobile: $ts_url"
+    fi
+  fi
 }
 
 test_cmd() {
@@ -153,13 +168,52 @@ test_cmd() {
 }
 
 chat_cmd() {
-  local msg="${1:-你好彩叶，简单介绍一下你自己吧！}"
-  python3 -c 'import json,sys,urllib.request; req=urllib.request.Request("http://127.0.0.1:9090/chat", data=json.dumps({"message":sys.argv[1]}).encode(), headers={"Content-Type":"application/json"}); print(urllib.request.urlopen(req, timeout=95).read().decode())' "$msg"
+  local msg="${*:-你好彩叶，简单介绍一下你自己吧！}"
+  python3 -c '
+import json, sys, urllib.request
+req = urllib.request.Request(
+    "http://127.0.0.1:9090/chat",
+    data=json.dumps({"message": sys.argv[1]}).encode(),
+    headers={"Content-Type": "application/json"},
+)
+raw = urllib.request.urlopen(req, timeout=95).read().decode()
+try:
+    data = json.loads(raw)
+    print(data.get("reply") or raw)
+    if data.get("tools_used"):
+        print(f"[tools: {data[\"tools_used\"]}]")
+except Exception:
+    print(raw)
+' "$msg"
+}
+
+usage_cmd() {
+  cat <<'EOF'
+用法: iroha <命令> [参数]
+
+常用命令:
+  iroha                      启动全部服务（等同 iroha start）
+  iroha start [--lang ja|zh] [--no-llama] [--no-avatar]
+  iroha stop                 停止全部服务
+  iroha restart              重启全部服务
+  iroha reload-daemon        仅热重启 daemon（不重启模型与桌面形象）
+  iroha status               查看服务进程、端口与 Tailscale 远程地址
+  iroha chat <内容>          向彩叶发送一条对话
+  iroha test [ja|zh]         触发一次语音与字幕联动测试
+  iroha remote [up|status|off]  配置或查看 Tailscale 手机远程连接
+  iroha abort                紧急停止 Computer Use 桌面操作
+  iroha tools                查看当前已注册的工具目录
+  iroha build                编译发布版 Rust 桌面形象与 iroha-cu
+  iroha hibernate            休眠桌面模式
+  iroha logs                 实时查看运行日志
+EOF
 }
 
 case "${1:-}" in
-  start)
-    shift
+  ""|start)
+    if [[ "${1:-}" == "start" ]]; then
+      shift
+    fi
     start_cmd "$@"
     ;;
   stop)
@@ -188,7 +242,20 @@ case "${1:-}" in
     ;;
   chat)
     shift
-    chat_cmd "${1:-}"
+    chat_cmd "$@"
+    ;;
+  remote)
+    shift
+    "$SCRIPT_DIR/setup-tailscale.sh" "${1:-up}"
+    ;;
+  abort)
+    curl -sf -X POST http://127.0.0.1:9090/computer-use/abort && echo ""
+    ;;
+  tools)
+    curl -sf http://127.0.0.1:9090/tools | python3 -m json.tool
+    ;;
+  build)
+    cargo build --release --manifest-path "$ROOT_DIR/avatar-rust/Cargo.toml" --bins
     ;;
   hibernate)
     "$SCRIPT_DIR/hibernate.sh"
@@ -196,8 +263,11 @@ case "${1:-}" in
   logs)
     tail -n 40 -f "$RUN_DIR"/*.log
     ;;
+  -h|--help|help)
+    usage_cmd
+    ;;
   *)
-    echo "Usage: $0 {start [--lang ja|zh] [--no-llama] [--no-avatar] | stop | restart | reload-daemon | status | test [ja|zh] | chat \"<msg>\" | hibernate | logs}"
+    usage_cmd >&2
     exit 1
     ;;
 esac

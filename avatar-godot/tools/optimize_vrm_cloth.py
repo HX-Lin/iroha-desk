@@ -219,6 +219,75 @@ def subdivide_surface_1to4(
     )
 
 
+def _smoothstep(edge0: float, edge1: float, x: float) -> float:
+    if edge1 <= edge0:
+        return 1.0 if x >= edge1 else 0.0
+    t = max(0.0, min(1.0, (x - edge0) / (edge1 - edge0)))
+    return t * t * (3.0 - 2.0 * t)
+
+
+def compute_smooth_normals(pos: np.ndarray, tris: np.ndarray, base_norm: np.ndarray | None = None) -> np.ndarray:
+    """Area-weighted smooth vertex normals for a triangle list."""
+    acc = np.zeros_like(pos, dtype=np.float64)
+    p0 = pos[tris[:, 0]].astype(np.float64)
+    p1 = pos[tris[:, 1]].astype(np.float64)
+    p2 = pos[tris[:, 2]].astype(np.float64)
+    fn = np.cross(p1 - p0, p2 - p0)
+    np.add.at(acc, tris[:, 0], fn)
+    np.add.at(acc, tris[:, 1], fn)
+    np.add.at(acc, tris[:, 2], fn)
+    lens = np.linalg.norm(acc, axis=1)
+    out = base_norm.copy() if base_norm is not None else np.zeros_like(pos, dtype=np.float32)
+    valid = lens > 1e-8
+    out[valid] = (acc[valid] / lens[valid, None]).astype(np.float32)
+    return out
+
+
+def apply_anime_face_normals(gltf: dict, bin_data: bytearray) -> int:
+    """Blend Face_00_SKIN normals toward an anime egg-sphere to eliminate harsh 3D nose/eye shadows."""
+    materials = gltf.get("materials", [])
+    face_center = np.array([0.0, 1.468, 0.008], dtype=np.float32)
+    ellipsoid_scale = np.array([1.12, 0.92, 1.0], dtype=np.float32)
+    smoothed = 0
+    for mesh in gltf.get("meshes", []):
+        if "Face" not in mesh.get("name", ""):
+            continue
+        for prim in mesh.get("primitives", []):
+            mat_idx = prim.get("material")
+            if mat_idx is None:
+                continue
+            mat_name = materials[mat_idx].get("name", "")
+            if "Face_00_SKIN" not in mat_name:
+                continue
+            attrs = prim["attributes"]
+            pos = read_accessor(gltf, bin_data, attrs["POSITION"])
+            norm = read_accessor(gltf, bin_data, attrs["NORMAL"]).copy()
+            used_v = np.unique(read_accessor(gltf, bin_data, prim["indices"]))
+            for vi in used_v.tolist():
+                p = pos[vi]
+                px, py, pz = float(p[0]), float(p[1]), float(p[2])
+                if pz >= 0.015 or py <= 1.385:
+                    continue
+                d = (p - face_center) * ellipsoid_scale
+                d_len = float(np.linalg.norm(d))
+                if d_len < 1e-6:
+                    continue
+                sn = d / d_len
+                # Fade out near neck and side-back of head
+                t_z = _smoothstep(0.015, -0.015, pz)
+                t_y = _smoothstep(1.385, 1.410, py)
+                # Strongest smoothing in central nose/cheek/under-eye zone
+                t_center = _smoothstep(0.058, 0.032, abs(px)) * _smoothstep(1.405, 1.430, py) * _smoothstep(1.525, 1.495, py) * _smoothstep(-0.015, -0.035, pz)
+                alpha = (0.78 + 0.16 * t_center) * t_z * t_y
+                blended = (1.0 - alpha) * norm[vi] + alpha * sn
+                blen = float(np.linalg.norm(blended))
+                if blen > 1e-6:
+                    norm[vi] = blended / blen
+                    smoothed += 1
+            overwrite_accessor(gltf, bin_data, attrs["NORMAL"], norm)
+    return smoothed
+
+
 def taubin_smooth(
     pts: np.ndarray,
     tris_list: list[np.ndarray],
@@ -331,7 +400,6 @@ def optimize_vrm(src_path: Path, dst_path: Path) -> None:
                 skirt_j2_idx.append(j_idx)
 
     all_ibm = np.concatenate([old_ibm, np.stack(new_ibms, axis=0)], axis=0).astype(np.float32)
-    body_skin["inverseBindMatrices"] = append_accessor(gltf, bin_data, all_ibm, "MAT4")
 
     vrm_ext = gltf["extensions"]["VRM"]
     vrm_ext["secondaryAnimation"]["boneGroups"].append(
@@ -347,6 +415,72 @@ def optimize_vrm(src_path: Path, dst_path: Path) -> None:
             "colliderGroups": [],
         }
     )
+
+    # -------------------------------------------------------------------------
+    # 2b. Add 6 multi-segment Kimono Sleeve SpringBone chains (3 per arm)
+    # -------------------------------------------------------------------------
+    # Note: in iroha.vrm, Left arm is at x < 0 (-0.0871..-0.5148), Right arm is at x > 0 (+0.0871..+0.5148)
+    sleeve_chain_specs = [
+        # (chain_idx, parent_suffix, x_abs, [(y, z), ...] for seg0, seg1, seg2, end)
+        (0, "UpperArm", 0.210, [(1.276, 0.072), (1.242, 0.162), (1.206, 0.252), (1.182, 0.312)]),
+        (1, "LowerArm", 0.340, [(1.276, 0.072), (1.242, 0.162), (1.204, 0.252), (1.180, 0.312)]),
+        (2, "LowerArm", 0.460, [(1.276, 0.072), (1.242, 0.162), (1.204, 0.252), (1.180, 0.312)]),
+    ]
+    sleeve_root_nodes: list[int] = []
+    # sleeve_chain_joints[side][k] = [j_seg0, j_seg1, j_seg2] (skin joint indices)
+    sleeve_chain_joints: dict[str, list[list[int]]] = {"L": [], "R": []}
+    sleeve_ibms: list[np.ndarray] = []
+
+    for side, sx in [("L", -1.0), ("R", 1.0)]:
+        for k, parent_suffix, x_abs, yz_pts in sleeve_chain_specs:
+            p_name = f"J_Bip_{side}_{parent_suffix}"
+            p_node_idx = name_to_node[p_name]
+            p_world = compute_node_world_pos(nodes, p_node_idx, parent)
+            w_pts = [np.array([sx * x_abs, py, pz], dtype=np.float64) for py, pz in yz_pts]
+
+            base_idx = len(nodes)
+            n0, n1, n2, n_end = base_idx, base_idx + 1, base_idx + 2, base_idx + 3
+            nodes.append({"name": f"J_Sec_Sleeve_{side}_{k}_0", "translation": (w_pts[0] - p_world).tolist(), "children": [n1]})
+            nodes.append({"name": f"J_Sec_Sleeve_{side}_{k}_1", "translation": (w_pts[1] - w_pts[0]).tolist(), "children": [n2]})
+            nodes.append({"name": f"J_Sec_Sleeve_{side}_{k}_2", "translation": (w_pts[2] - w_pts[1]).tolist(), "children": [n_end]})
+            nodes.append({"name": f"J_Sec_Sleeve_{side}_{k}_end", "translation": (w_pts[3] - w_pts[2]).tolist()})
+            nodes[p_node_idx].setdefault("children", []).append(n0)
+            sleeve_root_nodes.append(n0)
+
+            chain_js: list[int] = []
+            for n_idx, wp in [(n0, w_pts[0]), (n1, w_pts[1]), (n2, w_pts[2])]:
+                j_idx = len(body_skin["joints"])
+                body_skin["joints"].append(n_idx)
+                ibm = np.eye(4, dtype=np.float32)
+                ibm[3, :3] = -wp.astype(np.float32)
+                sleeve_ibms.append(ibm)
+                chain_js.append(j_idx)
+            sleeve_chain_joints[side].append(chain_js)
+
+    all_ibm = np.concatenate([all_ibm, np.stack(sleeve_ibms, axis=0)], axis=0).astype(np.float32)
+    body_skin["inverseBindMatrices"] = append_accessor(gltf, bin_data, all_ibm, "MAT4")
+
+    vrm_ext["secondaryAnimation"]["boneGroups"].append(
+        {
+            "comment": "WideSleeves",
+            "stiffiness": 0.26,
+            "gravityPower": 1.45,
+            "gravityDir": {"x": 0.0, "y": -1.0, "z": 0.0},
+            "dragForce": 0.48,
+            "center": -1,
+            "hitRadius": 0.024,
+            "bones": sleeve_root_nodes,
+            "colliderGroups": [],
+        }
+    )
+
+    arm_skin_joints = {
+        side: (
+            body_skin["joints"].index(name_to_node[f"J_Bip_{side}_UpperArm"]),
+            body_skin["joints"].index(name_to_node[f"J_Bip_{side}_LowerArm"]),
+        )
+        for side in ("L", "R")
+    }
 
     # -------------------------------------------------------------------------
     # 3. Detach wide bell sleeves into IrohaWideSleeves mesh (Mesh[4])
@@ -486,6 +620,78 @@ def optimize_vrm(src_path: Path, dst_path: Path) -> None:
                 sl_pos[si, 1] = 1.2984 + dy * sc
                 sl_pos[si, 2] = 0.0183 + dz * sc
 
+    # Recompute clean smooth normals for IrohaWideSleeves (outer shell + inner lining)
+    sl_norm = compute_smooth_normals(sl_pos, t_inner_local, sl_norm)
+    sl_norm = compute_smooth_normals(sl_pos, t_outer_local, sl_norm)
+
+    # Smooth spatial skinning across (UpperArm, LowerArm) and the 3 SpringBone chains per side.
+    # Purely spatial weighting ensures outer fabric and inner dark lining move identically!
+    chain_centers = [0.210, 0.340, 0.460]
+    reweighted_sleeve_verts = 0
+    for si in range(len(sl_pos)):
+        px, py, pz = float(sl_pos[si, 0]), float(sl_pos[si, 1]), float(sl_pos[si, 2])
+        ax_v = abs(px)
+        if ax_v < 0.135:
+            continue
+        side = "L" if px < 0.0 else "R"
+        j_upper, j_lower = arm_skin_joints[side]
+        c_joints = sleeve_chain_joints[side]
+
+        dy = py - 1.2984
+        dz = pz - 0.0183
+        t_arm = _smoothstep(0.255, 0.355, ax_v)
+
+        # Pouch blend: 0 on arm tube, 1 along hanging kimono pouch (+Z / -Y)
+        pouch_dist = max(dz - 0.045, (-dy - 0.055) * 0.85)
+        w_pouch = _smoothstep(0.0, 0.105, pouch_dist) * _smoothstep(0.145, 0.215, ax_v)
+
+        if w_pouch < 0.005:
+            sl_j[si] = np.array([j_upper, j_lower, 0, 0], dtype=np.uint16)
+            sl_w[si] = np.array([1.0 - t_arm, t_arm, 0.0, 0.0], dtype=np.float32)
+            reweighted_sleeve_verts += 1
+            continue
+
+        # Longitudinal chain pair (k_a, k_b)
+        if ax_v <= chain_centers[1]:
+            k_a, k_b = 0, 1
+            wb = _smoothstep(chain_centers[0], chain_centers[1], ax_v)
+        else:
+            k_a, k_b = 1, 2
+            wb = _smoothstep(chain_centers[1], chain_centers[2], ax_v)
+        wa = 1.0 - wb
+
+        # Depth segment along pouch (u in [0, 1] -> seg0..seg1..seg2)
+        u_depth = max(0.0, min(1.0, (dz - 0.060) / 0.220))
+        if u_depth <= 0.5:
+            s_lo, s_hi = 0, 1
+            ts = u_depth * 2.0
+        else:
+            s_lo, s_hi = 1, 2
+            ts = (u_depth - 0.5) * 2.0
+
+        cand: dict[int, float] = {}
+        for ji, w in [
+            (j_upper, (1.0 - w_pouch) * (1.0 - t_arm)),
+            (j_lower, (1.0 - w_pouch) * t_arm),
+            (c_joints[k_a][s_lo], w_pouch * wa * (1.0 - ts)),
+            (c_joints[k_a][s_hi], w_pouch * wa * ts),
+            (c_joints[k_b][s_lo], w_pouch * wb * (1.0 - ts)),
+            (c_joints[k_b][s_hi], w_pouch * wb * ts),
+        ]:
+            if w > 1e-5:
+                cand[ji] = cand.get(ji, 0.0) + w
+
+        top4 = sorted(cand.items(), key=lambda x: -x[1])[:4]
+        tot_w = sum(w for _, w in top4) + 1e-9
+        j_out = np.zeros(4, dtype=np.uint16)
+        w_out = np.zeros(4, dtype=np.float32)
+        for idx, (ji, w) in enumerate(top4):
+            j_out[idx] = ji
+            w_out[idx] = w / tot_w
+        sl_j[si] = j_out
+        sl_w[si] = w_out
+        reweighted_sleeve_verts += 1
+
     sl_pos_acc = append_accessor(gltf, bin_data, sl_pos, "VEC3", target=34962, with_minmax=True)
     sl_norm_acc = append_accessor(gltf, bin_data, sl_norm, "VEC3", target=34962)
     sl_uv_acc = append_accessor(gltf, bin_data, sl_uv, "VEC2", target=34962)
@@ -584,6 +790,8 @@ def optimize_vrm(src_path: Path, dst_path: Path) -> None:
     nodes[keytar_node_idx].pop("skin", None)
     nodes[keytar_node_idx]["translation"] = spine_world.astype(float).tolist()
 
+    smoothed_face_normals = apply_anime_face_normals(gltf, bin_data)
+
     write_glb(dst_path, gltf, bin_data)
     # Measure forearm radial clearance (0.22 <= |x| <= 0.46)
     v10_pts = pos[v10]
@@ -594,6 +802,8 @@ def optimize_vrm(src_path: Path, dst_path: Path) -> None:
     print(f"Optimized VRM saved -> {dst_path} ({dst_path.stat().st_size / 1e6:.2f} MB)")
     print(f"  Culled interior skin tris : {culled_count}")
     print(f"  Added SoftSkirt chains    : 8 chains (24 bones), reweighted {reweighted_skirt_verts} hem verts")
+    print(f"  Added WideSleeves chains  : 6 chains (18 bones), reweighted {reweighted_sleeve_verts} sleeve verts")
+    print(f"  Anime face normals        : {smoothed_face_normals} verts smoothed")
     print(f"  Slimmed InnerSleeve verts : {slimmed_inner} (forearm max_r={r10_max:.4f}m)")
     print(f"  Detached IrohaWideSleeves : {len(sl_pos)} verts ({pushed_outer} pushed out, forearm min_r={rsl_min:.4f}m), {len(t_outer_local)} outer + {len(t_inner_local)} inner tris")
     print(f"  Detached IrohaSoftSkirt   : {len(sk_pos)} verts, {sum(len(t) for t in sk_tris_local)} tris across {len(sk_prims)} materials")

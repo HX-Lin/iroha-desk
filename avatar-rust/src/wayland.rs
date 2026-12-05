@@ -13,7 +13,7 @@ use wayland_client::protocol::{
 use wayland_client::{Connection, Dispatch, EventQueue, Proxy, QueueHandle, WEnum};
 use wayland_protocols::wp::text_input::zv3::client::{
     zwp_text_input_manager_v3::ZwpTextInputManagerV3,
-    zwp_text_input_v3::{self, ZwpTextInputV3},
+    zwp_text_input_v3::{self, ContentHint, ContentPurpose, ZwpTextInputV3},
 };
 use wayland_protocols::xdg::shell::client::{
     xdg_surface::{self, XdgSurface},
@@ -70,7 +70,13 @@ struct WaylandState {
     drag_last_pos: (f32, f32),
     pointer_over_ui: bool,
     ui_wants_keyboard: bool,
-    chat_bar_rect: Option<[i32; 4]>,
+    ui_rects: Vec<[i32; 4]>,
+    keyboard_focused: bool,
+    text_input_entered: bool,
+    ime_enabled: bool,
+    last_ime_rect: Option<[i32; 4]>,
+    preedit_active: bool,
+    pending_preedit_seen: bool,
 
     xkb_ctx: xkb::Context,
     xkb_state: Option<xkb::State>,
@@ -112,7 +118,13 @@ impl WaylandState {
             drag_last_pos: (0.0, 0.0),
             pointer_over_ui: false,
             ui_wants_keyboard: false,
-            chat_bar_rect: None,
+            ui_rects: Vec::new(),
+            keyboard_focused: false,
+            text_input_entered: false,
+            ime_enabled: false,
+            last_ime_rect: None,
+            preedit_active: false,
+            pending_preedit_seen: false,
             xkb_ctx: xkb::Context::new(xkb::CONTEXT_NO_FLAGS),
             xkb_state: None,
             modifiers: egui::Modifiers::NONE,
@@ -122,15 +134,14 @@ impl WaylandState {
         }
     }
 
-    fn is_point_in_chat_bar(&self, x: f32, y: f32) -> bool {
-        let Some([bx, by, bw, bh]) = self.chat_bar_rect else {
-            return false;
-        };
+    fn is_point_in_ui(&self, x: f32, y: f32) -> bool {
         let pad = 4.0_f32;
-        x >= (bx as f32 - pad)
-            && x <= ((bx + bw) as f32 + pad)
-            && y >= (by as f32 - pad)
-            && y <= ((by + bh) as f32 + pad)
+        self.ui_rects.iter().any(|&[bx, by, bw, bh]| {
+            x >= (bx as f32 - pad)
+                && x <= ((bx + bw) as f32 + pad)
+                && y >= (by as f32 - pad)
+                && y <= ((by + bh) as f32 + pad)
+        })
     }
 }
 
@@ -198,9 +209,12 @@ impl Dispatch<XdgSurface, ()> for WaylandState {
     ) {
         if let xdg_surface::Event::Configure { serial } = event {
             xdg_surf.ack_configure(serial);
+            let was_configured = state.configured;
             state.configured = true;
-            if let Some(surf) = &state.surface {
-                surf.commit();
+            if !was_configured {
+                if let Some(surf) = &state.surface {
+                    surf.commit();
+                }
             }
         }
     }
@@ -244,14 +258,17 @@ impl Dispatch<ZwlrLayerSurfaceV1, ()> for WaylandState {
         match event {
             zwlr_layer_surface_v1::Event::Configure { serial, width, height } => {
                 ls.ack_configure(serial);
+                let was_configured = state.configured;
                 state.configured = true;
                 if width > 0 && height > 0 && (width != state.width || height != state.height) {
                     state.width = width;
                     state.height = height;
                     state.events.push(WindowEvent::Resized(width, height));
                 }
-                if let Some(surf) = &state.surface {
-                    surf.commit();
+                if !was_configured {
+                    if let Some(surf) = &state.surface {
+                        surf.commit();
+                    }
                 }
             }
             zwlr_layer_surface_v1::Event::Closed => {
@@ -348,7 +365,7 @@ impl Dispatch<WlPointer, ()> for WaylandState {
                 if button == 0x110 {
                     state.left_down = pressed;
                     if pressed {
-                        if !state.pointer_over_ui && !state.is_point_in_chat_bar(state.pointer_pos.0, state.pointer_pos.1) {
+                        if !state.pointer_over_ui && !state.is_point_in_ui(state.pointer_pos.0, state.pointer_pos.1) {
                             state.drag_pressing = true;
                             state.drag_started = false;
                             state.drag_press_pos = state.pointer_pos;
@@ -418,13 +435,20 @@ impl Dispatch<WlKeyboard, ()> for WaylandState {
                     };
                 }
             }
+            wl_keyboard::Event::Enter { .. } => {
+                state.keyboard_focused = true;
+            }
+            wl_keyboard::Event::Leave { .. } => {
+                state.keyboard_focused = false;
+                state.modifiers = egui::Modifiers::NONE;
+            }
             wl_keyboard::Event::Key { key, state: WEnum::Value(kstate), .. } => {
                 let pressed = kstate == KeyState::Pressed;
                 let xkb_code = xkb::Keycode::new(key + 8);
                 if let Some(xs) = &state.xkb_state {
                     let sym = xs.key_get_one_sym(xkb_code);
                     if pressed {
-                        if sym == xkb::Keysym::Escape {
+                        if sym == xkb::Keysym::Escape && !state.preedit_active {
                             state.events.push(WindowEvent::Escape);
                         } else if (sym == xkb::Keysym::g || sym == xkb::Keysym::G) && !state.ui_wants_keyboard {
                             state.events.push(WindowEvent::ToggleKeytar);
@@ -439,7 +463,7 @@ impl Dispatch<WlKeyboard, ()> for WaylandState {
                             modifiers: state.modifiers,
                         }));
                     }
-                    if pressed && !state.modifiers.ctrl && !state.modifiers.alt {
+                    if pressed && !state.preedit_active && !state.modifiers.ctrl && !state.modifiers.alt {
                         let txt = xs.key_get_utf8(xkb_code);
                         if !txt.is_empty() && txt.chars().all(|c| !c.is_control()) {
                             state.events.push(WindowEvent::Egui(egui::Event::Text(txt)));
@@ -450,6 +474,43 @@ impl Dispatch<WlKeyboard, ()> for WaylandState {
             _ => {}
         }
     }
+}
+
+pub fn apply_text_input_done(
+    preedit_active: &mut bool,
+    commit: Option<String>,
+    preedit: Option<String>,
+    _preedit_seen: bool,
+) -> Vec<egui::Event> {
+    let mut out = Vec::new();
+    if let Some(c) = commit {
+        if !c.is_empty() {
+            if *preedit_active {
+                out.push(egui::Event::Ime(egui::ImeEvent::Commit(c)));
+                *preedit_active = false;
+            } else {
+                out.push(egui::Event::Text(c));
+            }
+        }
+    }
+    if let Some(p) = preedit {
+        if !p.is_empty() {
+            if !*preedit_active {
+                out.push(egui::Event::Ime(egui::ImeEvent::Enabled));
+                *preedit_active = true;
+            }
+            out.push(egui::Event::Ime(egui::ImeEvent::Preedit(p)));
+        } else if *preedit_active {
+            out.push(egui::Event::Ime(egui::ImeEvent::Preedit(String::new())));
+            out.push(egui::Event::Ime(egui::ImeEvent::Disabled));
+            *preedit_active = false;
+        }
+    } else if *preedit_active {
+        out.push(egui::Event::Ime(egui::ImeEvent::Preedit(String::new())));
+        out.push(egui::Event::Ime(egui::ImeEvent::Disabled));
+        *preedit_active = false;
+    }
+    out
 }
 
 impl Dispatch<ZwpTextInputV3, ()> for WaylandState {
@@ -463,14 +524,25 @@ impl Dispatch<ZwpTextInputV3, ()> for WaylandState {
     ) {
         match event {
             zwp_text_input_v3::Event::Enter { .. } => {
-                state.events.push(WindowEvent::Egui(egui::Event::Ime(egui::ImeEvent::Enabled)));
+                state.text_input_entered = true;
+                state.ime_enabled = false;
+                state.last_ime_rect = None;
             }
             zwp_text_input_v3::Event::Leave { .. } => {
+                state.text_input_entered = false;
+                state.ime_enabled = false;
+                state.last_ime_rect = None;
                 state.pending_preedit = None;
                 state.pending_commit = None;
-                state.events.push(WindowEvent::Egui(egui::Event::Ime(egui::ImeEvent::Disabled)));
+                state.pending_preedit_seen = false;
+                if state.preedit_active {
+                    state.events.push(WindowEvent::Egui(egui::Event::Ime(egui::ImeEvent::Preedit(String::new()))));
+                    state.events.push(WindowEvent::Egui(egui::Event::Ime(egui::ImeEvent::Disabled)));
+                    state.preedit_active = false;
+                }
             }
             zwp_text_input_v3::Event::PreeditString { text, .. } => {
+                state.pending_preedit_seen = true;
                 state.pending_preedit = Some(text.unwrap_or_default());
             }
             zwp_text_input_v3::Event::CommitString { text } => {
@@ -479,13 +551,11 @@ impl Dispatch<ZwpTextInputV3, ()> for WaylandState {
                 }
             }
             zwp_text_input_v3::Event::Done { .. } => {
-                if let Some(c) = state.pending_commit.take() {
-                    if !c.is_empty() {
-                        state.events.push(WindowEvent::Egui(egui::Event::Ime(egui::ImeEvent::Commit(c))));
-                    }
-                }
-                if let Some(p) = state.pending_preedit.take() {
-                    state.events.push(WindowEvent::Egui(egui::Event::Ime(egui::ImeEvent::Preedit(p))));
+                let commit = state.pending_commit.take();
+                let preedit = state.pending_preedit.take();
+                let seen = std::mem::take(&mut state.pending_preedit_seen);
+                for ev in apply_text_input_done(&mut state.preedit_active, commit, preedit, seen) {
+                    state.events.push(WindowEvent::Egui(ev));
                 }
             }
             _ => {}
@@ -524,7 +594,6 @@ pub struct WaylandWindow {
     qh: QueueHandle<WaylandState>,
     using_layer_shell: bool,
     last_rects: Vec<[i32; 4]>,
-    ime_enabled: bool,
 }
 
 impl WaylandWindow {
@@ -602,7 +671,6 @@ impl WaylandWindow {
             qh,
             using_layer_shell,
             last_rects: Vec::new(),
-            ime_enabled: false,
         })
     }
 
@@ -631,28 +699,39 @@ impl WaylandWindow {
         pointer_over_ui: bool,
         wants_keyboard: bool,
         ime_rect: Option<[i32; 4]>,
-        chat_bar_rect: Option<[i32; 4]>,
+        ui_rects: &[[i32; 4]],
     ) {
         self.state.pointer_over_ui = pointer_over_ui;
         self.state.ui_wants_keyboard = wants_keyboard;
-        self.state.chat_bar_rect = chat_bar_rect;
+        self.state.ui_rects.clear();
+        self.state.ui_rects.extend_from_slice(ui_rects);
 
         if let Some(ti) = &self.state.text_input {
-            if wants_keyboard && !self.ime_enabled {
-                ti.enable();
-                if let Some([x, y, w, h]) = ime_rect {
-                    ti.set_cursor_rectangle(x, y, w, h);
-                }
-                ti.commit();
-                self.ime_enabled = true;
-            } else if !wants_keyboard && self.ime_enabled {
-                ti.disable();
-                ti.commit();
-                self.ime_enabled = false;
-            } else if wants_keyboard && self.ime_enabled {
-                if let Some([x, y, w, h]) = ime_rect {
-                    ti.set_cursor_rectangle(x, y, w, h);
+            if self.state.text_input_entered {
+                if wants_keyboard && !self.state.ime_enabled {
+                    ti.enable();
+                    ti.set_content_type(ContentHint::None, ContentPurpose::Normal);
+                    if let Some([x, y, w, h]) = ime_rect {
+                        ti.set_cursor_rectangle(x, y, w.max(1), h.max(1));
+                    }
                     ti.commit();
+                    let _ = self.conn.flush();
+                    self.state.ime_enabled = true;
+                    self.state.last_ime_rect = ime_rect;
+                } else if !wants_keyboard && self.state.ime_enabled {
+                    ti.disable();
+                    ti.commit();
+                    let _ = self.conn.flush();
+                    self.state.ime_enabled = false;
+                    self.state.last_ime_rect = None;
+                } else if wants_keyboard && self.state.ime_enabled {
+                    if ime_rect.is_some() && ime_rect != self.state.last_ime_rect {
+                        let [x, y, w, h] = ime_rect.unwrap();
+                        ti.set_cursor_rectangle(x, y, w.max(1), h.max(1));
+                        ti.commit();
+                        let _ = self.conn.flush();
+                        self.state.last_ime_rect = ime_rect;
+                    }
                 }
             }
         }
@@ -662,9 +741,9 @@ impl WaylandWindow {
         if self.using_layer_shell {
             self.state.margin_left = (self.state.margin_left + dx.round() as i32).max(-(self.state.width as i32) / 2);
             self.state.margin_top = (self.state.margin_top + dy.round() as i32).max(0);
-            if let (Some(ls), Some(surf)) = (&self.state.layer_surface, &self.state.surface) {
+            if let Some(ls) = &self.state.layer_surface {
                 ls.set_margin(self.state.margin_top, 0, 0, self.state.margin_left);
-                surf.commit();
+                let _ = self.conn.flush();
             }
         } else if let (Some(tl), Some(seat)) = (&self.state.xdg_toplevel, &self.state.seat) {
             tl._move(seat, self.state.last_pointer_serial);
@@ -686,8 +765,8 @@ impl WaylandWindow {
             }
         }
         surf.set_input_region(Some(&region));
-        surf.commit();
         region.destroy();
+        let _ = self.conn.flush();
     }
 
     pub fn poll_events(&mut self, timeout_ms: i32) -> Result<Vec<WindowEvent>> {
@@ -722,4 +801,47 @@ struct libc_pollfd {
 
 unsafe extern "C" {
     fn poll(fds: *mut libc_pollfd, nfds: usize, timeout: i32) -> i32;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::apply_text_input_done;
+
+    #[test]
+    fn text_input_done_handles_consecutive_cjk_commits_and_direct_text() {
+        let mut active = false;
+        let ev1 = apply_text_input_done(&mut active, None, Some("nihao".to_string()), true);
+        assert!(active);
+        assert_eq!(
+            ev1,
+            vec![
+                egui::Event::Ime(egui::ImeEvent::Enabled),
+                egui::Event::Ime(egui::ImeEvent::Preedit("nihao".to_string())),
+            ]
+        );
+
+        let ev2 = apply_text_input_done(&mut active, Some("你好".to_string()), None, false);
+        assert!(!active);
+        assert_eq!(
+            ev2,
+            vec![egui::Event::Ime(egui::ImeEvent::Commit("你好".to_string()))]
+        );
+
+        // Next Chinese word starts a fresh preedit session cleanly
+        let ev3 = apply_text_input_done(&mut active, None, Some("shijie".to_string()), true);
+        assert!(active);
+        assert_eq!(
+            ev3,
+            vec![
+                egui::Event::Ime(egui::ImeEvent::Enabled),
+                egui::Event::Ime(egui::ImeEvent::Preedit("shijie".to_string())),
+            ]
+        );
+
+        // Direct commit without preedit emits Event::Text so egui never drops it
+        let mut direct_active = false;
+        let ev4 = apply_text_input_done(&mut direct_active, Some("彩叶".to_string()), None, false);
+        assert!(!direct_active);
+        assert_eq!(ev4, vec![egui::Event::Text("彩叶".to_string())]);
+    }
 }

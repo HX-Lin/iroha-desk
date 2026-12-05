@@ -7,6 +7,16 @@ from pathlib import Path
 ROOT_DAEMON = Path(__file__).resolve().parents[2]
 
 
+def _default_motion_runtime_dir() -> Path:
+    v5_dir = ROOT_DAEMON.parent / "motion-jepa" / "outputs" / "v5_closed_loop" / "runtime"
+    if (v5_dir / "motion_jepa_v5.onnx").exists():
+        return v5_dir
+    v4_dir = ROOT_DAEMON.parent / "motion-jepa" / "outputs" / "v4_multimodal" / "runtime"
+    if (v4_dir / "motion_jepa_v4.onnx").exists():
+        return v4_dir
+    return ROOT_DAEMON.parent / "motion-jepa" / "outputs" / "v3_graceful" / "runtime"
+
+
 @dataclass(slots=True)
 class Settings:
     host: str = os.getenv("DAEMON_HOST", "127.0.0.1")
@@ -23,7 +33,17 @@ class Settings:
     chat_enable_tools: bool = (
         os.getenv("IROHA_CHAT_TOOLS", "1").strip().lower() not in ("0", "false", "no", "off")
     )
-    chat_max_tool_steps: int = int(os.getenv("IROHA_CHAT_MAX_TOOL_STEPS", "4"))
+    chat_max_tool_steps: int = int(os.getenv("IROHA_CHAT_MAX_TOOL_STEPS", "8"))
+    computer_use_enabled: bool = (
+        os.getenv("IROHA_COMPUTER_USE", "1").strip().lower() not in ("0", "false", "no", "off")
+    )
+    computer_use_max_gui_actions: int = int(os.getenv("IROHA_CU_MAX_GUI_ACTIONS", "6"))
+    cu_helper_bin: Path = Path(
+        os.getenv(
+            "IROHA_CU_BIN",
+            str(ROOT_DAEMON.parent / "avatar-rust" / "target" / "release" / "iroha-cu"),
+        )
+    )
     memory_db_path: Path = Path(
         os.getenv("IROHA_MEMORY_DB", str(ROOT_DAEMON / "data" / "iroha_memory.db"))
     )
@@ -57,7 +77,14 @@ class Settings:
     motion_runtime_dir: Path = Path(
         os.getenv(
             "IROHA_MOTION_RUNTIME_DIR",
-            str(ROOT_DAEMON.parent / "motion-jepa" / "outputs" / "v3_graceful" / "runtime"),
+            str(_default_motion_runtime_dir()),
         )
     )
+    motion_obs_shm_path: str = os.getenv("IROHA_MOTION_OBS_SHM", "/dev/shm/iroha_v5_obs.bin")
     autonomous_mode: str = os.getenv("IROHA_AUTONOMOUS_MODE", "idle_gentle")
+    remote_api_token: str = os.getenv("IROHA_REMOTE_TOKEN", "").strip()
+    chat_max_history_images: int = int(os.getenv("IROHA_CHAT_MAX_IMAGES", "2"))
+    keenable_api_key: str = os.getenv("KEENABLE_API_KEY", "").strip()
+    tavily_api_key: str = os.getenv("TAVILY_API_KEY", "").strip()
+    exa_api_key: str = os.getenv("EXA_API_KEY", "").strip()
+    crawl4ai_api_key: str = os.getenv("CRAWL4AI_API_KEY", "").strip()

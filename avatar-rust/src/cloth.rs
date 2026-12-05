@@ -145,6 +145,184 @@ fn push_capsule(pt: Vec3, a: Vec3, b: Vec3, radius: f32) -> (Vec3, bool) {
 }
 
 #[inline(always)]
+fn push_tapered_capsule(pt: Vec3, a: Vec3, b: Vec3, ra: f32, rb: f32) -> (Vec3, bool) {
+    let ab = b - a;
+    let l2 = ab.length_squared();
+    let t = if l2 < 1e-8 {
+        0.0
+    } else {
+        ((pt - a).dot(ab) / l2).clamp(0.0, 1.0)
+    };
+    let cp = a + ab * t;
+    let radius = ra + (rb - ra) * t;
+    let d = pt - cp;
+    let dist2 = d.length_squared();
+    if dist2 < radius * radius {
+        let dist = dist2.sqrt();
+        if dist < 1e-5 {
+            return (cp + Vec3::new(0.0, radius, 0.0), true);
+        }
+        return (cp + d * (radius / dist), true);
+    }
+    (pt, false)
+}
+
+#[allow(dead_code)]
+#[inline(always)]
+fn push_tapered_capsule_guided(
+    pt: Vec3,
+    a: Vec3,
+    b: Vec3,
+    ra: f32,
+    rb: f32,
+    skin_pt: Vec3,
+) -> (Vec3, bool) {
+    let ab = b - a;
+    let l2 = ab.length_squared();
+    let t = if l2 < 1e-8 {
+        0.0
+    } else {
+        ((pt - a).dot(ab) / l2).clamp(0.0, 1.0)
+    };
+    let cp = a + ab * t;
+    let radius = ra + (rb - ra) * t;
+
+    let cp_skin = if l2 < 1e-8 {
+        a
+    } else {
+        a + ab * ((skin_pt - a).dot(ab) / l2).clamp(0.0, 1.0)
+    };
+    let out_ref = (skin_pt - cp_skin).normalize_or_zero();
+    let d = pt - cp;
+    let dist = d.length();
+    let wrong_side = out_ref.length_squared() > 0.25 && dist < radius * 1.45 && d.dot(out_ref) < 0.0;
+    if dist < radius || wrong_side {
+        let dir = if out_ref.length_squared() > 0.25 && (dist < 1e-4 || d.dot(out_ref) < 0.20 * dist)
+        {
+            if dist < 1e-4 || d.dot(out_ref) < 0.0 {
+                out_ref
+            } else {
+                (d / dist + out_ref * 1.2).normalize_or(out_ref)
+            }
+        } else if dist < 1e-5 {
+            Vec3::Y
+        } else {
+            d / dist
+        };
+        return (cp + dir * radius, true);
+    }
+    (pt, false)
+}
+
+const SKIN_HASH_BUCKETS: usize = 2048;
+#[allow(dead_code)]
+const SKIN_CELL_SIZE: f32 = 0.036;
+
+/// Spatial-hashed world-space body skin surface samples + outward normals for fine cloth collision.
+#[allow(dead_code)]
+#[derive(Clone, Debug)]
+pub struct SkinSurfaceColliders {
+    pub positions: Vec<Vec3>,
+    pub normals: Vec<Vec3>,
+    buckets: Vec<u32>,
+    next_in_bucket: Vec<u32>,
+}
+
+impl Default for SkinSurfaceColliders {
+    fn default() -> Self {
+        Self {
+            positions: Vec::new(),
+            normals: Vec::new(),
+            buckets: vec![u32::MAX; SKIN_HASH_BUCKETS],
+            next_in_bucket: Vec::new(),
+        }
+    }
+}
+
+#[allow(dead_code)]
+impl SkinSurfaceColliders {
+    pub fn clear(&mut self) {
+        self.positions.clear();
+        self.normals.clear();
+        self.next_in_bucket.clear();
+    }
+
+    pub fn push_sample(&mut self, pos: Vec3, normal: Vec3) {
+        let n = normal.normalize_or_zero();
+        if n.length_squared() < 0.25 {
+            return;
+        }
+        self.positions.push(pos);
+        self.normals.push(n);
+    }
+
+    pub fn build_index(&mut self) {
+        self.buckets.fill(u32::MAX);
+        self.next_in_bucket.resize(self.positions.len(), u32::MAX);
+        let inv_cell = SKIN_CELL_SIZE.recip();
+        for i in 0..self.positions.len() {
+            let pt = self.positions[i];
+            let gx = (pt.x * inv_cell).floor() as i32;
+            let gy = (pt.y * inv_cell).floor() as i32;
+            let gz = (pt.z * inv_cell).floor() as i32;
+            let h = ((gx.wrapping_mul(73856093))
+                ^ (gy.wrapping_mul(19349663))
+                ^ (gz.wrapping_mul(83492791))) as usize
+                & (SKIN_HASH_BUCKETS - 1);
+            self.next_in_bucket[i] = self.buckets[h];
+            self.buckets[h] = i as u32;
+        }
+    }
+
+    #[inline]
+    pub fn push_out(&self, pt: Vec3, margin: f32) -> (Vec3, bool) {
+        if self.positions.is_empty() {
+            return (pt, false);
+        }
+        let inv_cell = SKIN_CELL_SIZE.recip();
+        let gx = (pt.x * inv_cell).floor() as i32;
+        let gy = (pt.y * inv_cell).floor() as i32;
+        let gz = (pt.z * inv_cell).floor() as i32;
+
+        let max_r2 = 0.036_f32 * 0.036_f32;
+        let mut best_d2 = max_r2;
+        let mut best_idx: Option<usize> = None;
+
+        for dx in -1..=1 {
+            for dy in -1..=1 {
+                for dz in -1..=1 {
+                    let h = (((gx + dx).wrapping_mul(73856093))
+                        ^ ((gy + dy).wrapping_mul(19349663))
+                        ^ ((gz + dz).wrapping_mul(83492791))) as usize
+                        & (SKIN_HASH_BUCKETS - 1);
+                    let mut idx = self.buckets[h];
+                    while idx != u32::MAX {
+                        let iu = idx as usize;
+                        let d2 = pt.distance_squared(self.positions[iu]);
+                        if d2 < best_d2 {
+                            best_d2 = d2;
+                            best_idx = Some(iu);
+                        }
+                        idx = self.next_in_bucket[iu];
+                    }
+                }
+            }
+        }
+
+        if let Some(iu) = best_idx {
+            let v = self.positions[iu];
+            let n = self.normals[iu];
+            let signed_d = (pt - v).dot(n);
+            if signed_d < margin && signed_d > -0.045 {
+                let target = pt + n * (margin - signed_d);
+                return (target, true);
+            }
+        }
+        (pt, false)
+    }
+}
+
+#[inline(always)]
 fn push_sphere(pt: Vec3, c: Vec3, radius: f32) -> (Vec3, bool) {
     let d = pt - c;
     let dist2 = d.length_squared();
@@ -276,11 +454,14 @@ pub struct ClothSim {
     lambda_stretch: Vec<f32>,
     lambda_dihedral: Vec<f32>,
     skin_sub: Vec<Vec3>,
+    pre_edge_pos: Vec<Vec3>,
+    end_vel: Vec<Vec3>,
     buckets: Vec<u32>,
     next_in_bucket: Vec<u32>,
 
     prev_coll: FrameColliders,
     has_prev_coll: bool,
+    prev_dt_sub: f32,
     sim_time: f32,
 }
 
@@ -350,7 +531,7 @@ impl ClothSim {
                                 p1: v,
                                 p2: opp,
                                 p3: other_opp,
-                                rest_angle: raw_angle,
+                                rest_angle: if zone == ClothZone::Sleeves { raw_angle * 0.50 } else { raw_angle },
                             });
                         }
                     }
@@ -384,10 +565,13 @@ impl ClothSim {
             surf_v2p,
             skip_self_pairs,
             skin_sub: vec![Vec3::ZERO; n_part],
+            pre_edge_pos: vec![Vec3::ZERO; n_part],
+            end_vel: vec![Vec3::ZERO; n_part],
             buckets: vec![u32::MAX; HASH_BUCKETS],
             next_in_bucket: vec![u32::MAX; n_part],
             prev_coll: FrameColliders::default(),
             has_prev_coll: false,
+            prev_dt_sub: 0.0,
             sim_time: 0.0,
         }
     }
@@ -414,75 +598,111 @@ impl ClothSim {
     }
 
     #[inline]
-    fn resolve_arm_vertex(pt_in: Vec3, side: i32, coll: &FrameColliders) -> (Vec3, bool) {
+    #[allow(clippy::too_many_arguments)]
+    fn push_arm_chain(
+        pt_in: Vec3,
+        ua: Vec3,
+        la: Vec3,
+        ha: Vec3,
+        has_u: bool,
+        has_h: bool,
+        r_ua: f32,
+        r_la: f32,
+        r_ha: f32,
+    ) -> (Vec3, bool) {
+        let mut pt = pt_in;
+        let mut hit = false;
+        if has_u {
+            let (p2, h) = push_tapered_capsule(pt, ua, la, r_ua, r_la);
+            pt = p2;
+            hit |= h;
+            let (p3, h2) = push_sphere(pt, la, r_la + 0.001);
+            pt = p3;
+            hit |= h2;
+        }
+        if has_h {
+            let (p2, h) = push_tapered_capsule(pt, la, ha, r_la, r_ha);
+            pt = p2;
+            hit |= h;
+            let (p3, h2) = push_sphere(pt, ha, (r_ha - 0.001).max(0.050));
+            pt = p3;
+            hit |= h2;
+        }
+        (pt, hit)
+    }
+
+    #[inline]
+    fn resolve_arm_vertex(
+        pt_in: Vec3,
+        side: i32,
+        coll: &FrameColliders,
+    ) -> (Vec3, bool) {
         let mut pt = pt_in;
         let mut hit = false;
         if side == -1 {
-            if (coll.has_ru || coll.has_rh) && (pt - coll.rla).length_squared() < 0.34 * 0.34 {
-                if coll.has_ru {
-                    let (p2, h) = push_capsule(pt, coll.rua, coll.rla, 0.052);
-                    pt = p2;
-                    hit |= h;
-                }
-                if coll.has_rh {
-                    let (p2, h) = push_capsule(pt, coll.rla, coll.rha, 0.050);
-                    pt = p2;
-                    hit |= h;
-                }
-            }
-            if coll.has_lu {
-                let (p2, h) = push_capsule(pt, coll.lua, coll.lla, 0.062);
+            if (coll.has_ru || coll.has_rh)
+                && ((pt - coll.rla).length_squared() < 0.36 * 0.36
+                    || (pt - coll.rha).length_squared() < 0.36 * 0.36)
+            {
+                let (p2, h) = Self::push_arm_chain(
+                    pt,
+                    coll.rua,
+                    coll.rla,
+                    coll.rha,
+                    coll.has_ru,
+                    coll.has_rh,
+                    0.052,
+                    0.054,
+                    0.053,
+                );
                 pt = p2;
                 hit |= h;
             }
-            if coll.has_lh {
-                let (p2, h) = push_capsule(pt, coll.lla, coll.lha, 0.060);
-                pt = p2;
-                hit |= h;
-            }
-            if coll.has_lu {
-                let (p2, h) = push_sphere(pt, coll.lla, 0.064);
-                pt = p2;
-                hit |= h;
-            }
-            if coll.has_lh {
-                let (p2, h) = push_sphere(pt, coll.lha, 0.060);
-                pt = p2;
-                hit |= h;
-            }
+            let (p2, h) = Self::push_arm_chain(
+                pt,
+                coll.lua,
+                coll.lla,
+                coll.lha,
+                coll.has_lu,
+                coll.has_lh,
+                0.052,
+                0.056,
+                0.055,
+            );
+            pt = p2;
+            hit |= h;
         } else {
-            if (coll.has_lu || coll.has_lh) && (pt - coll.lla).length_squared() < 0.34 * 0.34 {
-                if coll.has_lu {
-                    let (p2, h) = push_capsule(pt, coll.lua, coll.lla, 0.052);
-                    pt = p2;
-                    hit |= h;
-                }
-                if coll.has_lh {
-                    let (p2, h) = push_capsule(pt, coll.lla, coll.lha, 0.050);
-                    pt = p2;
-                    hit |= h;
-                }
-            }
-            if coll.has_ru {
-                let (p2, h) = push_capsule(pt, coll.rua, coll.rla, 0.062);
+            if (coll.has_lu || coll.has_lh)
+                && ((pt - coll.lla).length_squared() < 0.36 * 0.36
+                    || (pt - coll.lha).length_squared() < 0.36 * 0.36)
+            {
+                let (p2, h) = Self::push_arm_chain(
+                    pt,
+                    coll.lua,
+                    coll.lla,
+                    coll.lha,
+                    coll.has_lu,
+                    coll.has_lh,
+                    0.052,
+                    0.054,
+                    0.053,
+                );
                 pt = p2;
                 hit |= h;
             }
-            if coll.has_rh {
-                let (p2, h) = push_capsule(pt, coll.rla, coll.rha, 0.060);
-                pt = p2;
-                hit |= h;
-            }
-            if coll.has_ru {
-                let (p2, h) = push_sphere(pt, coll.rla, 0.064);
-                pt = p2;
-                hit |= h;
-            }
-            if coll.has_rh {
-                let (p2, h) = push_sphere(pt, coll.rha, 0.060);
-                pt = p2;
-                hit |= h;
-            }
+            let (p2, h) = Self::push_arm_chain(
+                pt,
+                coll.rua,
+                coll.rla,
+                coll.rha,
+                coll.has_ru,
+                coll.has_rh,
+                0.052,
+                0.056,
+                0.055,
+            );
+            pt = p2;
+            hit |= h;
         }
         (pt, hit)
     }
@@ -498,7 +718,7 @@ impl ClothSim {
         let mut pt = pt_in;
         let mut hit = false;
         if coll.has_torso {
-            let (p2, h) = push_capsule(pt, coll.torso_a, coll.torso_b, 0.082);
+            let (p2, h) = push_tapered_capsule(pt, coll.torso_a, coll.torso_b, 0.094, 0.096);
             pt = p2;
             hit |= h;
         }
@@ -530,6 +750,16 @@ impl ClothSim {
         let (p_arm, h_arm) = Self::resolve_arm_vertex(pt, side, coll);
         pt = p_arm;
         hit |= h_arm;
+        if coll.has_torso {
+            let (p2, h) = push_tapered_capsule(pt, coll.torso_a, coll.torso_b, 0.093, 0.094);
+            pt = p2;
+            hit |= h;
+        }
+        if coll.has_head && pt.y > coll.head_c.y - 0.15 {
+            let (p2, h) = push_sphere(pt, coll.head_c, 0.102);
+            pt = p2;
+            hit |= h;
+        }
         (pt, hit)
     }
 
@@ -537,20 +767,54 @@ impl ClothSim {
     fn resolve_skirt_vertex(pt_in: Vec3, coll: &FrameColliders) -> (Vec3, bool) {
         let mut pt = pt_in;
         let mut hit = false;
+        if coll.has_lu || coll.has_lh {
+            let (p2, h) = Self::push_arm_chain(
+                pt, coll.lua, coll.lla, coll.lha, coll.has_lu, coll.has_lh, 0.044, 0.046, 0.046,
+            );
+            pt = p2;
+            hit |= h;
+        }
+        if coll.has_ru || coll.has_rh {
+            let (p2, h) = Self::push_arm_chain(
+                pt, coll.rua, coll.rla, coll.rha, coll.has_ru, coll.has_rh, 0.044, 0.046, 0.046,
+            );
+            pt = p2;
+            hit |= h;
+        }
+        if coll.check_keytar {
+            let p_k = coll.kt_to_local(pt);
+            let he = coll.kt_body_h + Vec3::splat(0.008);
+            let d = p_k - coll.kt_body_c;
+            if d.x.abs() < he.x && d.y.abs() < he.y && d.z.abs() < he.z {
+                let px = he.x - d.x.abs();
+                let py = he.y - d.y.abs();
+                let pz = he.z - d.z.abs();
+                let p_out = if pz <= px && pz <= py {
+                    Vec3::new(p_k.x, p_k.y, coll.kt_body_c.z + if d.z >= 0.0 { he.z } else { -he.z })
+                } else if py <= px {
+                    Vec3::new(p_k.x, coll.kt_body_c.y + if d.y >= 0.0 { he.y } else { -he.y }, p_k.z)
+                } else {
+                    Vec3::new(coll.kt_body_c.x + if d.x >= 0.0 { he.x } else { -he.x }, p_k.y, p_k.z)
+                };
+                pt = coll.kt_to_world(p_out);
+                hit = true;
+            }
+        }
+        // Run pelvis & leg capsules LAST so arm/keytar pushout never pushes skirt into legs
         if coll.has_pelvis {
-            let (p2, h) = push_capsule(pt, coll.hips_p, coll.spine_p, 0.104);
+            let (p2, h) = push_capsule(pt, coll.hips_p, coll.spine_p, 0.106);
             pt = p2;
             hit |= h;
         }
         if coll.has_ll {
-            let (p2, h1) = push_sphere(pt, coll.lla_leg, 0.078);
-            let (p3, h2) = push_capsule(p2, coll.lla_leg, coll.llb_leg, 0.074);
+            let (p2, h1) = push_sphere(pt, coll.lla_leg, 0.082);
+            let (p3, h2) = push_tapered_capsule(p2, coll.lla_leg, coll.llb_leg, 0.090, 0.068);
             pt = p3;
             hit |= h1 || h2;
         }
         if coll.has_rl {
-            let (p2, h1) = push_sphere(pt, coll.rla_leg, 0.078);
-            let (p3, h2) = push_capsule(p2, coll.rla_leg, coll.rlb_leg, 0.074);
+            let (p2, h1) = push_sphere(pt, coll.rla_leg, 0.082);
+            let (p3, h2) = push_tapered_capsule(p2, coll.rla_leg, coll.rlb_leg, 0.090, 0.068);
             pt = p3;
             hit |= h1 || h2;
         }
@@ -564,7 +828,28 @@ impl ClothSim {
         r_arm_k: Vec3,
         do_tris: bool,
     ) {
-        if self.zone != ClothZone::Sleeves {
+        if self.zone == ClothZone::Skirt {
+            for ei in 0..self.edges.len() {
+                let (a, b, _) = self.edges[ei];
+                let (ia, ib) = (a as usize, b as usize);
+                let (wa, wb) = (self.inv_mass[ia], self.inv_mass[ib]);
+                let wsum = wa + wb;
+                if wsum < 1e-6 {
+                    continue;
+                }
+                let mid0 = (self.pos[ia] + self.pos[ib]) * 0.5;
+                let (mid, hit) = Self::resolve_skirt_vertex(mid0, coll);
+                if hit {
+                    let corr = (mid - mid0).clamp_length_max(0.025);
+                    let scale = (2.0 / wsum).min(1.25);
+                    if wa > 0.0 {
+                        self.pos[ia] += corr * (wa * scale);
+                    }
+                    if wb > 0.0 {
+                        self.pos[ib] += corr * (wb * scale);
+                    }
+                }
+            }
             return;
         }
         for ei in 0..self.edges.len() {
@@ -590,25 +875,35 @@ impl ClothSim {
                 }
             }
             if side == -1 {
-                if coll.has_lu {
-                    mid = push_capsule(mid, coll.lua, coll.lla, 0.059).0;
-                    mid = push_sphere(mid, coll.lla, 0.060).0;
+                if (coll.has_ru || coll.has_rh)
+                    && ((mid - coll.rla).length_squared() < 0.36 * 0.36
+                        || (mid - coll.rha).length_squared() < 0.36 * 0.36)
+                {
+                    mid = Self::push_arm_chain(
+                        mid, coll.rua, coll.rla, coll.rha, coll.has_ru, coll.has_rh, 0.051, 0.053, 0.052,
+                    )
+                    .0;
                 }
-                if coll.has_lh {
-                    mid = push_capsule(mid, coll.lla, coll.lha, 0.057).0;
-                    mid = push_sphere(mid, coll.lha, 0.057).0;
-                }
+                mid = Self::push_arm_chain(
+                    mid, coll.lua, coll.lla, coll.lha, coll.has_lu, coll.has_lh, 0.051, 0.055, 0.054,
+                )
+                .0;
             } else {
-                if coll.has_ru {
-                    mid = push_capsule(mid, coll.rua, coll.rla, 0.059).0;
-                    mid = push_sphere(mid, coll.rla, 0.060).0;
+                if (coll.has_lu || coll.has_lh)
+                    && ((mid - coll.lla).length_squared() < 0.36 * 0.36
+                        || (mid - coll.lha).length_squared() < 0.36 * 0.36)
+                {
+                    mid = Self::push_arm_chain(
+                        mid, coll.lua, coll.lla, coll.lha, coll.has_lu, coll.has_lh, 0.051, 0.053, 0.052,
+                    )
+                    .0;
                 }
-                if coll.has_rh {
-                    mid = push_capsule(mid, coll.rla, coll.rha, 0.057).0;
-                    mid = push_sphere(mid, coll.rha, 0.057).0;
-                }
+                mid = Self::push_arm_chain(
+                    mid, coll.rua, coll.rla, coll.rha, coll.has_ru, coll.has_rh, 0.051, 0.055, 0.054,
+                )
+                .0;
             }
-            let corr = mid - mid0;
+            let corr = (mid - mid0).clamp_length_max(0.025);
             if corr.length_squared() > 1e-12 {
                 let scale = (2.0 / wsum).min(1.25);
                 if wa > 0.0 {
@@ -642,25 +937,35 @@ impl ClothSim {
                     }
                 }
                 if side == -1 {
-                    if coll.has_lu {
-                        cent = push_capsule(cent, coll.lua, coll.lla, 0.057).0;
-                        cent = push_sphere(cent, coll.lla, 0.058).0;
+                    if (coll.has_ru || coll.has_rh)
+                        && ((cent - coll.rla).length_squared() < 0.36 * 0.36
+                            || (cent - coll.rha).length_squared() < 0.36 * 0.36)
+                    {
+                        cent = Self::push_arm_chain(
+                            cent, coll.rua, coll.rla, coll.rha, coll.has_ru, coll.has_rh, 0.050, 0.052, 0.051,
+                        )
+                        .0;
                     }
-                    if coll.has_lh {
-                        cent = push_capsule(cent, coll.lla, coll.lha, 0.055).0;
-                        cent = push_sphere(cent, coll.lha, 0.055).0;
-                    }
+                    cent = Self::push_arm_chain(
+                        cent, coll.lua, coll.lla, coll.lha, coll.has_lu, coll.has_lh, 0.050, 0.054, 0.053,
+                    )
+                    .0;
                 } else {
-                    if coll.has_ru {
-                        cent = push_capsule(cent, coll.rua, coll.rla, 0.057).0;
-                        cent = push_sphere(cent, coll.rla, 0.058).0;
+                    if (coll.has_lu || coll.has_lh)
+                        && ((cent - coll.lla).length_squared() < 0.36 * 0.36
+                            || (cent - coll.lha).length_squared() < 0.36 * 0.36)
+                    {
+                        cent = Self::push_arm_chain(
+                            cent, coll.lua, coll.lla, coll.lha, coll.has_lu, coll.has_lh, 0.050, 0.052, 0.051,
+                        )
+                        .0;
                     }
-                    if coll.has_rh {
-                        cent = push_capsule(cent, coll.rla, coll.rha, 0.055).0;
-                        cent = push_sphere(cent, coll.rha, 0.055).0;
-                    }
+                    cent = Self::push_arm_chain(
+                        cent, coll.rua, coll.rla, coll.rha, coll.has_ru, coll.has_rh, 0.050, 0.054, 0.053,
+                    )
+                    .0;
                 }
-                let corr = cent - cent0;
+                let corr = (cent - cent0).clamp_length_max(0.025);
                 if corr.length_squared() > 1e-12 {
                     let scale = (3.0 / wsum).min(1.25);
                     if w0 > 0.0 {
@@ -743,6 +1048,7 @@ impl ClothSim {
         }
     }
 
+    #[allow(dead_code)]
     pub fn step(
         &mut self,
         delta: f32,
@@ -751,6 +1057,19 @@ impl ClothSim {
         coll: &FrameColliders,
         reset_pose: bool,
         n_substeps_override: Option<usize>,
+    ) {
+        self.step_with_skin(delta, g_skel, bone_mats, coll, reset_pose, n_substeps_override, None);
+    }
+
+    pub fn step_with_skin(
+        &mut self,
+        delta: f32,
+        g_skel: Vec3,
+        bone_mats: &[Mat4],
+        coll: &FrameColliders,
+        reset_pose: bool,
+        n_substeps_override: Option<usize>,
+        _skin_colliders: Option<&SkinSurfaceColliders>,
     ) {
         if self.n_part == 0 {
             return;
@@ -765,19 +1084,34 @@ impl ClothSim {
             self.has_prev_coll = true;
         }
 
-        let n_sub = n_substeps_override.unwrap_or(match self.zone {
-            ClothZone::Sleeves => 10,
-            ClothZone::Skirt => 8,
-        });
+        let n_sub = n_substeps_override.unwrap_or(8);
         let dt_sub = delta.clamp(0.001, 0.033) / (n_sub as f32);
         let dt2 = dt_sub * dt_sub;
         let g_step = g_skel * dt2;
-        let damping = (-0.90_f32 * dt_sub).exp();
+        if reset_pose || !self.has_prev_coll {
+            self.prev_dt_sub = dt_sub;
+        }
+        let dt_scale = if self.prev_dt_sub > 1e-6 {
+            (dt_sub / self.prev_dt_sub).clamp(0.25, 2.0)
+        } else {
+            1.0
+        };
+        let damping = (if self.zone == ClothZone::Sleeves {
+            -2.6_f32
+        } else {
+            -1.8_f32
+        } * dt_sub)
+            .exp();
+        let max_sub_disp = (if self.zone == ClothZone::Sleeves {
+            1.8_f32
+        } else {
+            2.2_f32
+        }) * dt_sub;
         let alpha_stretch = 1.5e-7_f32 / dt2;
         let alpha_dihedral =
-            (if self.zone == ClothZone::Sleeves { 0.16_f32 } else { 0.025_f32 }) / dt2;
-        let k_drag_n = if self.zone == ClothZone::Sleeves { 0.90_f32 } else { 1.10_f32 };
-        let friction_keep = 0.78_f32;
+            (if self.zone == ClothZone::Sleeves { 0.85_f32 } else { 0.025_f32 }) / dt2;
+        let k_drag_n = if self.zone == ClothZone::Sleeves { 1.25_f32 } else { 1.10_f32 };
+        let friction_keep = if self.zone == ClothZone::Sleeves { 0.70_f32 } else { 0.78_f32 };
 
         for sub in 0..n_sub {
             self.sim_time += dt_sub;
@@ -814,9 +1148,7 @@ impl ClothSim {
                     let d_skin = sp - sp_prev;
                     let carry_fac = if self.zone == ClothZone::Sleeves {
                         if pin > 0.001 {
-                            (pin * 1.05).min(0.92)
-                        } else if d_skin.length_squared() > 0.015 * 0.015 {
-                            0.08
+                            (pin * 0.85).min(0.85)
                         } else {
                             0.0
                         }
@@ -828,7 +1160,9 @@ impl ClothSim {
                         carry = d_skin * (0.18 + pin * 0.65).min(0.92);
                     }
                     let cur = self.pos[p] + carry;
-                    let vel = (self.pos[p] - self.prev_pos[p]) * damping;
+                    let sub_dt_scale = if sub == 0 { dt_scale } else { 1.0 };
+                    let vel = ((self.pos[p] - self.prev_pos[p]) * (sub_dt_scale * damping))
+                        .clamp_length_max(max_sub_disp);
                     self.prev_pos[p] = cur;
                     self.pos[p] = cur + vel + g_step;
                 }
@@ -877,7 +1211,7 @@ impl ClothSim {
                 }
             }
 
-            let att_base = if self.zone == ClothZone::Sleeves { 3.5e-6_f32 } else { 8.0e-6_f32 };
+            let att_base = if self.zone == ClothZone::Sleeves { 1.6e-5_f32 } else { 8.0e-6_f32 };
             for p in 0..self.n_part {
                 let pin = self.pin[p];
                 if pin > 0.001 && pin < 0.999 {
@@ -1009,13 +1343,32 @@ impl ClothSim {
                     let disp = pt_proj - self.prev_pos[p];
                     let vn = disp.dot(n);
                     let vt = disp - n * vn;
-                    self.prev_pos[p] = pt_proj - n * vn - vt * friction_keep;
+                    // Zero normal bounce velocity so collision push-out never catapults cloth
+                    self.prev_pos[p] = pt_proj - vt * friction_keep;
                     pt = pt_proj;
                 }
                 self.pos[p] = pt;
             }
 
-            self.resolve_edge_and_tri_collisions(&coll_sub, l_arm_k, r_arm_k, sub >= n_sub - 2);
+            self.pre_edge_pos.copy_from_slice(&self.pos);
+            self.resolve_edge_and_tri_collisions(
+                &coll_sub,
+                l_arm_k,
+                r_arm_k,
+                sub >= n_sub - 2,
+            );
+            for p in 0..self.n_part {
+                if self.pin[p] < 0.999 {
+                    let corr = self.pos[p] - self.pre_edge_pos[p];
+                    if corr.length_squared() > 1e-12 {
+                        self.prev_pos[p] += corr;
+                    }
+                }
+            }
+        }
+
+        for p in 0..self.n_part {
+            self.end_vel[p] = (self.pos[p] - self.prev_pos[p]).clamp_length_max(max_sub_disp);
         }
 
         let mut l_arm_k = Vec3::ZERO;
@@ -1027,23 +1380,6 @@ impl ClothSim {
             r_arm_k = r_tilt_t(coll.kt_to_local(r_ref));
         }
 
-        for p in 0..self.n_part {
-            if self.pin[p] >= 0.999 {
-                continue;
-            }
-            let (pt_proj, _) = match self.zone {
-                ClothZone::Sleeves => Self::resolve_sleeve_obstacles_vertex(
-                    self.pos[p],
-                    self.arm_side[p],
-                    coll,
-                    l_arm_k,
-                    r_arm_k,
-                ),
-                ClothZone::Skirt => Self::resolve_skirt_vertex(self.pos[p], coll),
-            };
-            self.pos[p] = pt_proj;
-        }
-        self.resolve_edge_and_tri_collisions(coll, l_arm_k, r_arm_k, true);
         for p in 0..self.n_part {
             if self.pin[p] >= 0.999 {
                 continue;
@@ -1104,23 +1440,14 @@ impl ClothSim {
             };
             self.pos[p] = pt_proj;
         }
-        self.resolve_edge_and_tri_collisions(coll, l_arm_k, r_arm_k, true);
         for p in 0..self.n_part {
             if self.pin[p] >= 0.999 {
-                continue;
+                self.prev_pos[p] = self.pos[p];
+            } else {
+                self.prev_pos[p] = self.pos[p] - self.end_vel[p];
             }
-            let (pt_proj, _) = match self.zone {
-                ClothZone::Sleeves => Self::resolve_sleeve_obstacles_vertex(
-                    self.pos[p],
-                    self.arm_side[p],
-                    coll,
-                    l_arm_k,
-                    r_arm_k,
-                ),
-                ClothZone::Skirt => Self::resolve_skirt_vertex(self.pos[p], coll),
-            };
-            self.pos[p] = pt_proj;
         }
+        self.prev_dt_sub = dt_sub;
 
         self.prev_skin_pos.copy_from_slice(&self.skin_pos);
         self.prev_coll = *coll;
@@ -1148,7 +1475,7 @@ impl ClothSim {
     pub fn write_vertex_slice(&self, si: usize, dst: &mut [Vertex]) {
         let v2p = &self.surf_v2p[si];
         let (off, flip_norm) = if self.zone == ClothZone::Sleeves {
-            if si == 0 { (0.0012_f32, false) } else { (-0.0012_f32, true) }
+            if si == 0 { (0.0012_f32, false) } else { (-0.0006_f32, true) }
         } else {
             (0.0_f32, false)
         };
@@ -1178,42 +1505,48 @@ impl ClothSim {
                 ClothZone::Sleeves => {
                     let side = self.arm_side[p];
                     if side == -1 {
-                        if (coll.has_ru || coll.has_rh) && (pt - coll.rla).length_squared() < 0.34 * 0.34 {
+                        if (coll.has_ru || coll.has_rh)
+                            && ((pt - coll.rla).length_squared() < 0.36 * 0.36
+                                || (pt - coll.rha).length_squared() < 0.36 * 0.36)
+                        {
                             if coll.has_ru {
                                 max_arm = max_arm.max(capsule_pen(pt, coll.rua, coll.rla, 0.052));
                             }
                             if coll.has_rh {
-                                max_arm = max_arm.max(capsule_pen(pt, coll.rla, coll.rha, 0.050));
+                                max_arm = max_arm.max(capsule_pen(pt, coll.rla, coll.rha, 0.052));
                             }
                         }
                         if coll.has_lu {
-                            max_arm = max_arm.max(capsule_pen(pt, coll.lua, coll.lla, 0.062));
-                            max_arm = max_arm.max((0.064 - pt.distance(coll.lla)).max(0.0));
+                            max_arm = max_arm.max(capsule_pen(pt, coll.lua, coll.lla, 0.053));
+                            max_arm = max_arm.max((0.056 - pt.distance(coll.lla)).max(0.0));
                         }
                         if coll.has_lh {
-                            max_arm = max_arm.max(capsule_pen(pt, coll.lla, coll.lha, 0.060));
-                            max_arm = max_arm.max((0.060 - pt.distance(coll.lha)).max(0.0));
+                            max_arm = max_arm.max(capsule_pen(pt, coll.lla, coll.lha, 0.055));
+                            max_arm = max_arm.max((0.055 - pt.distance(coll.lha)).max(0.0));
                         }
                     } else {
-                        if (coll.has_lu || coll.has_lh) && (pt - coll.lla).length_squared() < 0.34 * 0.34 {
+                        if (coll.has_lu || coll.has_lh)
+                            && ((pt - coll.lla).length_squared() < 0.36 * 0.36
+                                || (pt - coll.lha).length_squared() < 0.36 * 0.36)
+                        {
                             if coll.has_lu {
                                 max_arm = max_arm.max(capsule_pen(pt, coll.lua, coll.lla, 0.052));
                             }
                             if coll.has_lh {
-                                max_arm = max_arm.max(capsule_pen(pt, coll.lla, coll.lha, 0.050));
+                                max_arm = max_arm.max(capsule_pen(pt, coll.lla, coll.lha, 0.052));
                             }
                         }
                         if coll.has_ru {
-                            max_arm = max_arm.max(capsule_pen(pt, coll.rua, coll.rla, 0.062));
-                            max_arm = max_arm.max((0.064 - pt.distance(coll.rla)).max(0.0));
+                            max_arm = max_arm.max(capsule_pen(pt, coll.rua, coll.rla, 0.053));
+                            max_arm = max_arm.max((0.056 - pt.distance(coll.rla)).max(0.0));
                         }
                         if coll.has_rh {
-                            max_arm = max_arm.max(capsule_pen(pt, coll.rla, coll.rha, 0.060));
-                            max_arm = max_arm.max((0.060 - pt.distance(coll.rha)).max(0.0));
+                            max_arm = max_arm.max(capsule_pen(pt, coll.rla, coll.rha, 0.055));
+                            max_arm = max_arm.max((0.055 - pt.distance(coll.rha)).max(0.0));
                         }
                     }
                     if coll.has_torso {
-                        max_torso = max_torso.max(capsule_pen(pt, coll.torso_a, coll.torso_b, 0.082));
+                        max_torso = max_torso.max(capsule_pen(pt, coll.torso_a, coll.torso_b, 0.094));
                     }
                     if coll.has_head && pt.y > coll.head_c.y - 0.14 {
                         max_torso = max_torso.max((0.125 - pt.distance(coll.head_c)).max(0.0));
@@ -1401,6 +1734,98 @@ mod tests {
         sim.compute_normals();
         for n in &sim.normals {
             assert!(n.z > 0.99, "expected +Z outward normal, got {:?}", n);
+        }
+    }
+
+    #[test]
+    fn test_tapered_capsule_interpolates_radius() {
+        let a = Vec3::new(0.0, 0.0, 0.0);
+        let b = Vec3::new(1.0, 0.0, 0.0);
+        // At t=0, radius is 0.10 -> pt at y=0.08 must be pushed to 0.10
+        let (p0, h0) = push_tapered_capsule(Vec3::new(0.0, 0.08, 0.0), a, b, 0.10, 0.04);
+        assert!(h0);
+        assert!((p0.y - 0.10).abs() < 1e-4);
+        // At t=1, radius is 0.04 -> pt at y=0.08 is outside and untouched
+        let (p1, h1) = push_tapered_capsule(Vec3::new(1.0, 0.08, 0.0), a, b, 0.10, 0.04);
+        assert!(!h1);
+        assert!((p1.y - 0.08).abs() < 1e-5);
+    }
+
+    #[test]
+    fn test_skin_surface_collider_pushes_penetrating_particle_outward() {
+        let mut sc = SkinSurfaceColliders::default();
+        sc.push_sample(Vec3::new(0.0, 1.0, 0.0), Vec3::new(0.0, 0.0, 1.0));
+        sc.build_index();
+        let (p_out, hit) = sc.push_out(Vec3::new(0.0, 1.0, -0.004), 0.008);
+        assert!(hit);
+        assert!(p_out.z >= 0.0079);
+    }
+
+    #[test]
+    fn test_symmetric_arm_and_anti_inversion_clearance() {
+        let mut coll = FrameColliders::default();
+        coll.has_lu = true;
+        coll.has_lh = true;
+        coll.lua = Vec3::new(-0.10, 1.30, 0.0);
+        coll.lla = Vec3::new(-0.30, 1.30, 0.0);
+        coll.lha = Vec3::new(-0.50, 1.30, 0.0);
+        coll.has_ru = true;
+        coll.has_rh = true;
+        coll.rua = Vec3::new(0.10, 1.30, 0.0);
+        coll.rla = Vec3::new(-0.10, 1.30, 0.08);
+        coll.rha = Vec3::new(-0.28, 1.30, 0.12);
+
+        // Same-arm left forearm clearance (>= 0.055)
+        let (pl, hl) = ClothSim::resolve_arm_vertex(Vec3::new(-0.40, 1.32, 0.0), -1, &coll);
+        assert!(hl);
+        assert!(pl.distance(Vec3::new(-0.40, 1.30, 0.0)) >= 0.0549);
+
+        // Cross-arm clearance
+        let (px, hx) = ClothSim::resolve_arm_vertex(Vec3::new(-0.20, 1.31, 0.10), -1, &coll);
+        assert!(hx);
+        assert!(px.y >= 1.30 || px.z >= 0.10);
+
+        // Anti-inversion helper still works as tested
+        let (p_anti, h_anti) = push_tapered_capsule_guided(
+            Vec3::new(-0.40, 1.30, 0.025),
+            coll.lla,
+            coll.lha,
+            0.057,
+            0.056,
+            Vec3::new(-0.40, 1.30, -0.060),
+        );
+        assert!(h_anti);
+        assert!(p_anti.z < -0.050);
+    }
+
+    #[test]
+    fn test_arm_motion_does_not_launch_sleeve_upward() {
+        let mut sim = make_strip(8, 0.04, 1.30, 0.0, 1);
+        let mut coll = FrameColliders::default();
+        coll.has_ru = true;
+        coll.has_rh = true;
+        coll.rua = Vec3::new(0.0, 1.30, 0.0);
+        coll.rla = Vec3::new(0.20, 1.30, 0.0);
+        coll.rha = Vec3::new(0.40, 1.30, 0.0);
+        let mat = Mat4::IDENTITY;
+
+        // Settle at 24 FPS first
+        for i in 0..15 {
+            sim.step(1.0 / 24.0, Vec3::new(0.0, -9.8, 0.0), &[mat], &coll, i == 0, None);
+        }
+        // Switch abruptly to 60 FPS while swinging the arm capsule upward into the sleeve
+        for f in 0..30 {
+            let lift = (f as f32) * 0.008;
+            coll.rla.y = 1.30 + lift;
+            coll.rha.y = 1.30 + lift * 1.4;
+            sim.step(1.0 / 60.0, Vec3::new(0.0, -9.8, 0.0), &[mat], &coll, false, None);
+            for p in 0..sim.n_part {
+                assert!(
+                    sim.pos[p].y <= 1.30 + lift * 1.4 + 0.08,
+                    "sleeve particle {p} flew upward at frame {f}: y={}",
+                    sim.pos[p].y
+                );
+            }
         }
     }
 }

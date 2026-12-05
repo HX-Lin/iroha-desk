@@ -1,20 +1,25 @@
 buckle_frame = box(0.068, 0.014, 0.036, at=(0.0, 0.125, 0.005))
-  | bevel(sharp, 0.003, segs=1)
-  | mat("gunmetal", color=(0.24, 0.28, 0.36), metallic=0.82, roughness=0.25)
+  | bevel(sharp, 0.003, segs=2)
+  | mat("gunmetal", color=(0.24, 0.28, 0.36), metallic=0.84, roughness=0.24)
+
+buckle_rivets = cyl(0.0035, 0.016, segs=12, axis=y, at=[(-0.024, 0.126, -0.008), (0.024, 0.126, -0.008), (-0.024, 0.126, 0.018), (0.024, 0.126, 0.018)])
+  | mat("brushed_titanium", color=(0.74, 0.80, 0.88), metallic=0.90, roughness=0.18)
 
 buckle_clasp = box(0.028, 0.018, 0.024, at=(0.0, 0.127, 0.005))
-  | bevel(sharp, 0.002, segs=1)
-  | mat("brushed_titanium", color=(0.72, 0.78, 0.86), metallic=0.88, roughness=0.22)
+  | bevel(sharp, 0.002, segs=2)
+  | mat("brushed_titanium", color=(0.74, 0.80, 0.88), metallic=0.88, roughness=0.20)
 
 buckle_led = box(0.018, 0.004, 0.005, at=(0.0, 0.137, 0.005))
-  | mat("cyan_glow", color=(0.45, 0.95, 1.0), emissive=(0.80, 1.80, 2.20), roughness=0.18)
+  | mat("cyan_glow", color=(0.45, 0.95, 1.0), emissive=(0.85, 1.85, 2.20), roughness=0.18)
 
 side_ring_l = torus(0.014, 0.003)
   | rot(0, 90, 0)
   | move(-0.136, 0.01, -0.01)
-  | mat("brushed_titanium", color=(0.68, 0.74, 0.82), metallic=0.85, roughness=0.25)
+  | add(torus(0.009, 0.0022) | rot(0, 90, 0) | move(-0.136, 0.002, -0.01))
+  | mat("brushed_titanium", color=(0.70, 0.76, 0.84), metallic=0.88, roughness=0.22)
 
 side_ring_r = torus(0.014, 0.003)
   | rot(0, 90, 0)
   | move(0.136, 0.01, -0.01)
-  | mat("brushed_titanium", color=(0.68, 0.74, 0.82), metallic=0.85, roughness=0.25)
+  | add(torus(0.009, 0.0022) | rot(0, 90, 0) | move(0.136, 0.002, -0.01))
+  | mat("brushed_titanium", color=(0.70, 0.76, 0.84), metallic=0.88, roughness=0.22)
