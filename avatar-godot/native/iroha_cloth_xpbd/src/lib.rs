@@ -266,4 +266,13 @@ impl IrohaClothSolver {
         let res = sim.measure_max_penetration(&coll);
         PackedFloat32Array::from(&res[..])
     }
+
+    #[func]
+    pub fn measure_softness(&self) -> PackedFloat32Array {
+        let Some(sim) = self.sim.as_ref() else {
+            return PackedFloat32Array::from(&[0.0, 0.0, 0.0][..]);
+        };
+        let res = sim.measure_softness();
+        PackedFloat32Array::from(&res[..])
+    }
 }

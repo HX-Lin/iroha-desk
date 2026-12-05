@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Vec3 {
@@ -10,7 +10,6 @@ pub struct Vec3 {
 impl Vec3 {
     pub const ZERO: Self = Self { x: 0.0, y: 0.0, z: 0.0 };
     pub const UP: Self = Self { x: 0.0, y: 1.0, z: 0.0 };
-    pub const FORWARD: Self = Self { x: 0.0, y: 0.0, z: -1.0 };
 
     #[inline(always)]
     pub const fn new(x: f32, y: f32, z: f32) -> Self {
@@ -365,6 +364,15 @@ pub enum ClothZone {
     Skirt,
 }
 
+#[derive(Clone, Copy, Debug)]
+pub struct DihedralBend {
+    pub p0: u32,
+    pub p1: u32,
+    pub p2: u32,
+    pub p3: u32,
+    pub rest_angle: f32,
+}
+
 const HASH_BUCKETS: usize = 4096;
 
 pub struct ClothSim {
@@ -385,7 +393,7 @@ pub struct ClothSim {
     pub part_weights: Vec<[f32; 4]>,
 
     pub edges: Vec<(u32, u32, f32)>,
-    pub bends: Vec<(u32, u32, f32)>,
+    pub dihedral_bends: Vec<DihedralBend>,
     pub norm_tris: Vec<[u32; 3]>,
     pub all_tris: Vec<[u32; 3]>,
 
@@ -395,13 +403,14 @@ pub struct ClothSim {
 
     skip_self_pairs: HashSet<u64>,
     lambda_stretch: Vec<f32>,
-    lambda_bend: Vec<f32>,
+    lambda_dihedral: Vec<f32>,
     skin_sub: Vec<Vec3>,
     buckets: Vec<u32>,
     next_in_bucket: Vec<u32>,
 
     prev_coll: FrameColliders,
     has_prev_coll: bool,
+    sim_time: f32,
 }
 
 #[inline(always)]
@@ -452,6 +461,49 @@ impl ClothSim {
             }
         }
 
+        // Build dihedral-angle bending constraints from shared interior triangle edges
+        let mut edge_to_opp: HashMap<u64, u32> = HashMap::with_capacity(all_tris.len() * 2);
+        let mut dihedral_bends = Vec::with_capacity(all_tris.len());
+        for &[a, b, c] in &all_tris {
+            for &(u, v, opp) in &[(a, b, c), (b, c, a), (c, a, b)] {
+                if u == v || u == opp || v == opp {
+                    continue;
+                }
+                let key = pair_key(u, v);
+                if let Some(&other_opp) = edge_to_opp.get(&key) {
+                    if other_opp != opp {
+                        let p0 = rest_pos[u as usize];
+                        let p1 = rest_pos[v as usize];
+                        let p2 = rest_pos[opp as usize];
+                        let p3 = rest_pos[other_opp as usize];
+                        let e = p1.sub(p0);
+                        let n1 = e.cross(p2.sub(p0));
+                        let n2 = e.cross(p3.sub(p0));
+                        let l1 = n1.length();
+                        let l2 = n2.length();
+                        if l1 > 1e-7 && l2 > 1e-7 {
+                            let d = (n1.dot(n2) / (l1 * l2)).clamp(-0.99999, 0.99999);
+                            let raw_angle = d.acos();
+                            let rest_angle = if zone == ClothZone::Sleeves {
+                                raw_angle + (std::f32::consts::PI - raw_angle) * 0.25
+                            } else {
+                                raw_angle
+                            };
+                            dihedral_bends.push(DihedralBend {
+                                p0: u,
+                                p1: v,
+                                p2: opp,
+                                p3: other_opp,
+                                rest_angle,
+                            });
+                        }
+                    }
+                } else {
+                    edge_to_opp.insert(key, opp);
+                }
+            }
+        }
+
         let out_vs = surf_v2p.iter().map(|v| vec![Vec3::ZERO; v.len()]).collect();
         let out_ns = surf_v2p.iter().map(|v| vec![Vec3::ZERO; v.len()]).collect();
 
@@ -471,9 +523,9 @@ impl ClothSim {
             part_bones,
             part_weights,
             lambda_stretch: vec![0.0; edges.len()],
-            lambda_bend: vec![0.0; bends.len()],
+            lambda_dihedral: vec![0.0; dihedral_bends.len()],
             edges,
-            bends,
+            dihedral_bends,
             norm_tris,
             all_tris,
             surf_v2p,
@@ -485,6 +537,7 @@ impl ClothSim {
             next_in_bucket: vec![u32::MAX; n_part],
             prev_coll: FrameColliders::default(),
             has_prev_coll: false,
+            sim_time: 0.0,
         }
     }
 
@@ -854,13 +907,14 @@ impl ClothSim {
         let dt_sub = delta.clamp(0.001, 0.033) / (n_sub as f32);
         let dt2 = dt_sub * dt_sub;
         let g_step = g_skel.mul(dt2);
-        let damping = 0.985_f32;
-        let carry_frac = 0.72_f32;
-        let alpha_stretch = 2e-6_f32 / dt2;
-        let alpha_bend = (if self.zone == ClothZone::Sleeves { 4e-4_f32 } else { 2e-4_f32 }) / dt2;
+        let damping = (-1.15_f32 * dt_sub).exp();
+        let alpha_stretch = 1.5e-7_f32 / dt2;
+        let alpha_dihedral = (if self.zone == ClothZone::Sleeves { 0.08_f32 } else { 0.025_f32 }) / dt2;
+        let k_drag_n = if self.zone == ClothZone::Sleeves { 1.8_f32 } else { 1.2_f32 };
         let friction_keep = 0.78_f32; // mu ~ 0.22
 
         for sub in 0..n_sub {
+            self.sim_time += dt_sub;
             let alpha = ((sub + 1) as f32) / (n_sub as f32);
             let prev_alpha = (sub as f32) / (n_sub as f32);
             let coll_sub = self.prev_coll.lerp(coll, alpha);
@@ -874,7 +928,7 @@ impl ClothSim {
                 r_arm_k = r_tilt_t(coll_sub.kt_to_local(r_ref));
             }
 
-            // Integrate + swept skinning carry
+            // Integrate with true physical inertia (free cloth is NOT glued to rigid skinning)
             for p in 0..self.n_part {
                 let pin = self.pin[p];
                 let sp = self.prev_skin_pos[p].lerp(self.skin_pos[p], alpha);
@@ -884,43 +938,76 @@ impl ClothSim {
                     self.pos[p] = sp;
                 } else {
                     let sp_prev = self.prev_skin_pos[p].lerp(self.skin_pos[p], prev_alpha);
-                    let mut d_skin = sp.sub(sp_prev);
-                    if d_skin.length_squared() > 0.06 * 0.06 {
-                        d_skin = d_skin.normalized_or(Vec3::ZERO).mul(0.06);
+                    let d_skin = sp.sub(sp_prev);
+                    let mut carry = d_skin.mul(pin * 0.65);
+                    if d_skin.length_squared() > 0.08 * 0.08 {
+                        carry = d_skin.mul(0.15 + pin * 0.50);
                     }
-                    let cur = self.pos[p].add(d_skin.mul(carry_frac));
+                    let cur = self.pos[p].add(carry);
                     let vel = self.pos[p].sub(self.prev_pos[p]).mul(damping);
                     self.prev_pos[p] = cur;
-                    let nxt = cur.add(vel).add(g_step);
-                    let blend = 0.003 * (1.0 - pin) + pin * 0.85;
-                    self.pos[p] = nxt.lerp(sp, blend);
+                    self.pos[p] = cur.add(vel).add(g_step);
                 }
             }
 
-            // Aerodynamic normal drag on every 2nd substep
+            // Area-weighted aerodynamic drag + gentle living breeze on every 2nd substep
             if sub % 2 == 0 {
-                let k_drag = 0.012_f32;
+                let v_wind = Vec3::new(
+                    0.14 * (self.sim_time * 1.7).sin(),
+                    0.04 * (self.sim_time * 1.1).cos(),
+                    0.12 * (self.sim_time * 1.3 + 0.8).cos(),
+                );
+                let inv_dt_sub = dt_sub.recip();
                 for ti in 0..self.all_tris.len() {
                     let [i0, i1, i2] = self.all_tris[ti];
                     let p0 = self.pos[i0 as usize];
                     let p1 = self.pos[i1 as usize];
                     let p2 = self.pos[i2 as usize];
-                    let n = p1.sub(p0).cross(p2.sub(p0)).normalized_or(Vec3::ZERO);
-                    let v0 = self.pos[i0 as usize].sub(self.prev_pos[i0 as usize]);
-                    let v1 = self.pos[i1 as usize].sub(self.prev_pos[i1 as usize]);
-                    let v2 = self.pos[i2 as usize].sub(self.prev_pos[i2 as usize]);
-                    let v_avg = v0.add(v1).add(v2).mul(1.0 / 3.0);
-                    let vn = v_avg.dot(n);
-                    let drag = n.mul(-vn * k_drag);
-                    if self.inv_mass[i0 as usize] > 0.0 {
-                        self.pos[i0 as usize] = self.pos[i0 as usize].add(drag.mul(self.inv_mass[i0 as usize]));
+                    let cross_v = p1.sub(p0).cross(p2.sub(p0));
+                    let cross_len = cross_v.length();
+                    if cross_len < 1e-8 {
+                        continue;
                     }
-                    if self.inv_mass[i1 as usize] > 0.0 {
-                        self.pos[i1 as usize] = self.pos[i1 as usize].add(drag.mul(self.inv_mass[i1 as usize]));
+                    let area = 0.5 * cross_len;
+                    let n = cross_v.mul(cross_len.recip());
+                    let v0 = p0.sub(self.prev_pos[i0 as usize]);
+                    let v1 = p1.sub(self.prev_pos[i1 as usize]);
+                    let v2 = p2.sub(self.prev_pos[i2 as usize]);
+                    let v_tri = v0.add(v1).add(v2).mul(inv_dt_sub / 3.0);
+                    let v_rel = v_tri.sub(v_wind);
+                    let vn = v_rel.dot(n);
+                    let f_n = n.mul(-vn * area * k_drag_n);
+                    let v_tan = v_rel.sub(n.mul(vn));
+                    let f_t = v_tan.mul(-area * 0.20);
+                    let mut dv = f_n.add(f_t).mul(dt2);
+                    let dv2 = dv.length_squared();
+                    if dv2 > 0.004 * 0.004 {
+                        dv = dv.mul(0.004 / dv2.sqrt());
                     }
-                    if self.inv_mass[i2 as usize] > 0.0 {
-                        self.pos[i2 as usize] = self.pos[i2 as usize].add(drag.mul(self.inv_mass[i2 as usize]));
+                    let w0 = self.inv_mass[i0 as usize];
+                    let w1 = self.inv_mass[i1 as usize];
+                    let w2 = self.inv_mass[i2 as usize];
+                    if w0 > 0.0 {
+                        self.pos[i0 as usize] = self.pos[i0 as usize].add(dv.mul(w0));
                     }
+                    if w1 > 0.0 {
+                        self.pos[i1 as usize] = self.pos[i1 as usize].add(dv.mul(w1));
+                    }
+                    if w2 > 0.0 {
+                        self.pos[i2 as usize] = self.pos[i2 as usize].add(dv.mul(w2));
+                    }
+                }
+            }
+
+            // XPBD Soft Attachment for transition pins (0 < pin < 0.999)
+            for p in 0..self.n_part {
+                let pin = self.pin[p];
+                if pin > 0.001 && pin < 0.999 {
+                    let inv_m = self.inv_mass[p];
+                    let alpha_att = (0.0018_f32 / (pin * pin)) / dt2;
+                    let w = inv_m / (inv_m + alpha_att);
+                    let corr = self.skin_sub[p].sub(self.pos[p]).mul(w);
+                    self.pos[p] = self.pos[p].add(corr);
                 }
             }
 
@@ -955,32 +1042,79 @@ impl ClothSim {
                 }
             }
 
-            // XPBD Bend (1 GS pass)
-            self.lambda_bend.fill(0.0);
-            for bi in 0..self.bends.len() {
-                let (a, b, rest_l) = self.bends[bi];
-                let ia = a as usize;
-                let ib = b as usize;
-                let wa = self.inv_mass[ia];
-                let wb = self.inv_mass[ib];
-                let wsum = wa + wb;
-                if wsum < 1e-6 {
+            // XPBD True Dihedral-Angle Bending (1 GS pass)
+            self.lambda_dihedral.fill(0.0);
+            for bi in 0..self.dihedral_bends.len() {
+                let db = self.dihedral_bends[bi];
+                let i0 = db.p0 as usize;
+                let i1 = db.p1 as usize;
+                let i2 = db.p2 as usize;
+                let i3 = db.p3 as usize;
+                let w0 = self.inv_mass[i0];
+                let w1 = self.inv_mass[i1];
+                let w2 = self.inv_mass[i2];
+                let w3 = self.inv_mass[i3];
+                if w0 + w1 + w2 + w3 < 1e-6 {
                     continue;
                 }
-                let d = self.pos[ib].sub(self.pos[ia]);
-                let dist = d.length();
-                if dist < 1e-6 {
+                let p0 = self.pos[i0];
+                let p1 = self.pos[i1];
+                let p2 = self.pos[i2];
+                let p3 = self.pos[i3];
+                let e = p1.sub(p0);
+                let e2 = p2.sub(p0);
+                let e3 = p3.sub(p0);
+                let u = e.cross(e2);
+                let v = e.cross(e3);
+                let u_len = u.length();
+                let v_len = v.length();
+                if u_len < 1e-7 || v_len < 1e-7 {
                     continue;
                 }
-                let c = dist - rest_l;
-                let dl = (-c - alpha_bend * self.lambda_bend[bi]) / (wsum + alpha_bend);
-                self.lambda_bend[bi] += dl;
-                let corr = d.mul(dl / dist);
-                if wa > 0.0 {
-                    self.pos[ia] = self.pos[ia].sub(corr.mul(wa));
+                let n1 = u.mul(u_len.recip());
+                let n2 = v.mul(v_len.recip());
+                let d = n1.dot(n2).clamp(-0.99999, 0.99999);
+                let sin_phi = (1.0 - d * d).sqrt();
+                if sin_phi < 1e-4 {
+                    continue;
                 }
-                if wb > 0.0 {
-                    self.pos[ib] = self.pos[ib].add(corr.mul(wb));
+                let phi = d.acos();
+                let inv_sin = -sin_phi.recip();
+
+                let n2_dn1 = n2.sub(n1.mul(d));
+                let n1_dn2 = n1.sub(n2.mul(d));
+                let g2 = n2_dn1.cross(e).mul(u_len.recip());
+                let g3 = n1_dn2.cross(e).mul(v_len.recip());
+                let g1 = n2_dn1.cross(e2).mul(-u_len.recip()).sub(n1_dn2.cross(e3).mul(v_len.recip()));
+                let g0 = Vec3::ZERO.sub(g1).sub(g2).sub(g3);
+
+                let q0 = g0.mul(inv_sin);
+                let q1 = g1.mul(inv_sin);
+                let q2 = g2.mul(inv_sin);
+                let q3 = g3.mul(inv_sin);
+
+                let denom = w0 * q0.length_squared()
+                    + w1 * q1.length_squared()
+                    + w2 * q2.length_squared()
+                    + w3 * q3.length_squared()
+                    + alpha_dihedral;
+                if denom < 1e-10 {
+                    continue;
+                }
+                let c = phi - db.rest_angle;
+                let dl = (-c - alpha_dihedral * self.lambda_dihedral[bi]) / denom;
+                self.lambda_dihedral[bi] += dl;
+                if w0 > 0.0 {
+                    self.pos[i0] = self.pos[i0].add(q0.mul(w0 * dl));
+                }
+                if w1 > 0.0 {
+                    self.pos[i1] = self.pos[i1].add(q1.mul(w1 * dl));
+                }
+                if w2 > 0.0 {
+                    self.pos[i2] = self.pos[i2].add(q2.mul(w2 * dl));
+                }
+                if w3 > 0.0 {
+                    self.pos[i3] = self.pos[i3].add(q3.mul(w3 * dl));
                 }
             }
 
@@ -1199,6 +1333,30 @@ impl ClothSim {
 
         [max_arm, max_torso, max_keytar, max_leg, max_edge_keytar]
     }
+
+    pub fn measure_softness(&self) -> [f32; 3] {
+        let mut sum_drape = 0.0_f32;
+        let mut max_drape = 0.0_f32;
+        let mut count_free = 0usize;
+        for p in 0..self.n_part {
+            if self.pin[p] < 0.05 {
+                let d = self.pos[p].distance_to(self.skin_pos[p]);
+                sum_drape += d;
+                max_drape = max_drape.max(d);
+                count_free += 1;
+            }
+        }
+        let mean_drape = if count_free > 0 { sum_drape / (count_free as f32) } else { 0.0 };
+
+        let mut max_stretch_err = 0.0_f32;
+        for &(a, b, rest_l) in &self.edges {
+            if rest_l > 0.005 {
+                let d = self.pos[a as usize].distance_to(self.pos[b as usize]);
+                max_stretch_err = max_stretch_err.max((d - rest_l).abs() / rest_l);
+            }
+        }
+        [mean_drape, max_drape, max_stretch_err]
+    }
 }
 
 #[cfg(test)]
@@ -1361,5 +1519,60 @@ mod tests {
         }
         let d = sim.pos[0].distance_to(sim.pos[1]);
         assert!(d >= 0.0075, "self-collision failed to separate particles: d={}", d);
+    }
+
+    #[test]
+    fn test_dihedral_bending_restores_rest_angle() {
+        // Two triangles sharing edge (0, 1) in rest plane (y=0), folded 60 deg at p3
+        let rest = vec![
+            Vec3::new(0.0, 0.0, 0.0),
+            Vec3::new(0.1, 0.0, 0.0),
+            Vec3::new(0.05, 0.0, 0.1),
+            Vec3::new(0.05, 0.0, -0.1),
+        ];
+        let tris = vec![[0, 1, 2], [0, 3, 1]];
+        let edges = vec![(0, 1, 0.1), (1, 2, 0.1118), (2, 0, 0.1118), (0, 3, 0.1118), (3, 1, 0.1118)];
+        let mut sim = ClothSim::new(
+            ClothZone::Skirt,
+            rest,
+            vec![1.0, 1.0, 1.0, 0.0],
+            vec![1.0; 4],
+            vec![0; 4],
+            vec![[0, 0, 0, 0]; 4],
+            vec![[1.0, 0.0, 0.0, 0.0]; 4],
+            edges,
+            vec![],
+            tris.clone(),
+            tris,
+            vec![],
+        );
+        // Fold p3 upward by 60 deg around edge (0,1)
+        let angle = 60.0_f32.to_radians();
+        sim.pos[3] = Vec3::new(0.05, 0.1 * angle.sin(), -0.1 * angle.cos());
+        sim.prev_pos[3] = sim.pos[3];
+        let coll = FrameColliders::default();
+        for _ in 0..30 {
+            sim.step(1.0 / 60.0, Vec3::ZERO, &[identity_mat()], &coll, false, false, None);
+        }
+        assert!(sim.pos[3].y.abs() < 0.025, "dihedral bending did not restore flat angle: y={}", sim.pos[3].y);
+    }
+
+    #[test]
+    fn test_soft_cloth_inertia_and_drape() {
+        let mut sim = make_strip(8, 0.05, 1.0, 0.0, 1);
+        let coll = FrameColliders::default();
+        let mut mat = identity_mat();
+        // Settle under gravity
+        for _ in 0..45 {
+            sim.step(1.0 / 60.0, Vec3::new(0.0, -9.8, 0.0), &[mat], &coll, false, false, None);
+        }
+        // Accelerate root horizontally by +0.15 m over 10 frames -> free tip should lag inertially
+        for _ in 0..10 {
+            mat.m[3] += 0.015;
+            sim.step(1.0 / 60.0, Vec3::new(0.0, -9.8, 0.0), &[mat], &coll, false, false, None);
+        }
+        let soft = sim.measure_softness();
+        assert!(soft[1] > 0.03, "cloth too stiff/glued to skin_pos: max_drape={}", soft[1]);
+        assert!(soft[2] < 0.02, "cloth over-stretched: stretch_err={}", soft[2]);
     }
 }

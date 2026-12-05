@@ -39,9 +39,14 @@ var _max_cloth_torso_pen: float = 0.0
 var _max_cloth_keytar_pen: float = 0.0
 var _max_cloth_edge_keytar_pen: float = 0.0
 var _max_skirt_leg_pen: float = 0.0
+var _mean_drape_sum: float = 0.0
+var _max_drape_peak: float = 0.0
+var _max_stretch_err: float = 0.0
+var _continuous_motion: bool = false
 
 
 func _initialize() -> void:
+	_continuous_motion = OS.get_environment("JEPA_CONTINUOUS_MOTION").strip_edges() == "1"
 	var f := FileAccess.open("/tmp/jepa_vrm_preview.json", FileAccess.READ)
 	if f == null:
 		push_error("Missing /tmp/jepa_vrm_preview.json")
@@ -712,16 +717,19 @@ func _apply_keyframe(intent_name: String, kf: Dictionary) -> void:
 	var pen_after := _resolve_arm_keytar_collisions()
 	_max_pen_before = maxf(_max_pen_before, pen_before)
 	_max_pen_after = maxf(_max_pen_after, pen_after)
-	if _cloth_xpbd != null:
-		_cloth_xpbd.reset_and_settle(_keytar_mode, 32, _keytar_snug_z, _using_forma_keytar)
-	if _skirt_xpbd != null:
-		_skirt_xpbd.reset_and_settle(_keytar_mode, 32, _keytar_snug_z, _using_forma_keytar)
+	if not _continuous_motion or _cloth_frames == 0:
+		if _cloth_xpbd != null:
+			_cloth_xpbd.reset_and_settle(_keytar_mode, 32, _keytar_snug_z, _using_forma_keytar)
+		if _skirt_xpbd != null:
+			_skirt_xpbd.reset_and_settle(_keytar_mode, 32, _keytar_snug_z, _using_forma_keytar)
 	var t0_us := Time.get_ticks_usec()
-	if _cloth_xpbd != null:
-		_cloth_xpbd.step(1.0 / 60.0, _keytar_mode, _keytar_snug_z, _using_forma_keytar)
-	if _skirt_xpbd != null:
-		_skirt_xpbd.step(1.0 / 60.0, _keytar_mode, _keytar_snug_z, _using_forma_keytar)
-	_cloth_time_usec += Time.get_ticks_usec() - t0_us
+	var n_steps := 3 if _continuous_motion else 1
+	for _si in range(n_steps):
+		if _cloth_xpbd != null:
+			_cloth_xpbd.step(1.0 / 60.0, _keytar_mode, _keytar_snug_z, _using_forma_keytar)
+		if _skirt_xpbd != null:
+			_skirt_xpbd.step(1.0 / 60.0, _keytar_mode, _keytar_snug_z, _using_forma_keytar)
+	_cloth_time_usec += (Time.get_ticks_usec() - t0_us) / n_steps
 	_cloth_frames += 1
 	if _cloth_xpbd != null:
 		var cpen: Dictionary = _cloth_xpbd.measure_max_penetration(_keytar_mode, _keytar_snug_z, _using_forma_keytar)
@@ -729,6 +737,10 @@ func _apply_keyframe(intent_name: String, kf: Dictionary) -> void:
 		_max_cloth_torso_pen = maxf(_max_cloth_torso_pen, float(cpen.get("torso", 0.0)))
 		_max_cloth_keytar_pen = maxf(_max_cloth_keytar_pen, float(cpen.get("keytar", 0.0)))
 		_max_cloth_edge_keytar_pen = maxf(_max_cloth_edge_keytar_pen, float(cpen.get("edge_keytar", 0.0)))
+		var soft: Dictionary = _cloth_xpbd.measure_softness()
+		_mean_drape_sum += float(soft.get("mean_drape", 0.0))
+		_max_drape_peak = maxf(_max_drape_peak, float(soft.get("max_drape", 0.0)))
+		_max_stretch_err = maxf(_max_stretch_err, float(soft.get("stretch_err", 0.0)))
 	if _skirt_xpbd != null:
 		var spen: Dictionary = _skirt_xpbd.measure_max_penetration(_keytar_mode, _keytar_snug_z, _using_forma_keytar)
 		_max_skirt_leg_pen = maxf(_max_skirt_leg_pen, float(spen.get("leg", 0.0)))
@@ -765,6 +777,7 @@ func _process(_delta: float) -> bool:
 		print("Keytar arm clearance: max_pen_before=%.4f, max_pen_after=%.4f" % [_max_pen_before, _max_pen_after])
 		print("Cloth pen: arm=%.4f, torso=%.4f, keytar=%.4f, edge_keytar=%.4f, skirt_leg=%.4f" % [_max_cloth_arm_pen, _max_cloth_torso_pen, _max_cloth_keytar_pen, _max_cloth_edge_keytar_pen, _max_skirt_leg_pen])
 		if _cloth_frames > 0:
+			print("Cloth softness: mean_drape=%.4f, max_drape=%.4f, stretch_err=%.4f" % [_mean_drape_sum / float(_cloth_frames), _max_drape_peak, _max_stretch_err])
 			print("ClothXPBD dual-zone step: %.2f ms/frame" % [(float(_cloth_time_usec) / float(_cloth_frames)) / 1000.0])
 		print("Saved contact sheet -> ", out_path, " (", _sheet.get_width(), "x", _sheet.get_height(), ")")
 		quit(0)

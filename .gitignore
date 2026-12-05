@@ -76,3 +76,4 @@ motion-jepa/outputs/
 # Rust GDExtension build outputs
 avatar-godot/native/*/target/
 avatar-godot/bin/
+avatar-rust/target/

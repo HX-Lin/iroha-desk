@@ -199,23 +199,23 @@ func setup(
 			var rad := Vector2(rp.y - 1.2984, rp.z - 0.0183).length()
 			var dz := rp.z - 0.0183
 			var pin_val := 0.0
-			var tether_val := 0.24
+			var tether_val := 0.36
 			if ax < 0.195:
 				pin_val = 1.0
 				tether_val = 0.01
-			elif ax < 0.230:
-				var t := clampf((0.230 - ax) / 0.035, 0.0, 1.0)
+			elif ax < 0.225:
+				var t := clampf((0.225 - ax) / 0.030, 0.0, 1.0)
 				pin_val = t * t * (3.0 - 2.0 * t)
-				tether_val = lerpf(0.06, 0.01, pin_val)
+				tether_val = lerpf(0.08, 0.01, pin_val)
 			else:
-				if rad < 0.088 and dz < 0.065:
-					var tr := clampf((0.088 - rad) / 0.025, 0.0, 1.0)
-					var tz := clampf((0.065 - dz) / 0.035, 0.0, 1.0)
-					pin_val = 0.55 * tr * tz
-					tether_val = lerpf(0.18, 0.045, tr * tz)
+				if rad < 0.075 and dz < 0.035:
+					var tr := clampf((0.075 - rad) / 0.020, 0.0, 1.0)
+					var tz := clampf((0.035 - dz) / 0.025, 0.0, 1.0)
+					pin_val = 0.25 * tr * tz
+					tether_val = lerpf(0.28, 0.08, tr * tz)
 				else:
 					var bell_t := clampf((ax - 0.22) / 0.30, 0.0, 1.0)
-					tether_val = lerpf(0.18, 0.30, bell_t)
+					tether_val = lerpf(0.32, 0.46, bell_t)
 			_pin[p] = pin_val
 			_max_tether[p] = tether_val
 			_part_arm_side[p] = -1 if rp.x < 0.0 else 1
@@ -230,7 +230,7 @@ func setup(
 				pin_sk = ts * ts * (3.0 - 2.0 * ts)
 			_pin[p] = pin_sk
 			var hem_t := clampf((0.915 - py) / 0.30, 0.0, 1.0)
-			_max_tether[p] = lerpf(0.06, 0.22, hem_t)
+			_max_tether[p] = lerpf(0.10, 0.34, hem_t)
 			_part_arm_side[p] = 0
 			_part_is_top[p] = 0
 
@@ -1002,6 +1002,17 @@ func measure_max_penetration(keytar_mode: String = "none", keytar_snug_z: float 
 	out["torso"] = max_torso
 	out["keytar"] = max_keytar
 	out["leg"] = max_leg
+	return out
+
+
+func measure_softness() -> Dictionary:
+	var out := {"mean_drape": 0.0, "max_drape": 0.0, "stretch_err": 0.0}
+	if _rust_solver != null:
+		var res: PackedFloat32Array = _rust_solver.measure_softness()
+		if res.size() >= 3:
+			out["mean_drape"] = res[0]
+			out["max_drape"] = res[1]
+			out["stretch_err"] = res[2]
 	return out
 
 
