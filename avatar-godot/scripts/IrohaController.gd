@@ -53,6 +53,7 @@ var _bone_rest_rot: Dictionary = {}
 var _bone_global_rest_basis: Dictionary = {}
 var _rest_foot_y: float = 0.129
 var _rest_toe_y: float = 0.04
+var _has_keytar_prop: bool = false
 
 var _motion_frames: Array = []
 var _motion_bone_names: Array = []
@@ -377,6 +378,7 @@ func _load_avatar_or_placeholder() -> void:
 			_init_skeleton_pose(inst)
 			_patch_vrm_spring_colliders(inst)
 			_apply_natural_pose(0.0, false)
+			_resolve_arm_keytar_collisions()
 			print("[IrohaDesk] Loaded VRM model: ", vrm_path)
 			print("[IrohaDesk] Mapped blend shapes: ", _blend_targets.keys())
 			return
@@ -432,10 +434,23 @@ func _patch_vrm_spring_colliders(root: Node) -> void:
 	groups.append(torso_shield)
 	groups.append(leg_shield)
 
+	var keytar_shield: VRMColliderGroup = null
+	if _has_keytar_prop:
+		keytar_shield = VRMColliderGroup.new()
+		keytar_shield.colliders = [
+			_make_vrm_collider("Spine", Vector3(-0.50, 0.14, -0.25), 0.058),
+			_make_vrm_collider("Spine", Vector3(-0.24, 0.06, -0.23), 0.092),
+			_make_vrm_collider("Spine", Vector3(0.02, -0.01, -0.23), 0.115),
+			_make_vrm_collider("Spine", Vector3(0.25, -0.06, -0.24), 0.105),
+		]
+		groups.append(keytar_shield)
+
 	for sb in ctrl.spring_bones:
 		var cg_list: Array[VRMColliderGroup] = sb.collider_groups.duplicate()
 		if not cg_list.has(torso_shield):
 			cg_list.append(torso_shield)
+		if keytar_shield != null and not cg_list.has(keytar_shield):
+			cg_list.append(keytar_shield)
 		var tag := (sb.comment + " " + sb.group).to_lower()
 		if tag.contains("tail") or tag.contains("upperarm") or tag.contains("sleeve") or tag.contains("skirt") or tag.contains("coat"):
 			if not cg_list.has(leg_shield):
@@ -707,13 +722,18 @@ func _init_skeleton_pose(root: Node) -> void:
 	_bone_idx.clear()
 	_bone_rest_rot.clear()
 	_bone_global_rest_basis.clear()
+	_has_keytar_prop = false
 
 	var stack: Array[Node] = [root]
 	while not stack.is_empty():
 		var n: Node = stack.pop_back()
-		if n is Skeleton3D:
+		if n is Skeleton3D and _skeleton == null:
 			_skeleton = n as Skeleton3D
-			break
+		elif n is MeshInstance3D:
+			var mi := n as MeshInstance3D
+			var nm := mi.name.to_lower()
+			if mi.visible and (nm.contains("tripo") or nm.contains("guitar") or nm.contains("keytar")):
+				_has_keytar_prop = true
 		for child in n.get_children():
 			stack.append(child)
 
@@ -786,6 +806,267 @@ func _set_bone_skel_rotation(bone_key: String, q_skel: Quaternion) -> void:
 	var bg: Basis = _bone_global_rest_basis[idx]
 	var local_delta: Quaternion = (bg.inverse() * Basis(q_skel) * bg).get_rotation_quaternion()
 	_skeleton.set_bone_pose_rotation(idx, (rest_q * local_delta).normalized())
+
+
+func _get_keytar_spine_frame() -> Transform3D:
+	var spine_idx: int = _bone_idx["Spine"]
+	var spine_pose: Transform3D = _skeleton.get_bone_global_pose(spine_idx)
+	var spine_rest_basis: Basis = _bone_global_rest_basis[spine_idx]
+	var keytar_basis: Basis = (spine_pose.basis.orthonormalized() * spine_rest_basis.inverse()).orthonormalized()
+	return Transform3D(keytar_basis, spine_pose.origin)
+
+
+func _apply_bone_skel_delta(bone_key: String, q_delta_skel: Quaternion) -> void:
+	if _skeleton == null or not _bone_idx.has(bone_key):
+		return
+	var idx: int = _bone_idx[bone_key]
+	var parent_idx: int = _skeleton.get_bone_parent(idx)
+	var b_parent := Basis.IDENTITY
+	if parent_idx >= 0:
+		b_parent = _skeleton.get_bone_global_pose(parent_idx).basis.orthonormalized()
+	var q_delta_local: Quaternion = (b_parent.inverse() * Basis(q_delta_skel) * b_parent).get_rotation_quaternion()
+	_skeleton.set_bone_pose_rotation(idx, (q_delta_local * _skeleton.get_bone_pose_rotation(idx)).normalized())
+
+
+func _push_point_out_of_keytar_obb(
+	p_sp: Vector3,
+	sh_sp: Vector3,
+	max_reach: float,
+	side: String,
+	radius: float,
+	center_k: Vector3,
+	half_k: Vector3,
+	is_neck: bool
+) -> Dictionary:
+	var r_tilt := Basis(Vector3.BACK, deg_to_rad(-11.0))
+	var p_k := r_tilt.transposed() * p_sp
+	var he := half_k + Vector3(radius, radius, radius)
+	var d := p_k - center_k
+	if absf(d.x) >= he.x or absf(d.y) >= he.y or absf(d.z) >= he.z:
+		return {"hit": false, "pos": p_sp, "pen": 0.0}
+
+	var best_cost := 1e9
+	var best_k := p_k
+	var best_pen := 0.0
+	var reach_lim := max_reach * 0.985
+
+	# 1. Back escape (+Z): only allowed outside chest core
+	if p_k.z > -0.150 and absf(p_k.x) > 0.135:
+		var p_back := Vector3(p_k.x, p_k.y, center_k.z + he.z)
+		var pen_back := (center_k.z + he.z) - p_k.z
+		if pen_back < best_cost:
+			best_cost = pen_back
+			best_k = p_back
+			best_pen = pen_back
+
+	# 2. Front escape (-Z) if reachable
+	var p_front := Vector3(p_k.x, p_k.y, center_k.z - he.z)
+	if (r_tilt * p_front - sh_sp).length() <= reach_lim:
+		var pen_front := p_k.z - (center_k.z - he.z)
+		var cost_front := pen_front * 0.85
+		if cost_front < best_cost:
+			best_cost = cost_front
+			best_k = p_front
+			best_pen = pen_front
+
+	# 3. Up-and-forward escape (+Y, -Z bevel): always valid
+	var p_up := Vector3(p_k.x, center_k.y + he.y, minf(p_k.z, center_k.z - 0.05))
+	var pen_up := (center_k.y + he.y) - p_k.y
+	if pen_up < best_cost:
+		best_cost = pen_up
+		best_k = p_up
+		best_pen = pen_up
+
+	# 4. Side escape
+	if not is_neck and side == "Right" and p_k.x > 0.18:
+		var p_side := Vector3(center_k.x + he.x, p_k.y, p_k.z)
+		if (r_tilt * p_side - sh_sp).length() <= reach_lim:
+			var pen_side := he.x - absf(d.x)
+			if pen_side < best_cost:
+				best_cost = pen_side
+				best_k = p_side
+				best_pen = pen_side
+	elif is_neck and side == "Left" and p_k.x < -0.52:
+		var p_side_l := Vector3(center_k.x - he.x, p_k.y, p_k.z)
+		if (r_tilt * p_side_l - sh_sp).length() <= reach_lim:
+			var pen_side_l := he.x - absf(d.x)
+			if pen_side_l < best_cost:
+				best_cost = pen_side_l
+				best_k = p_side_l
+				best_pen = pen_side_l
+
+	return {"hit": true, "pos": r_tilt * best_k, "pen": best_pen}
+
+
+func _push_point_out_of_obstacles(p_sp: Vector3, sh_sp: Vector3, max_reach: float, side: String, radius: float) -> Dictionary:
+	var cur_sp := p_sp
+	var hit := false
+	var max_pen := 0.0
+
+	# 1. Torso core cylinder in Spine-local space
+	if cur_sp.y >= -0.14 and cur_sp.y <= 0.26:
+		var cx := 0.0
+		var cz := -0.015
+		var dx := cur_sp.x - cx
+		var dz := cur_sp.z - cz
+		var dist_xz := sqrt(dx * dx + dz * dz)
+		var r_torso := 0.092 + radius
+		if dist_xz < r_torso:
+			var pen_t := r_torso - dist_xz
+			max_pen = maxf(max_pen, pen_t)
+			hit = true
+			var dir_xz := Vector2(dx, dz)
+			if absf(dx) < 0.04 or dist_xz < 1e-4:
+				var out_x := -1.0 if side == "Left" else 1.0
+				dir_xz = Vector2(out_x * 0.85, -0.52).normalized()
+			else:
+				dir_xz = dir_xz.normalized()
+			cur_sp.x = cx + dir_xz.x * r_torso
+			cur_sp.z = cz + dir_xz.y * r_torso
+
+	# 2. Keytar Body & Neck OBBs
+	if _has_keytar_prop:
+		var res_body := _push_point_out_of_keytar_obb(
+			cur_sp, sh_sp, max_reach, side, radius,
+			Vector3(0.053, -0.020, -0.236), Vector3(0.305, 0.128, 0.098), false
+		)
+		if res_body["hit"]:
+			hit = true
+			cur_sp = res_body["pos"]
+			max_pen = maxf(max_pen, float(res_body["pen"]))
+
+		var res_neck := _push_point_out_of_keytar_obb(
+			cur_sp, sh_sp, max_reach, side, radius,
+			Vector3(-0.469, 0.025, -0.240), Vector3(0.205, 0.085, 0.044), true
+		)
+		if res_neck["hit"]:
+			hit = true
+			cur_sp = res_neck["pos"]
+			max_pen = maxf(max_pen, float(res_neck["pen"]))
+
+	return {"hit": hit, "pos": cur_sp, "pen": max_pen}
+
+
+func _aim_bone_toward(bone_key: String, joint_pos: Vector3, cur_pt: Vector3, tgt_pt: Vector3, weight: float) -> void:
+	var v_cur := cur_pt - joint_pos
+	var v_tgt := tgt_pt - joint_pos
+	if v_cur.length_squared() < 1e-8 or v_tgt.length_squared() < 1e-8:
+		return
+	var u_cur := v_cur.normalized()
+	var u_tgt := v_tgt.normalized()
+	var d := u_cur.dot(u_tgt)
+	if d > 0.99999:
+		return
+	var q_delta: Quaternion
+	if d < -0.999:
+		var axis := u_cur.cross(Vector3.UP)
+		if axis.length_squared() < 1e-6:
+			axis = u_cur.cross(Vector3.RIGHT)
+		q_delta = Quaternion(axis.normalized(), PI)
+	else:
+		q_delta = Quaternion(u_cur, u_tgt)
+	var q_step := Quaternion.IDENTITY.slerp(q_delta, clampf(weight, 0.0, 1.0)).normalized()
+	_apply_bone_skel_delta(bone_key, q_step)
+
+
+func _resolve_arm_keytar_collisions() -> float:
+	if _skeleton == null or not _bone_idx.has("Spine"):
+		return 0.0
+	var kt_xform := _get_keytar_spine_frame()
+	var kt_inv := kt_xform.affine_inverse()
+
+	for side in ["Left", "Right"]:
+		var u_key: String = side + "UpperArm"
+		var l_key: String = side + "LowerArm"
+		var h_key: String = side + "Hand"
+		if not (_bone_idx.has(u_key) and _bone_idx.has(l_key) and _bone_idx.has(h_key)):
+			continue
+		var u_idx: int = _bone_idx[u_key]
+		var l_idx: int = _bone_idx[l_key]
+		var h_idx: int = _bone_idx[h_key]
+
+		var sh0: Vector3 = _skeleton.get_bone_global_pose(u_idx).origin
+		var el0: Vector3 = _skeleton.get_bone_global_pose(l_idx).origin
+		var ha0: Vector3 = _skeleton.get_bone_global_pose(h_idx).origin
+		var arm_u_len := (el0 - sh0).length()
+		var arm_l_len := (ha0 - el0).length()
+		var max_reach := arm_u_len + arm_l_len
+
+		for _iter in range(8):
+			var sh_skel: Vector3 = _skeleton.get_bone_global_pose(u_idx).origin
+			var el_skel: Vector3 = _skeleton.get_bone_global_pose(l_idx).origin
+			var ha_skel: Vector3 = _skeleton.get_bone_global_pose(h_idx).origin
+			var sh_sp: Vector3 = kt_inv * sh_skel
+			var el_sp: Vector3 = kt_inv * el_skel
+
+			var res_el := _push_point_out_of_obstacles(el_sp, sh_sp, max_reach, side, 0.036)
+			if res_el["hit"]:
+				_aim_bone_toward(u_key, sh_skel, el_skel, kt_xform * (res_el["pos"] as Vector3), 0.95)
+				sh_skel = _skeleton.get_bone_global_pose(u_idx).origin
+				el_skel = _skeleton.get_bone_global_pose(l_idx).origin
+				ha_skel = _skeleton.get_bone_global_pose(h_idx).origin
+				sh_sp = kt_inv * sh_skel
+
+			var tip_dir := (ha_skel - el_skel).normalized()
+			var samples := [
+				{"t": 0.45, "pt": el_skel.lerp(ha_skel, 0.45), "r": 0.038, "is_mid1": true, "is_tip": false},
+				{"t": 0.78, "pt": el_skel.lerp(ha_skel, 0.78), "r": 0.036, "is_mid1": false, "is_tip": false},
+				{"t": 1.00, "pt": ha_skel, "r": 0.036, "is_mid1": false, "is_tip": false},
+				{"t": 1.00, "pt": ha_skel + tip_dir * 0.070, "r": 0.030, "is_mid1": false, "is_tip": true},
+			]
+
+			var best_pen := 0.0
+			var best_res := {}
+			var best_sample := {}
+			for s in samples:
+				var p_sp: Vector3 = kt_inv * (s["pt"] as Vector3)
+				var res := _push_point_out_of_obstacles(p_sp, sh_sp, max_reach, side, float(s["r"]))
+				if res["hit"] and float(res["pen"]) > best_pen:
+					best_pen = float(res["pen"])
+					best_res = res
+					best_sample = s
+
+			if best_pen > 0.0:
+				var tgt_skel: Vector3 = kt_xform * (best_res["pos"] as Vector3)
+				var best_pt: Vector3 = best_sample["pt"]
+				var unreachable_from_elbow := (tgt_skel - el_skel).length() > arm_l_len * 1.15
+				var u_weight := 0.70 if (bool(best_sample["is_mid1"]) or unreachable_from_elbow) else 0.45
+				_aim_bone_toward(u_key, sh_skel, best_pt, tgt_skel, u_weight)
+
+				el_skel = _skeleton.get_bone_global_pose(l_idx).origin
+				ha_skel = _skeleton.get_bone_global_pose(h_idx).origin
+				var cur_pt_after: Vector3
+				if bool(best_sample["is_tip"]):
+					cur_pt_after = ha_skel + (ha_skel - el_skel).normalized() * 0.070
+				else:
+					cur_pt_after = el_skel.lerp(ha_skel, float(best_sample["t"]))
+				_aim_bone_toward(l_key, el_skel, cur_pt_after, tgt_skel, 1.0)
+
+	# Final read-only penetration check
+	var max_rem_pen := 0.0
+	for side in ["Left", "Right"]:
+		var u_key: String = side + "UpperArm"
+		var l_key: String = side + "LowerArm"
+		var h_key: String = side + "Hand"
+		if not (_bone_idx.has(u_key) and _bone_idx.has(l_key) and _bone_idx.has(h_key)):
+			continue
+		var sh_skel: Vector3 = _skeleton.get_bone_global_pose(_bone_idx[u_key]).origin
+		var el_skel: Vector3 = _skeleton.get_bone_global_pose(_bone_idx[l_key]).origin
+		var ha_skel: Vector3 = _skeleton.get_bone_global_pose(_bone_idx[h_key]).origin
+		var sh_sp: Vector3 = kt_inv * sh_skel
+		var max_reach := (el_skel - sh_skel).length() + (ha_skel - el_skel).length()
+		var tip_pt := ha_skel + (ha_skel - el_skel).normalized() * 0.070
+		for chk in [
+			{"pt": el_skel, "r": 0.036},
+			{"pt": el_skel.lerp(ha_skel, 0.45), "r": 0.038},
+			{"pt": el_skel.lerp(ha_skel, 0.78), "r": 0.036},
+			{"pt": ha_skel, "r": 0.036},
+			{"pt": tip_pt, "r": 0.030},
+		]:
+			var res := _push_point_out_of_obstacles(kt_inv * (chk["pt"] as Vector3), sh_sp, max_reach, side, float(chk["r"]))
+			if res["hit"]:
+				max_rem_pen = maxf(max_rem_pen, float(res["pen"]))
+	return max_rem_pen
 
 
 func _apply_natural_pose(breath_phase: float, speaking: bool = false) -> void:
@@ -1044,6 +1325,7 @@ func _update_idle_animation(delta: float) -> void:
 		avatar_pivot.position.y = 0.0
 		_apply_natural_pose(_breath_time, state == AvatarState.SPEAKING)
 		_update_motion_clip(delta)
+		_resolve_arm_keytar_collisions()
 	else:
 		avatar_pivot.position.y = sin(_breath_time * 1.8) * 0.012
 
