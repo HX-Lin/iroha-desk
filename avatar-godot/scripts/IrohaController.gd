@@ -4,7 +4,7 @@ enum AvatarState { FULL, DOCKED, SPEAKING, SLEEP }
 
 @export var ws_url: String = "ws://127.0.0.1:9090/ws"
 @export var api_base_url: String = "http://127.0.0.1:9090"
-@export var dock_offset_x: float = 0.58
+@export var dock_offset_x: float = -0.58
 @export var slide_duration: float = 0.35
 @export var post_speak_hold_sec: float = 2.5
 @export var idle_fps: int = 15

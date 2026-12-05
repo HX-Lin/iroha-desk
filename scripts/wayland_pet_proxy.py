@@ -68,8 +68,8 @@ class WaylandPetTranslator:
         self,
         width: int = 440,
         height: int = 580,
-        anchor: int = 10,  # BOTTOM (2) | RIGHT (8)
-        margin: tuple[int, int, int, int] = (0, 12, 0, 0),
+        anchor: int = 5,  # TOP (1) | LEFT (4)
+        margin: tuple[int, int, int, int] = (12, 0, 0, 12),
         namespace: str = "iroha-pet",
         debug: bool = False,
     ) -> None:

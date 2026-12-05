@@ -57,6 +57,8 @@ def test_xdg_to_layer_shell_and_denial_pet_translation() -> None:
     ls_pkts, _ = proxy.split_wl_packets(ls_out)
     assert ls_pkts[0][0] == 16 and ls_pkts[0][1] == 0
     assert ls_pkts[1][0] == 19 and ls_pkts[1][1] == 0  # set_size
+    assert ls_pkts[2] == (19, 1, struct.pack("<I", 5))  # set_anchor(TOP | LEFT)
+    assert ls_pkts[4] == (19, 3, struct.pack("<iiii", 12, 0, 0, 12))  # set_margin
 
     # 6. Client calls get_toplevel(20) -> denial_pet_manager_v1.get_pet(20, 18)
     pet_out, _ = tr.process_client_packet(19, 1, struct.pack("<I", 20))
