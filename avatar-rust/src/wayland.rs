@@ -70,6 +70,7 @@ struct WaylandState {
     drag_last_pos: (f32, f32),
     pointer_over_ui: bool,
     ui_wants_keyboard: bool,
+    chat_bar_rect: Option<[i32; 4]>,
 
     xkb_ctx: xkb::Context,
     xkb_state: Option<xkb::State>,
@@ -111,6 +112,7 @@ impl WaylandState {
             drag_last_pos: (0.0, 0.0),
             pointer_over_ui: false,
             ui_wants_keyboard: false,
+            chat_bar_rect: None,
             xkb_ctx: xkb::Context::new(xkb::CONTEXT_NO_FLAGS),
             xkb_state: None,
             modifiers: egui::Modifiers::NONE,
@@ -118,6 +120,17 @@ impl WaylandState {
             pending_commit: None,
             events: Vec::new(),
         }
+    }
+
+    fn is_point_in_chat_bar(&self, x: f32, y: f32) -> bool {
+        let Some([bx, by, bw, bh]) = self.chat_bar_rect else {
+            return false;
+        };
+        let pad = 4.0_f32;
+        x >= (bx as f32 - pad)
+            && x <= ((bx + bw) as f32 + pad)
+            && y >= (by as f32 - pad)
+            && y <= ((by + bh) as f32 + pad)
     }
 }
 
@@ -335,7 +348,7 @@ impl Dispatch<WlPointer, ()> for WaylandState {
                 if button == 0x110 {
                     state.left_down = pressed;
                     if pressed {
-                        if !state.pointer_over_ui {
+                        if !state.pointer_over_ui && !state.is_point_in_chat_bar(state.pointer_pos.0, state.pointer_pos.1) {
                             state.drag_pressing = true;
                             state.drag_started = false;
                             state.drag_press_pos = state.pointer_pos;
@@ -613,9 +626,16 @@ impl WaylandWindow {
         self.state.closed
     }
 
-    pub fn set_ui_state(&mut self, pointer_over_ui: bool, wants_keyboard: bool, ime_rect: Option<[i32; 4]>) {
+    pub fn set_ui_state(
+        &mut self,
+        pointer_over_ui: bool,
+        wants_keyboard: bool,
+        ime_rect: Option<[i32; 4]>,
+        chat_bar_rect: Option<[i32; 4]>,
+    ) {
         self.state.pointer_over_ui = pointer_over_ui;
         self.state.ui_wants_keyboard = wants_keyboard;
+        self.state.chat_bar_rect = chat_bar_rect;
 
         if let Some(ti) = &self.state.text_input {
             if wants_keyboard && !self.ime_enabled {

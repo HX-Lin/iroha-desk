@@ -21,6 +21,7 @@ pub struct OverlayUi {
     subtitle_scrolling: bool,
     pub is_recording: bool,
     pub chat_busy: bool,
+    ime_active: bool,
     events_queue: Vec<egui::Event>,
     pointer_pos: Option<egui::Pos2>,
 }
@@ -50,6 +51,7 @@ impl OverlayUi {
             subtitle_scrolling: false,
             is_recording: false,
             chat_busy: false,
+            ime_active: false,
             events_queue: Vec::new(),
             pointer_pos: None,
         }
@@ -90,12 +92,23 @@ impl OverlayUi {
     }
 
     pub fn push_event(&mut self, ev: egui::Event) {
-        if let egui::Event::PointerMoved(p) = ev {
-            self.pointer_pos = Some(p);
-        } else if let egui::Event::PointerGone = ev {
-            self.pointer_pos = None;
+        match &ev {
+            egui::Event::PointerMoved(p) => self.pointer_pos = Some(*p),
+            egui::Event::PointerGone => self.pointer_pos = None,
+            egui::Event::Ime(egui::ImeEvent::Enabled) => self.ime_active = true,
+            egui::Event::Ime(egui::ImeEvent::Preedit(s)) if !s.is_empty() => self.ime_active = true,
+            egui::Event::Ime(egui::ImeEvent::Disabled) => self.ime_active = false,
+            _ => {}
         }
         self.events_queue.push(ev);
+    }
+
+    pub fn has_draft_text(&self) -> bool {
+        !self.input_text.trim().is_empty()
+    }
+
+    pub fn is_ime_active(&self) -> bool {
+        self.ime_active
     }
 
     pub fn show_subtitle(&mut self, text: &str) {

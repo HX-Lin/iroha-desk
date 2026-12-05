@@ -108,6 +108,9 @@ pub fn run_desktop(cfg: DesktopConfig) -> Result<()> {
     let mut frame_count = 0_u32;
     let mut total_frame_ms = 0.0_f64;
     let mut wants_keyboard_prev = false;
+    let mut pointer_over_ui_prev = false;
+    let mut chat_grace_until = Instant::now();
+    let mut pending_auto_dock = false;
 
     let apply_state = |next: AvatarState,
                        state: &mut AvatarState,
@@ -183,6 +186,8 @@ pub fn run_desktop(cfg: DesktopConfig) -> Result<()> {
                     is_dragging = false;
                     if !was_drag {
                         if state == AvatarState::Docked {
+                            chat_grace_until = Instant::now() + Duration::from_secs(8);
+                            pending_auto_dock = false;
                             apply_state(
                                 AvatarState::Full,
                                 &mut state,
@@ -195,7 +200,14 @@ pub fn run_desktop(cfg: DesktopConfig) -> Result<()> {
                                 &mut ui,
                                 &mut last_region_update,
                             );
-                        } else if state == AvatarState::Full && workspace_busy {
+                        } else if state == AvatarState::Full
+                            && workspace_busy
+                            && !wants_keyboard_prev
+                            && !ui.has_draft_text()
+                            && !ui.chat_busy
+                            && !ui.is_recording
+                        {
+                            pending_auto_dock = false;
                             apply_state(
                                 AvatarState::Docked,
                                 &mut state,
@@ -222,6 +234,7 @@ pub fn run_desktop(cfg: DesktopConfig) -> Result<()> {
                 }
                 WindowEvent::Escape => {
                     ui.clear_focus();
+                    chat_grace_until = Instant::now();
                 }
                 WindowEvent::CloseRequested => {
                     break;
@@ -236,6 +249,14 @@ pub fn run_desktop(cfg: DesktopConfig) -> Result<()> {
             break;
         }
 
+        let chat_protected = wants_keyboard_prev
+            || ui.has_draft_text()
+            || ui.chat_busy
+            || ui.is_recording
+            || ui.is_ime_active()
+            || pointer_over_ui_prev
+            || Instant::now() < chat_grace_until;
+
         // 2. Drain daemon WebSocket & HTTP events
         for dev in daemon.drain_events() {
             match dev {
@@ -244,20 +265,27 @@ pub fn run_desktop(cfg: DesktopConfig) -> Result<()> {
                 }
                 DaemonEvent::WorkspaceBusy(busy) => {
                     workspace_busy = busy;
+                    if !busy {
+                        pending_auto_dock = false;
+                    }
                     if state == AvatarState::Full || state == AvatarState::Docked {
-                        let next = if busy { AvatarState::Docked } else { AvatarState::Full };
-                        apply_state(
-                            next,
-                            &mut state,
-                            slide_x,
-                            &mut slide_from,
-                            &mut slide_target,
-                            &mut slide_t,
-                            &mut motion_player,
-                            &mut avatar,
-                            &mut ui,
-                            &mut last_region_update,
-                        );
+                        if busy && chat_protected {
+                            pending_auto_dock = true;
+                        } else {
+                            let next = if busy { AvatarState::Docked } else { AvatarState::Full };
+                            apply_state(
+                                next,
+                                &mut state,
+                                slide_x,
+                                &mut slide_from,
+                                &mut slide_target,
+                                &mut slide_t,
+                                &mut motion_player,
+                                &mut avatar,
+                                &mut ui,
+                                &mut last_region_update,
+                            );
+                        }
                     }
                 }
                 DaemonEvent::SetState(cmd) => {
@@ -399,7 +427,15 @@ pub fn run_desktop(cfg: DesktopConfig) -> Result<()> {
                         current_emotion = "neutral".to_string();
                         avatar.set_emotion("neutral");
                         ui.hide_subtitle();
-                        let next = if workspace_busy { AvatarState::Docked } else { AvatarState::Full };
+                        let next = if workspace_busy && !chat_protected {
+                            pending_auto_dock = false;
+                            AvatarState::Docked
+                        } else {
+                            if workspace_busy {
+                                pending_auto_dock = true;
+                            }
+                            AvatarState::Full
+                        };
                         apply_state(
                             next,
                             &mut state,
@@ -424,7 +460,30 @@ pub fn run_desktop(cfg: DesktopConfig) -> Result<()> {
         let show_chat_bar = state == AvatarState::Full || state == AvatarState::Speaking;
         let ui_res = ui.run_frame(win_w, win_h, dt, show_chat_bar);
         wants_keyboard_prev = ui_res.wants_keyboard;
-        window.set_ui_state(ui_res.pointer_over_ui, ui_res.wants_keyboard, ui_res.ime_cursor_rect);
+        pointer_over_ui_prev = ui_res.pointer_over_ui;
+        if ui_res.wants_keyboard || ui.has_draft_text() || ui.is_ime_active() || ui_res.pointer_over_ui {
+            chat_grace_until = Instant::now() + Duration::from_secs(3);
+        } else if pending_auto_dock && state == AvatarState::Full && workspace_busy && Instant::now() >= chat_grace_until {
+            pending_auto_dock = false;
+            apply_state(
+                AvatarState::Docked,
+                &mut state,
+                slide_x,
+                &mut slide_from,
+                &mut slide_target,
+                &mut slide_t,
+                &mut motion_player,
+                &mut avatar,
+                &mut ui,
+                &mut last_region_update,
+            );
+        }
+        window.set_ui_state(
+            ui_res.pointer_over_ui,
+            ui_res.wants_keyboard,
+            ui_res.ime_cursor_rect,
+            ui_res.chat_bar_rect,
+        );
 
         if let Some(msg) = ui_res.chat_submit {
             ui.chat_busy = true;

@@ -1,8 +1,11 @@
 use anyhow::{bail, Context, Result};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+use std::io::Write;
 use std::path::Path;
+use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::time::Instant;
 
 pub fn load_wav_mono_f32(path: &Path) -> Result<(Vec<f32>, u32)> {
     let bytes = std::fs::read(path).with_context(|| format!("Failed to read WAV {:?}", path))?;
@@ -91,6 +94,30 @@ pub fn parse_wav_bytes(bytes: &[u8]) -> Result<(Vec<f32>, u32)> {
     Ok((mono, sample_rate))
 }
 
+/// Prepends 180 ms of digital silence (for clean PipeWire/Bluetooth A2DP stream wakeup),
+/// applies 12 ms cosine fade-in/out on the speech body, and appends 120 ms silence tail.
+pub fn prepare_playback_pcm(mono: &[f32], sample_rate: u32) -> (Vec<f32>, usize) {
+    let sr = sample_rate.max(8000) as f32;
+    let preroll = (sr * 0.18).round() as usize;
+    let tail = (sr * 0.12).round() as usize;
+    let fade = ((sr * 0.012).round() as usize).min(mono.len() / 2);
+
+    let mut out = Vec::with_capacity(preroll + mono.len() + tail);
+    out.resize(preroll, 0.0);
+    out.extend_from_slice(mono);
+    if fade > 0 {
+        for i in 0..fade {
+            let t = (i as f32 + 0.5) / fade as f32;
+            let gain = 0.5 * (1.0 - (std::f32::consts::PI * t).cos());
+            out[preroll + i] *= gain;
+            let end_idx = preroll + mono.len() - 1 - i;
+            out[end_idx] *= gain;
+        }
+    }
+    out.resize(out.len() + tail, 0.0);
+    (out, preroll)
+}
+
 fn goertzel_mag(samples: &[f32], sample_rate: f32, target_hz: f32) -> f32 {
     if samples.is_empty() {
         return 0.0;
@@ -136,6 +163,22 @@ pub fn analyze_vowel_bands(samples: &[f32], sample_rate: u32) -> [f32; 5] {
     ]
 }
 
+struct NativePlayer {
+    child: Child,
+    started_at: Instant,
+    preroll_sec: f64,
+    total_dur_sec: f64,
+    samples: Vec<f32>,
+    sample_rate: u32,
+}
+
+impl Drop for NativePlayer {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
 struct ActiveStream {
     _stream: cpal::Stream,
     samples: Arc<Vec<f32>>,
@@ -144,8 +187,13 @@ struct ActiveStream {
     finished: Arc<AtomicBool>,
 }
 
+enum PlaybackBackend {
+    Native(NativePlayer),
+    Cpal(ActiveStream),
+}
+
 pub struct AudioLipSync {
-    active: Option<ActiveStream>,
+    active: Option<PlaybackBackend>,
     synthetic_timer: f32,
     vowels: [f32; 5], // aa, ih, ou, ee, oh
 }
@@ -176,8 +224,13 @@ impl AudioLipSync {
             let p = Path::new(audio_path);
             if p.exists() {
                 if let Ok((mono, sr)) = load_wav_mono_f32(p) {
-                    if !mono.is_empty() && self.start_cpal_stream(mono, sr).is_ok() {
-                        return;
+                    if !mono.is_empty() {
+                        if self.start_native_player(&mono, sr).is_ok() {
+                            return;
+                        }
+                        if self.start_cpal_stream(&mono, sr).is_ok() {
+                            return;
+                        }
                     }
                 }
             }
@@ -185,28 +238,91 @@ impl AudioLipSync {
         self.synthetic_timer = duration_hint.max(1.0);
     }
 
-    fn start_cpal_stream(&mut self, mono: Vec<f32>, src_sr: u32) -> Result<()> {
+    fn start_native_player(&mut self, mono: &[f32], sr: u32) -> Result<()> {
+        let (padded, preroll) = prepare_playback_pcm(mono, sr);
+        let rate_str = sr.to_string();
+
+        let spawned = Command::new("pw-play")
+            .args([
+                "--raw",
+                "--format",
+                "f32",
+                "--rate",
+                &rate_str,
+                "--channels",
+                "1",
+                "--latency",
+                "100ms",
+                "-",
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .or_else(|_| {
+                Command::new("paplay")
+                    .args([
+                        "--raw",
+                        "--format=float32le",
+                        &format!("--rate={rate_str}"),
+                        "--channels=1",
+                        "--client-name=iroha-avatar",
+                        "--stream-name=voice",
+                    ])
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn()
+            });
+
+        let mut child = spawned.context("Neither pw-play nor paplay available")?;
+        let mut stdin = child.stdin.take().context("Failed to open player stdin")?;
+        let total_dur_sec = padded.len() as f64 / sr as f64;
+        let preroll_sec = preroll as f64 / sr as f64;
+
+        std::thread::Builder::new()
+            .name("iroha-audio-pipe".into())
+            .spawn(move || {
+                let bytes: &[u8] = bytemuck::cast_slice(&padded);
+                let _ = stdin.write_all(bytes);
+                let _ = stdin.flush();
+            })
+            .ok();
+
+        self.active = Some(PlaybackBackend::Native(NativePlayer {
+            child,
+            started_at: Instant::now(),
+            preroll_sec,
+            total_dur_sec,
+            samples: mono.to_vec(),
+            sample_rate: sr,
+        }));
+        Ok(())
+    }
+
+    fn start_cpal_stream(&mut self, mono: &[f32], src_sr: u32) -> Result<()> {
         let host = cpal::default_host();
         let device = host.default_output_device().context("No audio output device")?;
         let config = device.default_output_config()?;
         let out_sr = config.sample_rate().0;
         let out_ch = config.channels() as usize;
+        let sample_fmt = config.sample_format();
 
-        // Resample linearly if device sample rate differs from WAV sample rate
+        let (padded, _) = prepare_playback_pcm(mono, src_sr);
         let resampled = if out_sr != src_sr {
             let ratio = src_sr as f64 / out_sr as f64;
-            let out_len = ((mono.len() as f64) / ratio).ceil() as usize;
+            let out_len = ((padded.len() as f64) / ratio).ceil() as usize;
             let mut out = Vec::with_capacity(out_len);
             for i in 0..out_len {
                 let pos = (i as f64) * ratio;
-                let idx = (pos.floor() as usize).min(mono.len() - 1);
-                let idx1 = (idx + 1).min(mono.len() - 1);
+                let idx = (pos.floor() as usize).min(padded.len() - 1);
+                let idx1 = (idx + 1).min(padded.len() - 1);
                 let frac = (pos - (idx as f64)) as f32;
-                out.push(mono[idx] * (1.0 - frac) + mono[idx1] * frac);
+                out.push(padded[idx] * (1.0 - frac) + padded[idx1] * frac);
             }
             out
         } else {
-            mono
+            padded
         };
 
         let samples = Arc::new(resampled);
@@ -216,40 +332,106 @@ impl AudioLipSync {
         let finished = Arc::new(AtomicBool::new(false));
         let finished_cb = Arc::clone(&finished);
 
-        let stream_cfg: cpal::StreamConfig = config.into();
-        let stream = device.build_output_stream(
-            &stream_cfg,
-            move |data: &mut [f32], _: &cpal::OutputCallbackInfo| {
-                let mut pos = cursor_cb.load(Ordering::Relaxed);
-                for frame in data.chunks_mut(out_ch) {
-                    let s = if pos < samples_cb.len() {
-                        let v = samples_cb[pos];
-                        pos += 1;
-                        v
-                    } else {
-                        finished_cb.store(true, Ordering::Relaxed);
-                        0.0
-                    };
-                    for ch in frame.iter_mut() {
-                        *ch = s;
-                    }
-                }
-                cursor_cb.store(pos, Ordering::Relaxed);
-            },
-            |err| {
-                eprintln!("[iroha-avatar] audio stream error: {err}");
-            },
-            None,
-        )?;
+        let mut stream_cfg: cpal::StreamConfig = config.into();
+        stream_cfg.buffer_size = cpal::BufferSize::Fixed(2048);
+
+        let err_fn = |err| {
+            eprintln!("[iroha-avatar] audio stream error: {err}");
+        };
+
+        let stream = match sample_fmt {
+            cpal::SampleFormat::F32 => {
+                let s_cb = Arc::clone(&samples_cb);
+                let c_cb = Arc::clone(&cursor_cb);
+                let f_cb = Arc::clone(&finished_cb);
+                device.build_output_stream(
+                    &stream_cfg,
+                    move |data: &mut [f32], _| {
+                        let mut pos = c_cb.load(Ordering::Relaxed);
+                        for frame in data.chunks_mut(out_ch) {
+                            let s = if pos < s_cb.len() {
+                                let v = s_cb[pos];
+                                pos += 1;
+                                v
+                            } else {
+                                f_cb.store(true, Ordering::Relaxed);
+                                0.0
+                            };
+                            for ch in frame.iter_mut() {
+                                *ch = s;
+                            }
+                        }
+                        c_cb.store(pos, Ordering::Relaxed);
+                    },
+                    err_fn,
+                    None,
+                )?
+            }
+            cpal::SampleFormat::I16 => {
+                let s_cb = Arc::clone(&samples_cb);
+                let c_cb = Arc::clone(&cursor_cb);
+                let f_cb = Arc::clone(&finished_cb);
+                device.build_output_stream(
+                    &stream_cfg,
+                    move |data: &mut [i16], _| {
+                        let mut pos = c_cb.load(Ordering::Relaxed);
+                        for frame in data.chunks_mut(out_ch) {
+                            let s = if pos < s_cb.len() {
+                                let v = s_cb[pos];
+                                pos += 1;
+                                (v.clamp(-1.0, 1.0) * 32767.0) as i16
+                            } else {
+                                f_cb.store(true, Ordering::Relaxed);
+                                0
+                            };
+                            for ch in frame.iter_mut() {
+                                *ch = s;
+                            }
+                        }
+                        c_cb.store(pos, Ordering::Relaxed);
+                    },
+                    err_fn,
+                    None,
+                )?
+            }
+            cpal::SampleFormat::U16 => {
+                let s_cb = Arc::clone(&samples_cb);
+                let c_cb = Arc::clone(&cursor_cb);
+                let f_cb = Arc::clone(&finished_cb);
+                device.build_output_stream(
+                    &stream_cfg,
+                    move |data: &mut [u16], _| {
+                        let mut pos = c_cb.load(Ordering::Relaxed);
+                        for frame in data.chunks_mut(out_ch) {
+                            let s = if pos < s_cb.len() {
+                                let v = s_cb[pos];
+                                pos += 1;
+                                ((v.clamp(-1.0, 1.0) * 0.5 + 0.5) * 65535.0) as u16
+                            } else {
+                                f_cb.store(true, Ordering::Relaxed);
+                                32768
+                            };
+                            for ch in frame.iter_mut() {
+                                *ch = s;
+                            }
+                        }
+                        c_cb.store(pos, Ordering::Relaxed);
+                    },
+                    err_fn,
+                    None,
+                )?
+            }
+            other => bail!("Unsupported cpal sample format: {other:?}"),
+        };
         stream.play()?;
 
-        self.active = Some(ActiveStream {
+        self.active = Some(PlaybackBackend::Cpal(ActiveStream {
             _stream: stream,
             samples,
             sample_rate: out_sr,
             cursor,
             finished,
-        });
+        }));
         Ok(())
     }
 
@@ -264,36 +446,73 @@ impl AudioLipSync {
         }
 
         let mut speaking_active = false;
-        if let Some(act) = &self.active {
-            if !act.finished.load(Ordering::Relaxed) {
-                speaking_active = true;
-                let pos = act.cursor.load(Ordering::Relaxed);
-                let win = 512usize.min(act.samples.len());
-                let start = pos.saturating_sub(win / 2).min(act.samples.len().saturating_sub(win));
-                let target = analyze_vowel_bands(&act.samples[start..start + win], act.sample_rate);
-                let k = (dt * 18.0).min(1.0);
-                for i in 0..5 {
-                    self.vowels[i] += (target[i] - self.vowels[i]) * k;
+        let mut clear_active = false;
+
+        match self.active.as_mut() {
+            Some(PlaybackBackend::Native(np)) => {
+                let exited = matches!(np.child.try_wait(), Ok(Some(_)));
+                let elapsed = np.started_at.elapsed().as_secs_f64();
+                if !exited && elapsed < np.total_dur_sec + 0.35 {
+                    speaking_active = true;
+                    let speech_t = (elapsed - np.preroll_sec).max(0.0);
+                    let pos = (speech_t * np.sample_rate as f64) as usize;
+                    let win = 512usize.min(np.samples.len());
+                    if win > 0 {
+                        let start = pos
+                            .saturating_sub(win / 2)
+                            .min(np.samples.len().saturating_sub(win));
+                        let target = analyze_vowel_bands(&np.samples[start..start + win], np.sample_rate);
+                        let k = (dt * 18.0).min(1.0);
+                        for i in 0..5 {
+                            self.vowels[i] += (target[i] - self.vowels[i]) * k;
+                        }
+                    }
+                } else {
+                    clear_active = true;
                 }
-            } else {
-                self.active = None;
             }
-        } else if self.synthetic_timer > 0.0 {
-            speaking_active = true;
-            self.synthetic_timer = (self.synthetic_timer - dt).max(0.0);
-            let wave = (breath_time * 14.0).sin().abs();
-            self.vowels = [
-                wave * 0.70,
-                wave * 0.20,
-                (1.0 - wave) * 0.35,
-                (1.0 - wave) * 0.25,
-                wave * 0.30,
-            ];
-        } else {
-            let k = (dt * 12.0).min(1.0);
-            for v in &mut self.vowels {
-                *v += (0.0 - *v) * k;
+            Some(PlaybackBackend::Cpal(act)) => {
+                if !act.finished.load(Ordering::Relaxed) {
+                    speaking_active = true;
+                    let pos = act.cursor.load(Ordering::Relaxed);
+                    let win = 512usize.min(act.samples.len());
+                    if win > 0 {
+                        let start = pos
+                            .saturating_sub(win / 2)
+                            .min(act.samples.len().saturating_sub(win));
+                        let target = analyze_vowel_bands(&act.samples[start..start + win], act.sample_rate);
+                        let k = (dt * 18.0).min(1.0);
+                        for i in 0..5 {
+                            self.vowels[i] += (target[i] - self.vowels[i]) * k;
+                        }
+                    }
+                } else {
+                    clear_active = true;
+                }
             }
+            None => {
+                if self.synthetic_timer > 0.0 {
+                    speaking_active = true;
+                    self.synthetic_timer = (self.synthetic_timer - dt).max(0.0);
+                    let wave = (breath_time * 14.0).sin().abs();
+                    self.vowels = [
+                        wave * 0.70,
+                        wave * 0.20,
+                        (1.0 - wave) * 0.35,
+                        (1.0 - wave) * 0.25,
+                        wave * 0.30,
+                    ];
+                } else {
+                    let k = (dt * 12.0).min(1.0);
+                    for v in &mut self.vowels {
+                        *v += (0.0 - *v) * k;
+                    }
+                }
+            }
+        }
+
+        if clear_active {
+            self.active = None;
         }
 
         (speaking_active, self.vowels)
@@ -338,7 +557,6 @@ mod tests {
         assert_eq!(mono.len(), 1024);
 
         let vowels = analyze_vowel_bands(&mono[..512], sr);
-        // aa (950-1600 Hz) should be clearly stronger than ou (200-550 Hz) and ih (2600-4000 Hz)
         assert!(vowels[0] > 0.5, "expected aa > 0.5, got {:?}", vowels);
         assert!(vowels[0] > vowels[2] * 2.0);
         assert!(vowels[0] > vowels[1] * 2.0);
@@ -346,5 +564,23 @@ mod tests {
         let silence = vec![0.0_f32; 512];
         let quiet = analyze_vowel_bands(&silence, sr);
         assert!(quiet.iter().all(|&v| v < 1e-4));
+    }
+
+    #[test]
+    fn prepare_playback_pcm_adds_preroll_and_smooth_fade() {
+        let sr = 22050u32;
+        let mono = vec![1.0_f32; 4000];
+        let (padded, preroll) = prepare_playback_pcm(&mono, sr);
+        let expected_preroll = (22050.0 * 0.18_f32).round() as usize;
+        assert_eq!(preroll, expected_preroll);
+        assert!(padded[..preroll].iter().all(|&x| x == 0.0));
+        // Fade-in starts near 0 and rises monotonically
+        assert!(padded[preroll] < 0.05);
+        assert!(padded[preroll + 50] > padded[preroll]);
+        assert!((padded[preroll + 1000] - 1.0).abs() < 1e-5);
+        // Fade-out ends near 0 and tail is silent
+        let speech_end = preroll + mono.len();
+        assert!(padded[speech_end - 1] < 0.05);
+        assert!(padded[speech_end..].iter().all(|&x| x == 0.0));
     }
 }
