@@ -420,66 +420,66 @@ impl ClothSim {
         if side == -1 {
             if (coll.has_ru || coll.has_rh) && (pt - coll.rla).length_squared() < 0.34 * 0.34 {
                 if coll.has_ru {
-                    let (p2, h) = push_capsule(pt, coll.rua, coll.rla, 0.040);
+                    let (p2, h) = push_capsule(pt, coll.rua, coll.rla, 0.052);
                     pt = p2;
                     hit |= h;
                 }
                 if coll.has_rh {
-                    let (p2, h) = push_capsule(pt, coll.rla, coll.rha, 0.038);
+                    let (p2, h) = push_capsule(pt, coll.rla, coll.rha, 0.050);
                     pt = p2;
                     hit |= h;
                 }
             }
             if coll.has_lu {
-                let (p2, h) = push_capsule(pt, coll.lua, coll.lla, 0.052);
+                let (p2, h) = push_capsule(pt, coll.lua, coll.lla, 0.062);
                 pt = p2;
                 hit |= h;
             }
             if coll.has_lh {
-                let (p2, h) = push_capsule(pt, coll.lla, coll.lha, 0.050);
+                let (p2, h) = push_capsule(pt, coll.lla, coll.lha, 0.060);
                 pt = p2;
                 hit |= h;
             }
             if coll.has_lu {
-                let (p2, h) = push_sphere(pt, coll.lla, 0.054);
+                let (p2, h) = push_sphere(pt, coll.lla, 0.064);
                 pt = p2;
                 hit |= h;
             }
             if coll.has_lh {
-                let (p2, h) = push_sphere(pt, coll.lha, 0.044);
+                let (p2, h) = push_sphere(pt, coll.lha, 0.060);
                 pt = p2;
                 hit |= h;
             }
         } else {
             if (coll.has_lu || coll.has_lh) && (pt - coll.lla).length_squared() < 0.34 * 0.34 {
                 if coll.has_lu {
-                    let (p2, h) = push_capsule(pt, coll.lua, coll.lla, 0.040);
+                    let (p2, h) = push_capsule(pt, coll.lua, coll.lla, 0.052);
                     pt = p2;
                     hit |= h;
                 }
                 if coll.has_lh {
-                    let (p2, h) = push_capsule(pt, coll.lla, coll.lha, 0.038);
+                    let (p2, h) = push_capsule(pt, coll.lla, coll.lha, 0.050);
                     pt = p2;
                     hit |= h;
                 }
             }
             if coll.has_ru {
-                let (p2, h) = push_capsule(pt, coll.rua, coll.rla, 0.052);
+                let (p2, h) = push_capsule(pt, coll.rua, coll.rla, 0.062);
                 pt = p2;
                 hit |= h;
             }
             if coll.has_rh {
-                let (p2, h) = push_capsule(pt, coll.rla, coll.rha, 0.050);
+                let (p2, h) = push_capsule(pt, coll.rla, coll.rha, 0.060);
                 pt = p2;
                 hit |= h;
             }
             if coll.has_ru {
-                let (p2, h) = push_sphere(pt, coll.rla, 0.054);
+                let (p2, h) = push_sphere(pt, coll.rla, 0.064);
                 pt = p2;
                 hit |= h;
             }
             if coll.has_rh {
-                let (p2, h) = push_sphere(pt, coll.rha, 0.044);
+                let (p2, h) = push_sphere(pt, coll.rha, 0.060);
                 pt = p2;
                 hit |= h;
             }
@@ -517,9 +517,6 @@ impl ClothSim {
             pt = p2;
             hit |= h;
         }
-        let (p_arm, h_arm) = Self::resolve_arm_vertex(pt, side, coll);
-        pt = p_arm;
-        hit |= h_arm;
         if coll.check_keytar {
             let arm_k = if side == -1 { l_arm_k } else { r_arm_k };
             let p_sp = coll.kt_to_local(pt);
@@ -530,6 +527,9 @@ impl ClothSim {
                 hit = true;
             }
         }
+        let (p_arm, h_arm) = Self::resolve_arm_vertex(pt, side, coll);
+        pt = p_arm;
+        hit |= h_arm;
         (pt, hit)
     }
 
@@ -580,21 +580,6 @@ impl ClothSim {
             let mid0 = (self.pos[ia] + self.pos[ib]) * 0.5;
             let mut mid = mid0;
             let side = self.arm_side[ia];
-            if side == -1 {
-                if coll.has_lu {
-                    mid = push_capsule(mid, coll.lua, coll.lla, 0.050).0;
-                }
-                if coll.has_lh {
-                    mid = push_capsule(mid, coll.lla, coll.lha, 0.048).0;
-                }
-            } else {
-                if coll.has_ru {
-                    mid = push_capsule(mid, coll.rua, coll.rla, 0.050).0;
-                }
-                if coll.has_rh {
-                    mid = push_capsule(mid, coll.rla, coll.rha, 0.048).0;
-                }
-            }
             if coll.check_keytar {
                 let arm_k = if side == -1 { l_arm_k } else { r_arm_k };
                 let p_sp = coll.kt_to_local(mid);
@@ -602,6 +587,25 @@ impl ClothSim {
                 let (p_out2, h2) = push_obb_arm_consistent(p_out1, coll.kt_neck_c, coll.kt_neck_h, arm_k, side);
                 if h1 || h2 {
                     mid = coll.kt_to_world(p_out2);
+                }
+            }
+            if side == -1 {
+                if coll.has_lu {
+                    mid = push_capsule(mid, coll.lua, coll.lla, 0.059).0;
+                    mid = push_sphere(mid, coll.lla, 0.060).0;
+                }
+                if coll.has_lh {
+                    mid = push_capsule(mid, coll.lla, coll.lha, 0.057).0;
+                    mid = push_sphere(mid, coll.lha, 0.057).0;
+                }
+            } else {
+                if coll.has_ru {
+                    mid = push_capsule(mid, coll.rua, coll.rla, 0.059).0;
+                    mid = push_sphere(mid, coll.rla, 0.060).0;
+                }
+                if coll.has_rh {
+                    mid = push_capsule(mid, coll.rla, coll.rha, 0.057).0;
+                    mid = push_sphere(mid, coll.rha, 0.057).0;
                 }
             }
             let corr = mid - mid0;
@@ -616,7 +620,7 @@ impl ClothSim {
             }
         }
 
-        if do_tris && coll.check_keytar {
+        if do_tris {
             for ti in 0..self.all_tris.len() {
                 let [i0, i1, i2] = self.all_tris[ti];
                 let (i0, i1, i2) = (i0 as usize, i1 as usize, i2 as usize);
@@ -626,14 +630,38 @@ impl ClothSim {
                     continue;
                 }
                 let cent0 = (self.pos[i0] + self.pos[i1] + self.pos[i2]) * (1.0 / 3.0);
+                let mut cent = cent0;
                 let side = self.arm_side[i0];
-                let arm_k = if side == -1 { l_arm_k } else { r_arm_k };
-                let p_sp = coll.kt_to_local(cent0);
-                let (p_out1, h1) = push_obb_arm_consistent(p_sp, coll.kt_body_c, coll.kt_body_h, arm_k, side);
-                let (p_out2, h2) = push_obb_arm_consistent(p_out1, coll.kt_neck_c, coll.kt_neck_h, arm_k, side);
-                if h1 || h2 {
-                    let cent = coll.kt_to_world(p_out2);
-                    let corr = cent - cent0;
+                if coll.check_keytar {
+                    let arm_k = if side == -1 { l_arm_k } else { r_arm_k };
+                    let p_sp = coll.kt_to_local(cent);
+                    let (p_out1, h1) = push_obb_arm_consistent(p_sp, coll.kt_body_c, coll.kt_body_h, arm_k, side);
+                    let (p_out2, h2) = push_obb_arm_consistent(p_out1, coll.kt_neck_c, coll.kt_neck_h, arm_k, side);
+                    if h1 || h2 {
+                        cent = coll.kt_to_world(p_out2);
+                    }
+                }
+                if side == -1 {
+                    if coll.has_lu {
+                        cent = push_capsule(cent, coll.lua, coll.lla, 0.057).0;
+                        cent = push_sphere(cent, coll.lla, 0.058).0;
+                    }
+                    if coll.has_lh {
+                        cent = push_capsule(cent, coll.lla, coll.lha, 0.055).0;
+                        cent = push_sphere(cent, coll.lha, 0.055).0;
+                    }
+                } else {
+                    if coll.has_ru {
+                        cent = push_capsule(cent, coll.rua, coll.rla, 0.057).0;
+                        cent = push_sphere(cent, coll.rla, 0.058).0;
+                    }
+                    if coll.has_rh {
+                        cent = push_capsule(cent, coll.rla, coll.rha, 0.055).0;
+                        cent = push_sphere(cent, coll.rha, 0.055).0;
+                    }
+                }
+                let corr = cent - cent0;
+                if corr.length_squared() > 1e-12 {
                     let scale = (3.0 / wsum).min(1.25);
                     if w0 > 0.0 {
                         self.pos[i0] += corr * (w0 * scale);
@@ -1016,6 +1044,23 @@ impl ClothSim {
             self.pos[p] = pt_proj;
         }
         self.resolve_edge_and_tri_collisions(coll, l_arm_k, r_arm_k, true);
+        for p in 0..self.n_part {
+            if self.pin[p] >= 0.999 {
+                continue;
+            }
+            let (pt_proj, _) = match self.zone {
+                ClothZone::Sleeves => Self::resolve_sleeve_obstacles_vertex(
+                    self.pos[p],
+                    self.arm_side[p],
+                    coll,
+                    l_arm_k,
+                    r_arm_k,
+                ),
+                ClothZone::Skirt => Self::resolve_skirt_vertex(self.pos[p], coll),
+            };
+            self.pos[p] = pt_proj;
+        }
+        self.resolve_edge_and_tri_collisions(coll, l_arm_k, r_arm_k, true);
 
         // Post-collision stretch projection + final vertex obstacle projection
         for _ in 0..2 {
@@ -1043,6 +1088,23 @@ impl ClothSim {
                 }
             }
         }
+        for p in 0..self.n_part {
+            if self.pin[p] >= 0.999 {
+                continue;
+            }
+            let (pt_proj, _) = match self.zone {
+                ClothZone::Sleeves => Self::resolve_sleeve_obstacles_vertex(
+                    self.pos[p],
+                    self.arm_side[p],
+                    coll,
+                    l_arm_k,
+                    r_arm_k,
+                ),
+                ClothZone::Skirt => Self::resolve_skirt_vertex(self.pos[p], coll),
+            };
+            self.pos[p] = pt_proj;
+        }
+        self.resolve_edge_and_tri_collisions(coll, l_arm_k, r_arm_k, true);
         for p in 0..self.n_part {
             if self.pin[p] >= 0.999 {
                 continue;
@@ -1118,36 +1180,36 @@ impl ClothSim {
                     if side == -1 {
                         if (coll.has_ru || coll.has_rh) && (pt - coll.rla).length_squared() < 0.34 * 0.34 {
                             if coll.has_ru {
-                                max_arm = max_arm.max(capsule_pen(pt, coll.rua, coll.rla, 0.040));
+                                max_arm = max_arm.max(capsule_pen(pt, coll.rua, coll.rla, 0.052));
                             }
                             if coll.has_rh {
-                                max_arm = max_arm.max(capsule_pen(pt, coll.rla, coll.rha, 0.038));
+                                max_arm = max_arm.max(capsule_pen(pt, coll.rla, coll.rha, 0.050));
                             }
                         }
                         if coll.has_lu {
-                            max_arm = max_arm.max(capsule_pen(pt, coll.lua, coll.lla, 0.052));
-                            max_arm = max_arm.max((0.054 - pt.distance(coll.lla)).max(0.0));
+                            max_arm = max_arm.max(capsule_pen(pt, coll.lua, coll.lla, 0.062));
+                            max_arm = max_arm.max((0.064 - pt.distance(coll.lla)).max(0.0));
                         }
                         if coll.has_lh {
-                            max_arm = max_arm.max(capsule_pen(pt, coll.lla, coll.lha, 0.050));
-                            max_arm = max_arm.max((0.044 - pt.distance(coll.lha)).max(0.0));
+                            max_arm = max_arm.max(capsule_pen(pt, coll.lla, coll.lha, 0.060));
+                            max_arm = max_arm.max((0.060 - pt.distance(coll.lha)).max(0.0));
                         }
                     } else {
                         if (coll.has_lu || coll.has_lh) && (pt - coll.lla).length_squared() < 0.34 * 0.34 {
                             if coll.has_lu {
-                                max_arm = max_arm.max(capsule_pen(pt, coll.lua, coll.lla, 0.040));
+                                max_arm = max_arm.max(capsule_pen(pt, coll.lua, coll.lla, 0.052));
                             }
                             if coll.has_lh {
-                                max_arm = max_arm.max(capsule_pen(pt, coll.lla, coll.lha, 0.038));
+                                max_arm = max_arm.max(capsule_pen(pt, coll.lla, coll.lha, 0.050));
                             }
                         }
                         if coll.has_ru {
-                            max_arm = max_arm.max(capsule_pen(pt, coll.rua, coll.rla, 0.052));
-                            max_arm = max_arm.max((0.054 - pt.distance(coll.rla)).max(0.0));
+                            max_arm = max_arm.max(capsule_pen(pt, coll.rua, coll.rla, 0.062));
+                            max_arm = max_arm.max((0.064 - pt.distance(coll.rla)).max(0.0));
                         }
                         if coll.has_rh {
-                            max_arm = max_arm.max(capsule_pen(pt, coll.rla, coll.rha, 0.050));
-                            max_arm = max_arm.max((0.044 - pt.distance(coll.rha)).max(0.0));
+                            max_arm = max_arm.max(capsule_pen(pt, coll.rla, coll.rha, 0.060));
+                            max_arm = max_arm.max((0.060 - pt.distance(coll.rha)).max(0.0));
                         }
                     }
                     if coll.has_torso {

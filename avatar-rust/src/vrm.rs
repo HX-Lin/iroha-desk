@@ -1295,7 +1295,7 @@ impl VrmAvatar {
                 let mut sh_sp = kt_inv.transform_point3(sh_skel);
                 let el_sp = kt_inv.transform_point3(el_skel);
 
-                let (hit_el, pos_el, _) = self.push_point_out_of_obstacles(el_sp, sh_sp, arm_u_len, side, 0.036);
+                let (hit_el, pos_el, _) = self.push_point_out_of_obstacles(el_sp, sh_sp, arm_u_len, side, 0.054);
                 if hit_el {
                     self.aim_bone_toward(&u_key, sh_skel, el_skel, kt_xform.transform_point3(pos_el), 0.95);
                     self.update_global_poses();
@@ -1307,10 +1307,10 @@ impl VrmAvatar {
 
                 let tip_dir = (ha_skel - el_skel).normalize_or_zero();
                 let samples = [
-                    (0.45_f32, el_skel.lerp(ha_skel, 0.45), 0.038_f32, arm_u_len + 0.45 * arm_l_len, true, false),
-                    (0.78_f32, el_skel.lerp(ha_skel, 0.78), 0.036_f32, arm_u_len + 0.78 * arm_l_len, false, false),
-                    (1.00_f32, ha_skel, 0.036_f32, max_reach, false, false),
-                    (1.00_f32, ha_skel + tip_dir * 0.070, 0.030_f32, max_reach + 0.070, false, true),
+                    (0.45_f32, el_skel.lerp(ha_skel, 0.45), 0.056_f32, arm_u_len + 0.45 * arm_l_len, true, false),
+                    (0.78_f32, el_skel.lerp(ha_skel, 0.78), 0.054_f32, arm_u_len + 0.78 * arm_l_len, false, false),
+                    (1.00_f32, ha_skel, 0.052_f32, max_reach, false, false),
+                    (1.00_f32, ha_skel + tip_dir * 0.070, 0.040_f32, max_reach + 0.070, false, true),
                 ];
 
                 let mut best_pen = 0.0_f32;
@@ -1374,11 +1374,11 @@ impl VrmAvatar {
             let l_len = (ha - el).length();
             let tip = ha + (ha - el).normalize_or_zero() * 0.070;
             for (pt, r, reach) in [
-                (el, 0.036, u_len),
-                (el.lerp(ha, 0.45), 0.038, u_len + 0.45 * l_len),
-                (el.lerp(ha, 0.78), 0.036, u_len + 0.78 * l_len),
-                (ha, 0.036, u_len + l_len),
-                (tip, 0.030, u_len + l_len + 0.070),
+                (el, 0.054, u_len),
+                (el.lerp(ha, 0.45), 0.056, u_len + 0.45 * l_len),
+                (el.lerp(ha, 0.78), 0.054, u_len + 0.78 * l_len),
+                (ha, 0.052, u_len + l_len),
+                (tip, 0.040, u_len + l_len + 0.070),
             ] {
                 let (hit, _, pen) = self.push_point_out_of_obstacles(kt_inv.transform_point3(pt), sh_sp, reach, side, r);
                 if hit {
