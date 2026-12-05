@@ -154,9 +154,19 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     pass
 
         async def _autonomous_idle_loop() -> None:
-            idle_intents = ["nod", "thinking", "wave", "stroll", "turn", "happy", "squat"]
-            idle_weights = [0.25, 0.20, 0.15, 0.15, 0.10, 0.10, 0.05]
+            idle_intents = [
+                "dance_groove",
+                "dance_salsa",
+                "dance_music",
+                "clap_sway",
+                "dance_swing",
+                "twirl",
+                "stretch_wave",
+                "happy",
+            ]
+            idle_weights = [0.20, 0.16, 0.18, 0.14, 0.10, 0.10, 0.06, 0.06]
             first_tick = True
+            last_idle_intent = ""
             while not stop_idle.is_set():
                 interval = 6.0 if first_tick else (8.0 if autonomous_mode == "active" else 14.0)
                 first_tick = False
@@ -174,8 +184,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 ):
                     continue
                 try:
-                    intent = random.choices(idle_intents, weights=idle_weights, k=1)[0]
-                    m_payload = await motion.generate(intent, n_frames=64)
+                    pairs = [(i, w) for i, w in zip(idle_intents, idle_weights) if i != last_idle_intent]
+                    intent = random.choices([i for i, _ in pairs], weights=[w for _, w in pairs], k=1)[0]
+                    last_idle_intent = intent
+                    m_payload = await motion.generate(intent, n_frames=80)
                     if m_payload is not None:
                         print(f"[iroha-daemon] idle_auto -> {intent} ({len(m_payload['frames'])}f)", flush=True)
                         await hub.broadcast({"source": "idle_auto", **m_payload})

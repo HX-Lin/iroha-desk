@@ -18,7 +18,7 @@ SYSTEM_PROMPT_JA_SUB_ZH = """あなたはデスクトップキャラクター「
 出力例: {"spoken_ja": "テスト全部通ったよ！お疲れさま！", "display_zh": "测试全部通过啦，辛苦了！", "emotion": "happy", "motion": "happy"}"""
 
 VALID_EMOTIONS = {"neutral", "happy", "alert", "thinking"}
-VALID_MOTIONS = {"idle", "wave", "nod", "happy", "thinking", "alert", "stroll", "squat"}
+VALID_MOTIONS = {"idle", "wave", "nod", "happy", "thinking", "alert", "stroll", "squat", "dance_groove", "dance_music", "clap_sway"}
 
 
 @dataclass(slots=True)
@@ -32,6 +32,10 @@ class RewriteResult:
 
 def infer_motion(text: str, emotion: str = "neutral") -> str:
     lowered = text.lower()
+    if any(k in lowered for k in ("跳舞", "dance", "音乐", "唱歌", "吉他", "guitar")):
+        return "dance_music" if any(k in lowered for k in ("音乐", "唱歌", "吉他", "guitar")) else "dance_groove"
+    if any(k in lowered for k in ("鼓掌", "拍手", "clap", "太棒了")):
+        return "clap_sway"
     if any(k in lowered for k in ("你好", "早上好", "晚上好", "hello", "hi ", "hey", "おはよう", "こんにちは", "こんばんは", "再见", "bye")):
         return "wave"
     if any(k in lowered for k in ("蹲", "squat", "しゃが")):

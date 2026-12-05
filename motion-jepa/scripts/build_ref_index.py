@@ -53,8 +53,18 @@ def main() -> None:
         data_dir / "text_embeddings.pt", map_location="cpu", weights_only=True
     )
     manifest = json.loads((data_dir / "manifest_train.json").read_text(encoding="utf-8"))
-    # Prioritize golden_* and beat2_female clips first
-    manifest.sort(key=lambda e: (0 if str(e.get("tag", "")).startswith("golden_") else (1 if e.get("source") == "beat2_female" else 2)))
+    lively_kws = ("dance", "dancing", "salsa", "waltz", "twirl", "guitar", "clap", "music", "bounce", "cheer")
+
+    def _priority(e: dict) -> int:
+        tag = str(e.get("tag", ""))
+        cap_low = " ".join(e.get("captions", [])).lower()
+        if tag.startswith("golden_") or any(k in cap_low for k in lively_kws):
+            return 0
+        if e.get("source") == "beat2_female":
+            return 1
+        return 2
+
+    manifest.sort(key=_priority)
 
     max_refs = 2500
     n_chunks = 5

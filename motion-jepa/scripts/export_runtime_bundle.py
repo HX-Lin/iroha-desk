@@ -25,6 +25,13 @@ RUNTIME_INTENTS: tuple[tuple[str, str, list[float]], ...] = (
     ("thinking", "a woman nods calmly and thoughtfully while standing", [0.0, 0.0, 0.0]),
     ("alert", "a woman stands calmly looking around gracefully", [0.0, 0.0, 0.0]),
     ("nod", "a woman stands gracefully gesturing warmly while speaking", [0.0, 0.0, 0.0]),
+    ("dance_groove", "a person doing hand gestures, also dancing.", [0.0, 0.0, 0.0]),
+    ("dance_salsa", "someone is doing the salsa dance steps repetitively.", [0.0, 0.0, 0.0]),
+    ("dance_swing", "a person dancing around while swinging both arms.", [0.0, 0.0, 0.0]),
+    ("dance_music", "a person dancing to old school music", [0.0, 0.0, 0.0]),
+    ("clap_sway", "a person claps their hands in front of them.", [0.0, 0.0, 0.0]),
+    ("twirl", "a person dances in a waltz.", [0.0, 0.0, 0.0]),
+    ("stretch_wave", "a person stretches their arms to the side and waves them back and forth", [0.0, 0.0, 0.0]),
 )
 
 
