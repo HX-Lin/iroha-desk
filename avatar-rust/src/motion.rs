@@ -45,6 +45,7 @@ impl MotionFrame {
 
 #[derive(Clone, Debug, Deserialize, Default)]
 pub struct MotionClip {
+    #[allow(dead_code)]
     #[serde(default)]
     pub intent: String,
     #[serde(default = "default_fps")]

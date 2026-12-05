@@ -145,7 +145,12 @@ pub fn run_desktop(cfg: DesktopConfig) -> Result<()> {
 
         let target_fps: u32 = if state == AvatarState::Sleep {
             2
-        } else if state == AvatarState::Speaking || motion_player.is_active() || is_dragging || wants_keyboard_prev {
+        } else if state == AvatarState::Speaking
+            || motion_player.is_active()
+            || is_dragging
+            || wants_keyboard_prev
+            || ui.is_subtitle_scrolling()
+        {
             60
         } else if state == AvatarState::Docked {
             8

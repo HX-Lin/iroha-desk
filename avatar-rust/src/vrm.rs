@@ -1544,6 +1544,7 @@ impl VrmAvatar {
         self.keytar_mode = mode;
     }
 
+    #[allow(dead_code)]
     pub fn clear_morph_weights(&mut self) {
         for mw in &mut self.morph_weights {
             mw.fill(0.0);
