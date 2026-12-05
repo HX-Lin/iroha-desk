@@ -1,5 +1,7 @@
 extends Node3D
 
+const ClothXPBDScript := preload("res://scripts/ClothXPBD.gd")
+
 enum AvatarState { FULL, DOCKED, SPEAKING, SLEEP }
 
 @export var ws_url: String = "ws://127.0.0.1:9090/ws"
@@ -54,6 +56,12 @@ var _bone_global_rest_basis: Dictionary = {}
 var _rest_foot_y: float = 0.129
 var _rest_toe_y: float = 0.04
 var _has_keytar_prop: bool = false
+var _cloth_xpbd = null
+var _keytar_mesh: MeshInstance3D = null
+var _keytar_attach: BoneAttachment3D = null
+var _keytar_mode: String = "front"
+var _keytar_snug_z: float = 0.0
+var _keytar_shield_colliders: Array[VRMCollider] = []
 
 var _motion_frames: Array = []
 var _motion_bone_names: Array = []
@@ -364,7 +372,10 @@ func _configure_transparent_window() -> void:
 func _load_avatar_or_placeholder() -> void:
 	var vrm_path := OS.get_environment("IROHA_VRM_PATH").strip_edges()
 	if vrm_path.is_empty():
-		vrm_path = _find_first_vrm("res://assets/models")
+		if ResourceLoader.exists("res://assets/models/iroha_softcloth.vrm"):
+			vrm_path = "res://assets/models/iroha_softcloth.vrm"
+		else:
+			vrm_path = _find_first_vrm("res://assets/models")
 
 	if not vrm_path.is_empty() and ResourceLoader.exists(vrm_path):
 		var packed := ResourceLoader.load(vrm_path)
@@ -377,8 +388,11 @@ func _load_avatar_or_placeholder() -> void:
 			_index_blend_shapes(inst)
 			_init_skeleton_pose(inst)
 			_patch_vrm_spring_colliders(inst)
+			set_keytar_mode(_keytar_mode)
 			_apply_natural_pose(0.0, false)
 			_resolve_arm_keytar_collisions()
+			if _cloth_xpbd != null:
+				_cloth_xpbd.reset_and_settle(_keytar_mode, 18, _keytar_snug_z)
 			print("[IrohaDesk] Loaded VRM model: ", vrm_path)
 			print("[IrohaDesk] Mapped blend shapes: ", _blend_targets.keys())
 			return
@@ -435,14 +449,16 @@ func _patch_vrm_spring_colliders(root: Node) -> void:
 	groups.append(leg_shield)
 
 	var keytar_shield: VRMColliderGroup = null
-	if _has_keytar_prop:
+	_keytar_shield_colliders.clear()
+	if _has_keytar_prop or _keytar_mesh != null:
 		keytar_shield = VRMColliderGroup.new()
-		keytar_shield.colliders = [
-			_make_vrm_collider("Spine", Vector3(-0.50, 0.14, -0.25), 0.058),
-			_make_vrm_collider("Spine", Vector3(-0.24, 0.06, -0.23), 0.092),
-			_make_vrm_collider("Spine", Vector3(0.02, -0.01, -0.23), 0.115),
-			_make_vrm_collider("Spine", Vector3(0.25, -0.06, -0.24), 0.105),
+		_keytar_shield_colliders = [
+			_make_vrm_collider("Spine", Vector3(-0.50, 0.14, -0.25 + _keytar_snug_z), 0.058),
+			_make_vrm_collider("Spine", Vector3(-0.24, 0.06, -0.23 + _keytar_snug_z), 0.092),
+			_make_vrm_collider("Spine", Vector3(0.02, -0.01, -0.23 + _keytar_snug_z), 0.115),
+			_make_vrm_collider("Spine", Vector3(0.25, -0.06, -0.24 + _keytar_snug_z), 0.105),
 		]
+		keytar_shield.colliders = _keytar_shield_colliders
 		groups.append(keytar_shield)
 
 	for sb in ctrl.spring_bones:
@@ -653,6 +669,8 @@ func _handle_ws_message(raw: String) -> void:
 			_start_speaking(audio_path, emotion, duration_hint, display_text)
 		"listening":
 			_set_recording_ui(bool(msg.get("active", false)))
+		"keytar_mode":
+			set_keytar_mode(str(msg.get("mode", "front")))
 		"motion":
 			if state != AvatarState.SLEEP:
 				_start_motion_clip(msg)
@@ -723,7 +741,12 @@ func _init_skeleton_pose(root: Node) -> void:
 	_bone_rest_rot.clear()
 	_bone_global_rest_basis.clear()
 	_has_keytar_prop = false
+	_cloth_xpbd = null
+	_keytar_mesh = null
+	_keytar_attach = null
+	_keytar_snug_z = 0.0
 
+	var sleeve_mesh_inst: MeshInstance3D = null
 	var stack: Array[Node] = [root]
 	while not stack.is_empty():
 		var n: Node = stack.pop_back()
@@ -732,7 +755,10 @@ func _init_skeleton_pose(root: Node) -> void:
 		elif n is MeshInstance3D:
 			var mi := n as MeshInstance3D
 			var nm := mi.name.to_lower()
-			if mi.visible and (nm.contains("tripo") or nm.contains("guitar") or nm.contains("keytar")):
+			if nm.contains("irohawidesleeves"):
+				sleeve_mesh_inst = mi
+			elif mi.visible and (nm.contains("tripo") or nm.contains("guitar") or nm.contains("keytar")):
+				_keytar_mesh = mi
 				_has_keytar_prop = true
 		for child in n.get_children():
 			stack.append(child)
@@ -781,6 +807,59 @@ func _init_skeleton_pose(root: Node) -> void:
 			_skeleton.get_bone_global_rest(_bone_idx["LeftToes"]).origin.y,
 			_skeleton.get_bone_global_rest(_bone_idx["RightToes"]).origin.y
 		)
+
+	if sleeve_mesh_inst != null:
+		var xpbd = ClothXPBDScript.new()
+		if xpbd.setup(_skeleton, sleeve_mesh_inst, _bone_idx, _bone_global_rest_basis):
+			_cloth_xpbd = xpbd
+			print("[IrohaDesk] Initialized ClothXPBD for IrohaWideSleeves")
+
+	if _keytar_mesh != null and _keytar_mesh.skin == null and _bone_idx.has("Spine"):
+		_keytar_snug_z = 0.032
+		_keytar_attach = BoneAttachment3D.new()
+		_keytar_attach.bone_name = _skeleton.get_bone_name(_bone_idx["Spine"])
+		_skeleton.add_child(_keytar_attach)
+		if _keytar_mesh.get_parent() != null:
+			_keytar_mesh.get_parent().remove_child(_keytar_mesh)
+		_keytar_attach.add_child(_keytar_mesh)
+		_keytar_mesh.transform = Transform3D.IDENTITY
+
+
+func set_keytar_mode(mode: String) -> void:
+	var m := mode.to_lower().strip_edges()
+	if m != "front" and m != "back" and m != "hidden":
+		m = "front"
+	_keytar_mode = m
+	_has_keytar_prop = (m == "front")
+	if _keytar_mesh != null:
+		match m:
+			"front":
+				_keytar_mesh.visible = true
+				_keytar_mesh.transform = Transform3D.IDENTITY
+			"back":
+				_keytar_mesh.visible = true
+				_keytar_mesh.transform = Transform3D(Basis(Vector3.UP, PI), Vector3(0.0, -0.06, 0.06))
+			"hidden":
+				_keytar_mesh.visible = false
+	var front_defs := [
+		[Vector3(-0.50, 0.14, -0.25 + _keytar_snug_z), 0.058],
+		[Vector3(-0.24, 0.06, -0.23 + _keytar_snug_z), 0.092],
+		[Vector3(0.02, -0.01, -0.23 + _keytar_snug_z), 0.115],
+		[Vector3(0.25, -0.06, -0.24 + _keytar_snug_z), 0.105],
+	]
+	for i in range(mini(_keytar_shield_colliders.size(), front_defs.size())):
+		var c := _keytar_shield_colliders[i]
+		var p: Vector3 = front_defs[i][0]
+		var r: float = front_defs[i][1]
+		if m == "front":
+			c.offset = p
+			c.radius = r
+		elif m == "back":
+			c.offset = Vector3(-p.x, p.y + 0.05, -p.z - 0.02)
+			c.radius = r
+		else:
+			c.offset = Vector3(0.0, -5.0, 0.0)
+			c.radius = 0.001
 
 
 func _ground_feet_to_floor(weight: float = 1.0) -> void:
@@ -928,7 +1007,7 @@ func _push_point_out_of_obstacles(p_sp: Vector3, sh_sp: Vector3, max_reach: floa
 	if _has_keytar_prop:
 		var res_body := _push_point_out_of_keytar_obb(
 			cur_sp, sh_sp, max_reach, side, radius,
-			Vector3(0.053, -0.020, -0.236), Vector3(0.305, 0.128, 0.098), false
+			Vector3(0.053, -0.020, -0.236 + _keytar_snug_z), Vector3(0.305, 0.128, 0.098), false
 		)
 		if res_body["hit"]:
 			hit = true
@@ -937,7 +1016,7 @@ func _push_point_out_of_obstacles(p_sp: Vector3, sh_sp: Vector3, max_reach: floa
 
 		var res_neck := _push_point_out_of_keytar_obb(
 			cur_sp, sh_sp, max_reach, side, radius,
-			Vector3(-0.469, 0.025, -0.240), Vector3(0.205, 0.085, 0.044), true
+			Vector3(-0.469, 0.025, -0.240 + _keytar_snug_z), Vector3(0.205, 0.085, 0.044), true
 		)
 		if res_neck["hit"]:
 			hit = true
@@ -1326,6 +1405,8 @@ func _update_idle_animation(delta: float) -> void:
 		_apply_natural_pose(_breath_time, state == AvatarState.SPEAKING)
 		_update_motion_clip(delta)
 		_resolve_arm_keytar_collisions()
+		if _cloth_xpbd != null:
+			_cloth_xpbd.step(delta, _keytar_mode, _keytar_snug_z)
 	else:
 		avatar_pivot.position.y = sin(_breath_time * 1.8) * 0.012
 
@@ -1635,6 +1716,11 @@ func _input(event: InputEvent) -> void:
 					_apply_state(AvatarState.FULL)
 				elif state == AvatarState.FULL and workspace_busy:
 					_apply_state(AvatarState.DOCKED)
+	elif event is InputEventKey and event.pressed and not event.echo and event.keycode == KEY_G:
+		if _chat_input == null or not _chat_input.has_focus():
+			var next_mode := "back" if _keytar_mode == "front" else ("hidden" if _keytar_mode == "back" else "front")
+			set_keytar_mode(next_mode)
+			print("[IrohaDesk] Keytar mode -> ", _keytar_mode)
 	elif event is InputEventMouseMotion and _drag_pressing and not _drag_started:
 		if (state == AvatarState.FULL or state == AvatarState.SPEAKING) and event.position.distance_to(_drag_press_pos) > 6.0:
 			_drag_started = true

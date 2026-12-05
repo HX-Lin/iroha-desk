@@ -1,5 +1,6 @@
 extends SceneTree
 
+const ClothXPBDScript := preload("res://scripts/ClothXPBD.gd")
 const CELL_W := 240
 const CELL_H := 320
 const ORDER := ["walk", "wave", "turn", "squat"]
@@ -19,6 +20,12 @@ var _blend_targets: Dictionary = {}
 var _rest_foot_y: float = 0.129
 var _rest_toe_y: float = 0.04
 var _has_keytar_prop: bool = false
+var _cloth_xpbd = null
+var _keytar_mesh: MeshInstance3D = null
+var _keytar_attach: BoneAttachment3D = null
+var _keytar_mode: String = "front"
+var _keytar_snug_z: float = 0.0
+var _keytar_shield_colliders: Array[VRMCollider] = []
 var _max_pen_before: float = 0.0
 var _max_pen_after: float = 0.0
 
@@ -95,7 +102,14 @@ func _initialize() -> void:
 	cam.current = true
 	root.add_child(cam)
 
-	var packed := ResourceLoader.load("res://assets/models/iroha.vrm") as PackedScene
+	var km_env := OS.get_environment("JEPA_KEYTAR_MODE").strip_edges().to_lower()
+	if km_env == "back" or km_env == "hidden" or km_env == "front":
+		_keytar_mode = km_env
+
+	var vrm_path := "res://assets/models/iroha_softcloth.vrm"
+	if not ResourceLoader.exists(vrm_path):
+		vrm_path = "res://assets/models/iroha.vrm"
+	var packed := ResourceLoader.load(vrm_path) as PackedScene
 	_vrm_root = packed.instantiate() as Node3D
 	_vrm_root.rotation_degrees.y = 180.0
 	root.add_child(_vrm_root)
@@ -104,6 +118,7 @@ func _initialize() -> void:
 
 
 func _init_skeleton_and_face(root_node: Node) -> void:
+	var sleeve_mesh_inst: MeshInstance3D = null
 	var stack: Array[Node] = [root_node]
 	while not stack.is_empty():
 		var n: Node = stack.pop_back()
@@ -112,7 +127,10 @@ func _init_skeleton_and_face(root_node: Node) -> void:
 		elif n is MeshInstance3D and n.mesh != null:
 			var mi := n as MeshInstance3D
 			var nm := mi.name.to_lower()
-			if mi.visible and (nm.contains("tripo") or nm.contains("guitar") or nm.contains("keytar")):
+			if nm.contains("irohawidesleeves"):
+				sleeve_mesh_inst = mi
+			elif mi.visible and (nm.contains("tripo") or nm.contains("guitar") or nm.contains("keytar")):
+				_keytar_mesh = mi
 				_has_keytar_prop = true
 			for idx in range(mi.get_blend_shape_count()):
 				var bname := str(mi.mesh.get_blend_shape_name(idx))
@@ -137,7 +155,58 @@ func _init_skeleton_and_face(root_node: Node) -> void:
 		var lt_r := _skeleton.get_bone_global_rest(_bone_idx["LeftToes"]).origin.y
 		var rt_r := _skeleton.get_bone_global_rest(_bone_idx["RightToes"]).origin.y
 		_rest_toe_y = minf(lt_r, rt_r)
+	if sleeve_mesh_inst != null:
+		var xpbd = ClothXPBDScript.new()
+		if xpbd.setup(_skeleton, sleeve_mesh_inst, _bone_idx, _bone_global_rest_basis):
+			_cloth_xpbd = xpbd
+	if _keytar_mesh != null and _keytar_mesh.skin == null and _bone_idx.has("Spine"):
+		_keytar_snug_z = 0.032
+		_keytar_attach = BoneAttachment3D.new()
+		_keytar_attach.bone_name = _skeleton.get_bone_name(_bone_idx["Spine"])
+		_skeleton.add_child(_keytar_attach)
+		if _keytar_mesh.get_parent() != null:
+			_keytar_mesh.get_parent().remove_child(_keytar_mesh)
+		_keytar_attach.add_child(_keytar_mesh)
+		_keytar_mesh.transform = Transform3D.IDENTITY
 	_patch_vrm_spring_colliders(root_node)
+	_set_keytar_mode(_keytar_mode)
+
+
+func _set_keytar_mode(mode: String) -> void:
+	var m := mode.to_lower().strip_edges()
+	if m != "front" and m != "back" and m != "hidden":
+		m = "front"
+	_keytar_mode = m
+	_has_keytar_prop = (m == "front")
+	if _keytar_mesh != null:
+		match m:
+			"front":
+				_keytar_mesh.visible = true
+				_keytar_mesh.transform = Transform3D.IDENTITY
+			"back":
+				_keytar_mesh.visible = true
+				_keytar_mesh.transform = Transform3D(Basis(Vector3.UP, PI), Vector3(0.0, -0.06, 0.06))
+			"hidden":
+				_keytar_mesh.visible = false
+	var front_defs := [
+		[Vector3(-0.50, 0.14, -0.25 + _keytar_snug_z), 0.058],
+		[Vector3(-0.24, 0.06, -0.23 + _keytar_snug_z), 0.092],
+		[Vector3(0.02, -0.01, -0.23 + _keytar_snug_z), 0.115],
+		[Vector3(0.25, -0.06, -0.24 + _keytar_snug_z), 0.105],
+	]
+	for i in range(mini(_keytar_shield_colliders.size(), front_defs.size())):
+		var c := _keytar_shield_colliders[i]
+		var p: Vector3 = front_defs[i][0]
+		var r: float = front_defs[i][1]
+		if m == "front":
+			c.offset = p
+			c.radius = r
+		elif m == "back":
+			c.offset = Vector3(-p.x, p.y + 0.05, -p.z - 0.02)
+			c.radius = r
+		else:
+			c.offset = Vector3(0.0, -5.0, 0.0)
+			c.radius = 0.001
 
 
 func _make_vrm_collider(bone_name: String, offset: Vector3, radius: float, is_capsule: bool = false, tail: Vector3 = Vector3.ZERO) -> VRMCollider:
@@ -181,14 +250,16 @@ func _patch_vrm_spring_colliders(root_node: Node) -> void:
 	groups.append(torso_shield)
 	groups.append(leg_shield)
 	var keytar_shield: VRMColliderGroup = null
-	if _has_keytar_prop:
+	_keytar_shield_colliders.clear()
+	if _has_keytar_prop or _keytar_mesh != null:
 		keytar_shield = VRMColliderGroup.new()
-		keytar_shield.colliders = [
-			_make_vrm_collider("Spine", Vector3(-0.50, 0.14, -0.25), 0.058),
-			_make_vrm_collider("Spine", Vector3(-0.24, 0.06, -0.23), 0.092),
-			_make_vrm_collider("Spine", Vector3(0.02, -0.01, -0.23), 0.115),
-			_make_vrm_collider("Spine", Vector3(0.25, -0.06, -0.24), 0.105),
+		_keytar_shield_colliders = [
+			_make_vrm_collider("Spine", Vector3(-0.50, 0.14, -0.25 + _keytar_snug_z), 0.058),
+			_make_vrm_collider("Spine", Vector3(-0.24, 0.06, -0.23 + _keytar_snug_z), 0.092),
+			_make_vrm_collider("Spine", Vector3(0.02, -0.01, -0.23 + _keytar_snug_z), 0.115),
+			_make_vrm_collider("Spine", Vector3(0.25, -0.06, -0.24 + _keytar_snug_z), 0.105),
 		]
+		keytar_shield.colliders = _keytar_shield_colliders
 		groups.append(keytar_shield)
 	for sb in ctrl.spring_bones:
 		var cg_list: Array[VRMColliderGroup] = sb.collider_groups.duplicate()
@@ -359,7 +430,7 @@ func _push_point_out_of_obstacles(p_sp: Vector3, sh_sp: Vector3, max_reach: floa
 	if _has_keytar_prop:
 		var res_body := _push_point_out_of_keytar_obb(
 			cur_sp, sh_sp, max_reach, side, radius,
-			Vector3(0.053, -0.020, -0.236), Vector3(0.305, 0.128, 0.098), false
+			Vector3(0.053, -0.020, -0.236 + _keytar_snug_z), Vector3(0.305, 0.128, 0.098), false
 		)
 		if res_body["hit"]:
 			hit = true
@@ -368,7 +439,7 @@ func _push_point_out_of_obstacles(p_sp: Vector3, sh_sp: Vector3, max_reach: floa
 
 		var res_neck := _push_point_out_of_keytar_obb(
 			cur_sp, sh_sp, max_reach, side, radius,
-			Vector3(-0.469, 0.025, -0.240), Vector3(0.205, 0.085, 0.044), true
+			Vector3(-0.469, 0.025, -0.240 + _keytar_snug_z), Vector3(0.205, 0.085, 0.044), true
 		)
 		if res_neck["hit"]:
 			hit = true
@@ -554,6 +625,8 @@ func _apply_keyframe(intent_name: String, kf: Dictionary) -> void:
 	var pen_after := _resolve_arm_keytar_collisions()
 	_max_pen_before = maxf(_max_pen_before, pen_before)
 	_max_pen_after = maxf(_max_pen_after, pen_after)
+	if _cloth_xpbd != null:
+		_cloth_xpbd.reset_and_settle(_keytar_mode, 24, _keytar_snug_z)
 	_ground_feet_to_floor()
 
 

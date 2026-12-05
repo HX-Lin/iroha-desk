@@ -309,3 +309,18 @@ async def test_compact_motion_payload_under_64k() -> None:
     raw_bytes = len(json.dumps(out, separators=(",", ":")))
     assert raw_bytes < 50_000
     await eng.unload()
+
+
+def test_keytar_mode_endpoint(tmp_path: Path) -> None:
+    settings = Settings(
+        llama_base_url="http://127.0.0.1:65531",
+        audio_tmp_dir=tmp_path / "audio",
+    )
+    app = create_app(settings)
+    with TestClient(app) as client:
+        for mode in ("front", "back", "hidden"):
+            res = client.post("/keytar", json={"mode": mode})
+            assert res.status_code == 200
+            assert res.json()["mode"] == mode
+        bad = client.post("/keytar", json={"mode": "invalid"})
+        assert bad.status_code == 422

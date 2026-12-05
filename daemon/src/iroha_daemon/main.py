@@ -68,6 +68,10 @@ class MotionPlayRequest(BaseModel):
     frames: int = 64
 
 
+class KeytarRequest(BaseModel):
+    mode: Literal["front", "back", "hidden"]
+
+
 class WebSocketHub:
     def __init__(self) -> None:
         self._clients: set[WebSocket] = set()
@@ -556,6 +560,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         current_avatar_state = req.state
         await hub.broadcast({"type": "set_state", "state": req.state})
         return {"status": "ok", "state": req.state, "ws_clients": hub.client_count}
+
+    @app.post("/keytar")
+    async def set_keytar_mode(req: KeytarRequest) -> dict:
+        await hub.broadcast({"type": "keytar_mode", "mode": req.mode})
+        return {"status": "ok", "mode": req.mode, "ws_clients": hub.client_count}
 
     @app.post("/workspace")
     async def set_workspace(req: WorkspaceRequest) -> dict:
