@@ -149,6 +149,66 @@ func _init_skeleton_and_face(root_node: Node) -> void:
 		var lt_r := _skeleton.get_bone_global_rest(_bone_idx["LeftToes"]).origin.y
 		var rt_r := _skeleton.get_bone_global_rest(_bone_idx["RightToes"]).origin.y
 		_rest_toe_y = minf(lt_r, rt_r)
+	_patch_vrm_spring_colliders(root_node)
+
+
+func _make_vrm_collider(bone_name: String, offset: Vector3, radius: float, is_capsule: bool = false, tail: Vector3 = Vector3.ZERO) -> VRMCollider:
+	var c := VRMCollider.new()
+	c.bone = bone_name
+	c.offset = offset
+	c.radius = radius
+	c.is_capsule = is_capsule
+	c.tail = tail
+	return c
+
+
+func _patch_vrm_spring_colliders(root_node: Node) -> void:
+	var ctrl: VRMSpringBoneController = null
+	var stack: Array[Node] = [root_node]
+	while not stack.is_empty():
+		var n: Node = stack.pop_back()
+		if n is VRMSpringBoneController:
+			ctrl = n as VRMSpringBoneController
+			break
+		for c in n.get_children():
+			stack.append(c)
+	if ctrl == null:
+		return
+	var torso_shield := VRMColliderGroup.new()
+	torso_shield.colliders = [
+		_make_vrm_collider("Hips", Vector3(0.0, 0.02, 0.0), 0.145),
+		_make_vrm_collider("Spine", Vector3(0.0, 0.05, 0.0), 0.140),
+		_make_vrm_collider("Spine", Vector3(0.0, 0.03, -0.10), 0.135),
+		_make_vrm_collider("Chest", Vector3(0.0, 0.04, 0.0), 0.145),
+		_make_vrm_collider("Chest", Vector3(0.0, 0.01, -0.11), 0.140),
+		_make_vrm_collider("UpperChest", Vector3(0.0, 0.03, 0.0), 0.135),
+		_make_vrm_collider("Head", Vector3(0.0, 0.07, -0.01), 0.135),
+	]
+	var leg_shield := VRMColliderGroup.new()
+	leg_shield.colliders = [
+		_make_vrm_collider("LeftUpperLeg", Vector3(0.0, -0.04, 0.0), 0.085, true, Vector3(0.0, -0.34, 0.0)),
+		_make_vrm_collider("RightUpperLeg", Vector3(0.0, -0.04, 0.0), 0.085, true, Vector3(0.0, -0.34, 0.0)),
+	]
+	var groups: Array[VRMColliderGroup] = ctrl.collider_groups.duplicate()
+	groups.append(torso_shield)
+	groups.append(leg_shield)
+	for sb in ctrl.spring_bones:
+		var cg_list: Array[VRMColliderGroup] = sb.collider_groups.duplicate()
+		if not cg_list.has(torso_shield):
+			cg_list.append(torso_shield)
+		var tag := (sb.comment + " " + sb.group).to_lower()
+		if tag.contains("tail") or tag.contains("upperarm") or tag.contains("sleeve") or tag.contains("skirt") or tag.contains("coat"):
+			if not cg_list.has(leg_shield):
+				cg_list.append(leg_shield)
+		if tag.contains("tail"):
+			sb.stiffness_scale = maxf(sb.stiffness_scale, 1.8)
+			sb.drag_force_scale = maxf(sb.drag_force_scale, 1.5)
+			sb.gravity_dir_default = Vector3(0.0, -0.7, 0.7).normalized()
+		elif tag.contains("upperarm") or tag.contains("sleeve"):
+			sb.stiffness_scale = maxf(sb.stiffness_scale, 1.35)
+			sb.drag_force_scale = maxf(sb.drag_force_scale, 1.35)
+		sb.collider_groups = cg_list
+	ctrl.collider_groups = groups
 
 
 func _ground_feet_to_floor() -> void:

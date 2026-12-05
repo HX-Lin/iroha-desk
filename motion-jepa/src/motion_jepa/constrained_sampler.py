@@ -9,7 +9,7 @@ import torch.nn.functional as F
 
 from .face_head import FaceHeadConfig, FacialExpressionHead
 from .model import NanoMotionJEPA, NanoMotionJEPAConfig
-from .retarget import enforce_anatomical_leg_dof, rot6d_to_matrix
+from .retarget import enforce_anatomical_leg_dof, enforce_arm_torso_clearance, rot6d_to_matrix
 
 
 class ConstrainedMotionSampler:
@@ -261,6 +261,7 @@ class ConstrainedMotionSampler:
             out[1:-1, 9] = 0.08 * hy[:-2] + 0.84 * hy[1:-1] + 0.08 * hy[2:]
 
         out = enforce_anatomical_leg_dof(out)
+        out = enforce_arm_torso_clearance(out)
 
         h_mats = rot6d_to_matrix(torch.from_numpy(out[:, 2:8])).numpy()
         dyaw = np.arctan2(h_mats[:, 0, 2], h_mats[:, 2, 2])

@@ -238,3 +238,38 @@ def test_beat2_face_mapping_and_face_head(tmp_path: Path) -> None:
     assert fc.shape == (48, 4)
     assert out_bs.shape == (48, 16)
     assert out_gz.shape == (48, 2)
+
+
+def test_arm_torso_and_cross_leg_clearance() -> None:
+    from motion_jepa.retarget import enforce_anatomical_leg_dof, enforce_arm_torso_clearance, rot6d_to_matrix
+
+    t_len = 8
+    raw = np.zeros((t_len, 272), dtype=np.float32)
+    raw[:, 9] = 0.88
+    for j in range(22):
+        raw[:, 140 + j * 6 + 0] = 1.0
+        raw[:, 140 + j * 6 + 4] = 1.0
+
+    # Force LeftUpperLeg (1) 20 deg inward across midline (Rz(-20 deg) -> thigh points -X)
+    ang_l = np.deg2rad(-20.0)
+    cl, sl = float(np.cos(ang_l)), float(np.sin(ang_l))
+    raw[:, 140 + 1 * 6 + 0] = cl
+    raw[:, 140 + 1 * 6 + 1] = -sl
+    raw[:, 140 + 1 * 6 + 3] = sl
+    raw[:, 140 + 1 * 6 + 4] = cl
+
+    # Force LeftUpperArm (16) sharply inward into chest (Rz(-100 deg))
+    ang_a = np.deg2rad(-100.0)
+    ca, sa = float(np.cos(ang_a)), float(np.sin(ang_a))
+    raw[:, 140 + 16 * 6 + 0] = ca
+    raw[:, 140 + 16 * 6 + 1] = -sa
+    raw[:, 140 + 16 * 6 + 3] = sa
+    raw[:, 140 + 16 * 6 + 4] = ca
+
+    out = enforce_arm_torso_clearance(enforce_anatomical_leg_dof(raw))
+    mats = rot6d_to_matrix(torch.from_numpy(out[:, 140:272].reshape(t_len, 22, 6))).numpy()
+
+    # Left thigh inward crossing clamped within <= 4 deg (d_x >= -sin(4 deg))
+    assert float((-mats[:, 1, 0, 1]).min()) >= -float(np.sin(np.deg2rad(4.0)))
+    # Left upper arm pushed cleanly outward from chest (u_x >= 0.15)
+    assert float(mats[:, 16, 0, 0].min()) >= 0.15

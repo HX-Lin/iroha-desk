@@ -131,22 +131,24 @@ def enforce_anatomical_leg_dof(raw_272: np.ndarray) -> np.ndarray:
         r_pure[:, 2, 2] = c
         mats[:, j_knee] = r_pure
 
-    # 2. Narrow-stance thigh abduction cap (LeftUpperLeg=1 outward=+X, RightUpperLeg=2 outward=-X)
+    # 2. Narrow-stance thigh abduction & inward cross-leg clearance
     upright = out[:, 9] > 0.74
     sin_up = float(np.sin(np.deg2rad(4.5)))
     sin_sq = float(np.sin(np.deg2rad(11.0)))
     max_sin = np.where(upright, sin_up, sin_sq).astype(np.float32)
+    min_in_x = -float(np.sin(np.deg2rad(3.5)))
 
     for j_hip, sign_out in ((1, 1.0), (2, -1.0)):
         r_h = mats[:, j_hip]
         d = -r_h[:, :, 1]  # hip -> knee unit vector in Hips frame
-        over = (d[:, 0] * sign_out) > max_sin
+        out_x = d[:, 0] * sign_out
+        over = (out_x > max_sin) | (out_x < min_in_x)
         if np.any(over):
             d_o = d[over]
-            ms = max_sin[over]
+            target_ox = np.clip(out_x[over], min_in_x, max_sin[over])
             d_t = d_o.copy()
-            d_t[:, 0] = sign_out * ms
-            yz_scale = np.sqrt(np.maximum(1.0 - ms * ms, 1e-6))[:, None]
+            d_t[:, 0] = sign_out * target_ox
+            yz_scale = np.sqrt(np.maximum(1.0 - target_ox * target_ox, 1e-6))[:, None]
             yz_norm = np.maximum(np.linalg.norm(d_o[:, 1:3], axis=-1, keepdims=True), 1e-6)
             d_t[:, 1:3] = d_o[:, 1:3] * (yz_scale / yz_norm)
             v = np.cross(d_o, d_t)
@@ -166,6 +168,52 @@ def enforce_anatomical_leg_dof(raw_272: np.ndarray) -> np.ndarray:
                 eye = np.broadcast_to(np.eye(3, dtype=np.float32), k_mat.shape)
                 r_corr = eye + k_mat + (k_mat @ k_mat) / (1.0 + cc)
                 mats[idx_v, j_hip] = r_corr @ mats[idx_v, j_hip]
+
+    out[:, 140:272] = mats[:, :, :2, :].reshape(t_len, 132)
+    return out
+
+
+def enforce_arm_torso_clearance(raw_272: np.ndarray) -> np.ndarray:
+    """Keep upper arms and wide sleeves outside torso, front keytar, and head."""
+    out = np.asarray(raw_272, dtype=np.float32).copy()
+    t_len = out.shape[0]
+    mats = rot6d_to_matrix(torch.from_numpy(out[:, 140:272].reshape(t_len, 22, 6))).numpy()
+
+    for j_arm, sign_out in ((16, 1.0), (17, -1.0)):
+        r_a = mats[:, j_arm]
+        u = sign_out * r_a[:, :, 0]  # unit shoulder -> elbow vector in Shoulder frame
+        out_x = u[:, 0] * sign_out
+        min_out_x = np.where(
+            u[:, 1] >= 0.55,
+            0.14,
+            np.where(u[:, 2] >= 0.45, -0.05, 0.16),
+        ).astype(np.float32)
+        over = out_x < min_out_x
+        if np.any(over):
+            u_o = u[over]
+            tgt_ox = min_out_x[over]
+            u_t = u_o.copy()
+            u_t[:, 0] = sign_out * tgt_ox
+            yz_scale = np.sqrt(np.maximum(1.0 - tgt_ox * tgt_ox, 1e-6))[:, None]
+            yz_norm = np.maximum(np.linalg.norm(u_o[:, 1:3], axis=-1, keepdims=True), 1e-6)
+            u_t[:, 1:3] = u_o[:, 1:3] * (yz_scale / yz_norm)
+            v = np.cross(u_o, u_t)
+            c_dot = np.sum(u_o * u_t, axis=-1)
+            valid = (1.0 + c_dot) > 1e-5
+            if np.any(valid):
+                idx_v = np.flatnonzero(over)[valid]
+                vv = v[valid]
+                cc = c_dot[valid][:, None, None]
+                k_mat = np.zeros((vv.shape[0], 3, 3), dtype=np.float32)
+                k_mat[:, 0, 1] = -vv[:, 2]
+                k_mat[:, 0, 2] = vv[:, 1]
+                k_mat[:, 1, 0] = vv[:, 2]
+                k_mat[:, 1, 2] = -vv[:, 0]
+                k_mat[:, 2, 0] = -vv[:, 1]
+                k_mat[:, 2, 1] = vv[:, 0]
+                eye = np.broadcast_to(np.eye(3, dtype=np.float32), k_mat.shape)
+                r_corr = eye + k_mat + (k_mat @ k_mat) / (1.0 + cc)
+                mats[idx_v, j_arm] = r_corr @ mats[idx_v, j_arm]
 
     out[:, 140:272] = mats[:, :, :2, :].reshape(t_len, 132)
     return out

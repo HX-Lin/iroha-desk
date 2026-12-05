@@ -162,16 +162,18 @@ def _apply_biomechanical_constraints(
 
     upright = out[:, 9] > 0.74
     max_sin = np.where(upright, float(np.sin(np.deg2rad(4.5))), float(np.sin(np.deg2rad(11.0)))).astype(np.float32)
+    min_in_x = -float(np.sin(np.deg2rad(3.5)))
     for j_hip, sign_out in ((1, 1.0), (2, -1.0)):
         r_h = mats[:, j_hip]
         d = -r_h[:, :, 1]
-        over_s = (d[:, 0] * sign_out) > max_sin
+        out_x = d[:, 0] * sign_out
+        over_s = (out_x > max_sin) | (out_x < min_in_x)
         if np.any(over_s):
             d_o = d[over_s]
-            ms = max_sin[over_s]
+            tgt_ox = np.clip(out_x[over_s], min_in_x, max_sin[over_s])
             d_t = d_o.copy()
-            d_t[:, 0] = sign_out * ms
-            yz_scale_target = np.sqrt(np.maximum(1.0 - ms * ms, 1e-6))[:, None]
+            d_t[:, 0] = sign_out * tgt_ox
+            yz_scale_target = np.sqrt(np.maximum(1.0 - tgt_ox * tgt_ox, 1e-6))[:, None]
             yz_norm = np.maximum(np.linalg.norm(d_o[:, 1:3], axis=-1, keepdims=True), 1e-6)
             d_t[:, 1:3] = d_o[:, 1:3] * (yz_scale_target / yz_norm)
             v = np.cross(d_o, d_t)
@@ -191,6 +193,38 @@ def _apply_biomechanical_constraints(
                 eye = np.broadcast_to(np.eye(3, dtype=np.float32), k_mat.shape)
                 r_corr = eye + k_mat + (k_mat @ k_mat) / (1.0 + cc)
                 mats[idx_v, j_hip] = r_corr @ mats[idx_v, j_hip]
+
+    for j_arm, sign_out in ((16, 1.0), (17, -1.0)):
+        r_a = mats[:, j_arm]
+        u = sign_out * r_a[:, :, 0]
+        out_x = u[:, 0] * sign_out
+        min_out_x = np.where(u[:, 1] >= 0.55, 0.14, np.where(u[:, 2] >= 0.45, -0.05, 0.16)).astype(np.float32)
+        over_a = out_x < min_out_x
+        if np.any(over_a):
+            u_o = u[over_a]
+            tgt_ox = min_out_x[over_a]
+            u_t = u_o.copy()
+            u_t[:, 0] = sign_out * tgt_ox
+            yz_scale_target = np.sqrt(np.maximum(1.0 - tgt_ox * tgt_ox, 1e-6))[:, None]
+            yz_norm = np.maximum(np.linalg.norm(u_o[:, 1:3], axis=-1, keepdims=True), 1e-6)
+            u_t[:, 1:3] = u_o[:, 1:3] * (yz_scale_target / yz_norm)
+            v = np.cross(u_o, u_t)
+            c_dot = np.sum(u_o * u_t, axis=-1)
+            valid = (1.0 + c_dot) > 1e-5
+            if np.any(valid):
+                idx_v = np.flatnonzero(over_a)[valid]
+                vv = v[valid]
+                cc = c_dot[valid][:, None, None]
+                k_mat = np.zeros((vv.shape[0], 3, 3), dtype=np.float32)
+                k_mat[:, 0, 1] = -vv[:, 2]
+                k_mat[:, 0, 2] = vv[:, 1]
+                k_mat[:, 1, 0] = vv[:, 2]
+                k_mat[:, 1, 2] = -vv[:, 0]
+                k_mat[:, 2, 0] = -vv[:, 1]
+                k_mat[:, 2, 1] = vv[:, 0]
+                eye = np.broadcast_to(np.eye(3, dtype=np.float32), k_mat.shape)
+                r_corr = eye + k_mat + (k_mat @ k_mat) / (1.0 + cc)
+                mats[idx_v, j_arm] = r_corr @ mats[idx_v, j_arm]
 
     out[:, 140:272] = mats[:, :, :2, :].reshape(t_len, 132)
 
