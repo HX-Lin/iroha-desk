@@ -345,17 +345,12 @@ impl ClothSim {
                         if l1 > 1e-7 && l2 > 1e-7 {
                             let d = (n1.dot(n2) / (l1 * l2)).clamp(-0.99999, 0.99999);
                             let raw_angle = d.acos();
-                            let rest_angle = if zone == ClothZone::Sleeves {
-                                raw_angle + (std::f32::consts::PI - raw_angle) * 0.25
-                            } else {
-                                raw_angle
-                            };
                             dihedral_bends.push(DihedralBend {
                                 p0: u,
                                 p1: v,
                                 p2: opp,
                                 p3: other_opp,
-                                rest_angle,
+                                rest_angle: raw_angle,
                             });
                         }
                     }
@@ -611,11 +606,12 @@ impl ClothSim {
             }
             let corr = mid - mid0;
             if corr.length_squared() > 1e-12 {
+                let scale = (2.0 / wsum).min(1.25);
                 if wa > 0.0 {
-                    self.pos[ia] += corr * ((2.0 * wa) / wsum);
+                    self.pos[ia] += corr * (wa * scale);
                 }
                 if wb > 0.0 {
-                    self.pos[ib] += corr * ((2.0 * wb) / wsum);
+                    self.pos[ib] += corr * (wb * scale);
                 }
             }
         }
@@ -638,7 +634,7 @@ impl ClothSim {
                 if h1 || h2 {
                     let cent = coll.kt_to_world(p_out2);
                     let corr = cent - cent0;
-                    let scale = 3.0 / wsum;
+                    let scale = (3.0 / wsum).min(1.25);
                     if w0 > 0.0 {
                         self.pos[i0] += corr * (w0 * scale);
                     }
@@ -654,11 +650,11 @@ impl ClothSim {
     }
 
     fn resolve_self_collision(&mut self) {
-        let cell = 0.014_f32;
+        let cell = 0.012_f32;
         let inv_cell = cell.recip();
-        let thickness = 0.008_f32;
+        let thickness = 0.0055_f32;
         let thick2 = thickness * thickness;
-        let stiff = 0.45_f32;
+        let stiff = 0.22_f32;
 
         self.buckets.fill(u32::MAX);
         for p in 0..self.n_part {
@@ -748,11 +744,11 @@ impl ClothSim {
         let dt_sub = delta.clamp(0.001, 0.033) / (n_sub as f32);
         let dt2 = dt_sub * dt_sub;
         let g_step = g_skel * dt2;
-        let damping = (-1.15_f32 * dt_sub).exp();
+        let damping = (-0.90_f32 * dt_sub).exp();
         let alpha_stretch = 1.5e-7_f32 / dt2;
         let alpha_dihedral =
-            (if self.zone == ClothZone::Sleeves { 0.08_f32 } else { 0.025_f32 }) / dt2;
-        let k_drag_n = if self.zone == ClothZone::Sleeves { 1.8_f32 } else { 1.2_f32 };
+            (if self.zone == ClothZone::Sleeves { 0.16_f32 } else { 0.025_f32 }) / dt2;
+        let k_drag_n = if self.zone == ClothZone::Sleeves { 0.90_f32 } else { 1.10_f32 };
         let friction_keep = 0.78_f32;
 
         for sub in 0..n_sub {
@@ -1009,6 +1005,49 @@ impl ClothSim {
         }
         self.resolve_edge_and_tri_collisions(coll, l_arm_k, r_arm_k, true);
 
+        // Post-collision stretch projection + final vertex obstacle projection
+        for _ in 0..2 {
+            for ei in 0..self.edges.len() {
+                let (a, b, rest_l) = self.edges[ei];
+                let (ia, ib) = (a as usize, b as usize);
+                let (wa, wb) = (self.inv_mass[ia], self.inv_mass[ib]);
+                let wsum = wa + wb;
+                if wsum < 1e-6 {
+                    continue;
+                }
+                let d = self.pos[ib] - self.pos[ia];
+                let dist = d.length();
+                if dist < 1e-6 {
+                    continue;
+                }
+                let c = dist - rest_l;
+                let dl = -c / (wsum + alpha_stretch);
+                let corr = d * (dl / dist);
+                if wa > 0.0 {
+                    self.pos[ia] -= corr * wa;
+                }
+                if wb > 0.0 {
+                    self.pos[ib] += corr * wb;
+                }
+            }
+        }
+        for p in 0..self.n_part {
+            if self.pin[p] >= 0.999 {
+                continue;
+            }
+            let (pt_proj, _) = match self.zone {
+                ClothZone::Sleeves => Self::resolve_sleeve_obstacles_vertex(
+                    self.pos[p],
+                    self.arm_side[p],
+                    coll,
+                    l_arm_k,
+                    r_arm_k,
+                ),
+                ClothZone::Skirt => Self::resolve_skirt_vertex(self.pos[p], coll),
+            };
+            self.pos[p] = pt_proj;
+        }
+
         self.prev_skin_pos.copy_from_slice(&self.skin_pos);
         self.prev_coll = *coll;
         self.compute_normals();
@@ -1021,7 +1060,7 @@ impl ClothSim {
             let (a, b, c) = (p0 as usize, p1 as usize, p2 as usize);
             let e1 = self.pos[b] - self.pos[a];
             let e2 = self.pos[c] - self.pos[a];
-            let fn_v = e2.cross(e1);
+            let fn_v = e1.cross(e2);
             self.normals[a] += fn_v;
             self.normals[b] += fn_v;
             self.normals[c] += fn_v;
@@ -1034,17 +1073,18 @@ impl ClothSim {
     /// Zero-copy direct write into a GPU-mapped or upload-ready vertex slice for surface `si`.
     pub fn write_vertex_slice(&self, si: usize, dst: &mut [Vertex]) {
         let v2p = &self.surf_v2p[si];
-        let off = if self.zone == ClothZone::Sleeves {
-            if si == 0 { 0.0010_f32 } else { -0.0010_f32 }
+        let (off, flip_norm) = if self.zone == ClothZone::Sleeves {
+            if si == 0 { (0.0012_f32, false) } else { (-0.0012_f32, true) }
         } else {
-            0.0_f32
+            (0.0_f32, false)
         };
         for (vi, &p) in v2p.iter().enumerate() {
             let pu = p as usize;
             let n = self.normals[pu];
             let pos = self.pos[pu] + n * off;
+            let out_n = if flip_norm { -n } else { n };
             dst[vi].pos = pos.to_array();
-            dst[vi].normal = n.to_array();
+            dst[vi].normal = out_n.to_array();
         }
     }
 
@@ -1261,5 +1301,32 @@ mod tests {
             sim.step(1.0 / 60.0, Vec3::ZERO, &[Mat4::IDENTITY], &coll, false, None);
         }
         assert!(sim.pos[3].y.abs() < 0.025, "dihedral did not restore flat: y={}", sim.pos[3].y);
+    }
+
+    #[test]
+    fn test_compute_normals_ccw_outward() {
+        let rest = vec![
+            Vec3::new(0.0, 0.0, 0.0),
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+        ];
+        let tris = vec![[0, 1, 2]];
+        let mut sim = ClothSim::new(
+            ClothZone::Sleeves,
+            rest,
+            vec![1.0; 3],
+            vec![1.0; 3],
+            vec![1; 3],
+            vec![[0, 0, 0, 0]; 3],
+            vec![[1.0, 0.0, 0.0, 0.0]; 3],
+            vec![],
+            tris.clone(),
+            tris,
+            vec![],
+        );
+        sim.compute_normals();
+        for n in &sim.normals {
+            assert!(n.z > 0.99, "expected +Z outward normal, got {:?}", n);
+        }
     }
 }

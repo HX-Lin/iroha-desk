@@ -779,10 +779,66 @@ impl VrmAvatar {
 
         let mut v2p_surfs: Vec<Vec<u32>> = Vec::new();
 
-        for &pid in prim_indices {
+        for (si, &pid) in prim_indices.iter().enumerate() {
             let prim = &self.primitives[pid];
+            if zone == ClothZone::Sleeves && si > 0 {
+                // Map inner lining vertices directly to nearest outer-shell particle
+                let mut v2p = Vec::with_capacity(prim.rest_pos.len());
+                for &pos_v in &prim.rest_pos {
+                    let gx = (pos_v.x / cell_sz).floor() as i32;
+                    let gy = (pos_v.y / cell_sz).floor() as i32;
+                    let gz = (pos_v.z / cell_sz).floor() as i32;
+                    let mut best_p = 0usize;
+                    let mut best_d2 = f32::MAX;
+                    for dx in -2..=2 {
+                        for dy in -2..=2 {
+                            for dz in -2..=2 {
+                                if let Some(cands) = grid.get(&(gx + dx, gy + dy, gz + dz)) {
+                                    for &cand in cands {
+                                        let d2 = p_list[cand].distance_squared(pos_v);
+                                        if d2 < best_d2 {
+                                            best_d2 = d2;
+                                            best_p = cand;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if best_d2 == f32::MAX {
+                        for (cand, &p_pos) in p_list.iter().enumerate() {
+                            let d2 = p_pos.distance_squared(pos_v);
+                            if d2 < best_d2 {
+                                best_d2 = d2;
+                                best_p = cand;
+                            }
+                        }
+                    }
+                    v2p.push(best_p as u32);
+                }
+                v2p_surfs.push(v2p);
+                continue;
+            }
+
+            let mut used_mask: Option<Vec<bool>> = None;
+            if zone == ClothZone::Sleeves {
+                let mut mask = vec![false; prim.rest_pos.len()];
+                for &idx in &prim.indices {
+                    if (idx as usize) < mask.len() {
+                        mask[idx as usize] = true;
+                    }
+                }
+                used_mask = Some(mask);
+            }
+
             let mut v2p = Vec::with_capacity(prim.rest_pos.len());
             for i in 0..prim.rest_pos.len() {
+                if let Some(ref mask) = used_mask {
+                    if !mask[i] {
+                        v2p.push(0);
+                        continue;
+                    }
+                }
                 let pos_v = prim.rest_pos[i];
                 let gx = (pos_v.x / cell_sz).floor() as i32;
                 let gy = (pos_v.y / cell_sz).floor() as i32;
@@ -846,26 +902,32 @@ impl VrmAvatar {
             let rp = p_list[p];
             if zone == ClothZone::Sleeves {
                 let ax = rp.x.abs();
-                let rad = Vec2::new(rp.y - 1.2984, rp.z - 0.0183).length();
+                let dy = rp.y - 1.2984;
                 let dz = rp.z - 0.0183;
+                let rad = Vec2::new(dy, dz).length();
                 let pin_val;
                 let tether_val;
-                if ax < 0.195 {
+                if ax < 0.145 {
                     pin_val = 1.0;
                     tether_val = 0.01;
-                } else if ax < 0.225 {
-                    let t = ((0.225 - ax) / 0.030).clamp(0.0, 1.0);
-                    pin_val = t * t * (3.0 - 2.0 * t);
-                    tether_val = 0.08 + (0.01 - 0.08) * pin_val;
-                } else if rad < 0.075 && dz < 0.035 {
-                    let tr = ((0.075 - rad) / 0.020).clamp(0.0, 1.0);
-                    let tz = ((0.035 - dz) / 0.025).clamp(0.0, 1.0);
-                    pin_val = 0.25 * tr * tz;
-                    tether_val = 0.28 + (0.08 - 0.28) * (tr * tz);
+                } else if ax < 0.195 {
+                    if rad < 0.075 && dz < 0.045 {
+                        let t = ((0.195 - ax) / 0.050).clamp(0.0, 1.0);
+                        pin_val = t * t * (3.0 - 2.0 * t);
+                        tether_val = 0.08 + (0.01 - 0.08) * pin_val;
+                    } else {
+                        pin_val = 0.0;
+                        tether_val = 0.28;
+                    }
+                } else if rad < 0.068 && dy > -0.015 && dz < 0.032 {
+                    let tr = ((0.068 - rad) / 0.022).clamp(0.0, 1.0);
+                    let tz = ((0.032 - dz) / 0.028).clamp(0.0, 1.0);
+                    pin_val = 0.16 * tr * tz;
+                    tether_val = 0.26 - 0.14 * (tr * tz);
                 } else {
-                    let bell_t = ((ax - 0.22) / 0.30).clamp(0.0, 1.0);
+                    let bell_t = ((ax - 0.195) / 0.34).clamp(0.0, 1.0);
                     pin_val = 0.0;
-                    tether_val = 0.32 + (0.46 - 0.32) * bell_t;
+                    tether_val = 0.36 + (0.52 - 0.36) * bell_t;
                 }
                 pin[p] = pin_val;
                 max_tether[p] = tether_val;
@@ -893,6 +955,9 @@ impl VrmAvatar {
         let mut deg = vec![0u32; n_part];
 
         for (si, &pid) in prim_indices.iter().enumerate() {
+            if zone == ClothZone::Sleeves && si > 0 {
+                continue;
+            }
             let idxs = &self.primitives[pid].indices;
             let v2p = &v2p_surfs[si];
             for tri in idxs.chunks_exact(3) {
@@ -1495,7 +1560,7 @@ impl VrmAvatar {
                 self.sleeve_bone_mats[bi] = self.global_pose[nb] * self.sleeve_inv_bind[bi];
             }
             if reset_cloth {
-                for i in 0..20 {
+                for i in 0..40 {
                     sim.step(1.0 / 60.0, g_skel, &self.sleeve_bone_mats, &sleeve_coll, i == 0, None);
                 }
             } else {
@@ -1508,7 +1573,7 @@ impl VrmAvatar {
                 self.skirt_bone_mats[bi] = self.global_pose[nb] * self.skirt_inv_bind[bi];
             }
             if reset_cloth {
-                for i in 0..20 {
+                for i in 0..40 {
                     sim.step(1.0 / 60.0, g_skel, &self.skirt_bone_mats, &skirt_coll, i == 0, None);
                 }
             } else {
