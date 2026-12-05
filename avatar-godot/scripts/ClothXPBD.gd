@@ -510,7 +510,7 @@ func _upload_mesh() -> void:
 		var p2 := _tri0_p[ti + 2]
 		var e1 := _pos[p1] - _pos[p0]
 		var e2 := _pos[p2] - _pos[p0]
-		var fn := e1.cross(e2)
+		var fn := e2.cross(e1)
 		_normals[p0] += fn
 		_normals[p1] += fn
 		_normals[p2] += fn
@@ -522,14 +522,14 @@ func _upload_mesh() -> void:
 	for i in range(_v2p0.size()):
 		var p := _v2p0[i]
 		var n := _normals[p]
-		_out_v0[i] = _pos[p] + n * 0.0012
+		_out_v0[i] = _pos[p] + n * 0.0010
 		_out_n0[i] = n
 
 	for i in range(_v2p1.size()):
 		var p := _v2p1[i]
 		var n := _normals[p]
-		_out_v1[i] = _pos[p] - n * 0.0012
-		_out_n1[i] = -n
+		_out_v1[i] = _pos[p] - n * 0.0010
+		_out_n1[i] = n
 
 	_mesh.clear_surfaces()
 	var arr0 := []
