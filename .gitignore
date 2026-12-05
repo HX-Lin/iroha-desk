@@ -1,8 +1,17 @@
 # VRM / PMX character assets (non-commercial personal license, local only)
 *.vrm
 *.vrm.import
+*.glb
+*.glb.import
+*.vrm
+*.vrm.import
+*.glb
+*.glb.import.import
 *.pmx
-*.vrma
+*.vrm
+*.vrm.import
+*.glb
+*.glb.importa
 *.fbx
 avatar-godot/assets/models/*.zip
 avatar-godot/assets/models/*_terms.txt

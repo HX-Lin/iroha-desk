@@ -62,6 +62,9 @@ var _keytar_attach: BoneAttachment3D = null
 var _keytar_mode: String = "front"
 var _keytar_snug_z: float = 0.0
 var _keytar_shield_colliders: Array[VRMCollider] = []
+var _keytar_node: Node3D = null
+var _keytar_strap_node: Node3D = null
+var _using_forma_keytar: bool = false
 
 var _motion_frames: Array = []
 var _motion_bone_names: Array = []
@@ -392,7 +395,7 @@ func _load_avatar_or_placeholder() -> void:
 			_apply_natural_pose(0.0, false)
 			_resolve_arm_keytar_collisions()
 			if _cloth_xpbd != null:
-				_cloth_xpbd.reset_and_settle(_keytar_mode, 18, _keytar_snug_z)
+				_cloth_xpbd.reset_and_settle(_keytar_mode, 40, _keytar_snug_z, _using_forma_keytar)
 			print("[IrohaDesk] Loaded VRM model: ", vrm_path)
 			print("[IrohaDesk] Mapped blend shapes: ", _blend_targets.keys())
 			return
@@ -450,13 +453,14 @@ func _patch_vrm_spring_colliders(root: Node) -> void:
 
 	var keytar_shield: VRMColliderGroup = null
 	_keytar_shield_colliders.clear()
-	if _has_keytar_prop or _keytar_mesh != null:
+	if _has_keytar_prop or _keytar_mesh != null or _keytar_node != null:
 		keytar_shield = VRMColliderGroup.new()
+		var kz := -0.172 if _using_forma_keytar else (-0.23 + _keytar_snug_z)
 		_keytar_shield_colliders = [
-			_make_vrm_collider("Spine", Vector3(-0.50, 0.14, -0.25 + _keytar_snug_z), 0.058),
-			_make_vrm_collider("Spine", Vector3(-0.24, 0.06, -0.23 + _keytar_snug_z), 0.092),
-			_make_vrm_collider("Spine", Vector3(0.02, -0.01, -0.23 + _keytar_snug_z), 0.115),
-			_make_vrm_collider("Spine", Vector3(0.25, -0.06, -0.24 + _keytar_snug_z), 0.105),
+			_make_vrm_collider("Spine", Vector3(-0.46, 0.12 if _using_forma_keytar else 0.14, kz), 0.046 if _using_forma_keytar else 0.058),
+			_make_vrm_collider("Spine", Vector3(-0.22, 0.06, kz), 0.068 if _using_forma_keytar else 0.092),
+			_make_vrm_collider("Spine", Vector3(0.03, -0.01, kz), 0.088 if _using_forma_keytar else 0.115),
+			_make_vrm_collider("Spine", Vector3(0.24, -0.05, kz), 0.080 if _using_forma_keytar else 0.105),
 		]
 		keytar_shield.colliders = _keytar_shield_colliders
 		groups.append(keytar_shield)
@@ -745,6 +749,9 @@ func _init_skeleton_pose(root: Node) -> void:
 	_keytar_mesh = null
 	_keytar_attach = null
 	_keytar_snug_z = 0.0
+	_keytar_node = null
+	_keytar_strap_node = null
+	_using_forma_keytar = false
 
 	var sleeve_mesh_inst: MeshInstance3D = null
 	var stack: Array[Node] = [root]
@@ -814,15 +821,46 @@ func _init_skeleton_pose(root: Node) -> void:
 			_cloth_xpbd = xpbd
 			print("[IrohaDesk] Initialized ClothXPBD for IrohaWideSleeves")
 
-	if _keytar_mesh != null and _keytar_mesh.skin == null and _bone_idx.has("Spine"):
-		_keytar_snug_z = 0.032
-		_keytar_attach = BoneAttachment3D.new()
-		_keytar_attach.bone_name = _skeleton.get_bone_name(_bone_idx["Spine"])
-		_skeleton.add_child(_keytar_attach)
-		if _keytar_mesh.get_parent() != null:
-			_keytar_mesh.get_parent().remove_child(_keytar_mesh)
-		_keytar_attach.add_child(_keytar_mesh)
-		_keytar_mesh.transform = Transform3D.IDENTITY
+	if _bone_idx.has("Spine"):
+		var has_forma_kt := ResourceLoader.exists("res://assets/models/iroha_keytar_forma.glb")
+		var has_forma_acc := ResourceLoader.exists("res://assets/models/iroha_accessories_forma.glb")
+		if has_forma_kt or has_forma_acc or (_keytar_mesh != null and _keytar_mesh.skin == null):
+			_keytar_attach = BoneAttachment3D.new()
+			_keytar_attach.bone_name = _skeleton.get_bone_name(_bone_idx["Spine"])
+			_skeleton.add_child(_keytar_attach)
+
+		if has_forma_kt:
+			var kt_scene := ResourceLoader.load("res://assets/models/iroha_keytar_forma.glb") as PackedScene
+			if kt_scene != null:
+				_keytar_node = kt_scene.instantiate() as Node3D
+				_keytar_attach.add_child(_keytar_node)
+				_using_forma_keytar = true
+				_has_keytar_prop = true
+				var fstack: Array[Node] = [_keytar_node]
+				while not fstack.is_empty():
+					var fn: Node = fstack.pop_back()
+					if fn is Node3D and fn.name.to_lower().contains("strap"):
+						_keytar_strap_node = fn as Node3D
+						break
+					for fc in fn.get_children():
+						fstack.append(fc)
+				if _keytar_mesh != null:
+					_keytar_mesh.visible = false
+				print("[IrohaDesk] Mounted Forma Cyber-Keytar on Spine")
+
+		if has_forma_acc:
+			var acc_scene := ResourceLoader.load("res://assets/models/iroha_accessories_forma.glb") as PackedScene
+			if acc_scene != null:
+				var acc_node := acc_scene.instantiate() as Node3D
+				_keytar_attach.add_child(acc_node)
+				print("[IrohaDesk] Mounted Forma tactical waist buckles on Spine")
+
+		if not _using_forma_keytar and _keytar_mesh != null and _keytar_mesh.skin == null:
+			_keytar_snug_z = 0.032
+			if _keytar_mesh.get_parent() != null:
+				_keytar_mesh.get_parent().remove_child(_keytar_mesh)
+			_keytar_attach.add_child(_keytar_mesh)
+			_keytar_mesh.transform = Transform3D.IDENTITY
 
 
 func set_keytar_mode(mode: String) -> void:
@@ -831,21 +869,30 @@ func set_keytar_mode(mode: String) -> void:
 		m = "front"
 	_keytar_mode = m
 	_has_keytar_prop = (m == "front")
-	if _keytar_mesh != null:
+	var target_prop: Node3D = _keytar_node if _keytar_node != null else _keytar_mesh
+	if target_prop != null:
 		match m:
 			"front":
-				_keytar_mesh.visible = true
-				_keytar_mesh.transform = Transform3D.IDENTITY
+				target_prop.visible = true
+				target_prop.transform = Transform3D.IDENTITY
+				if _keytar_strap_node != null:
+					_keytar_strap_node.visible = true
 			"back":
-				_keytar_mesh.visible = true
-				_keytar_mesh.transform = Transform3D(Basis(Vector3.UP, PI), Vector3(0.0, -0.06, 0.06))
+				target_prop.visible = true
+				if _using_forma_keytar:
+					target_prop.transform = Transform3D(Basis(Vector3.UP, PI), Vector3(0.0, 0.02, -0.02))
+				else:
+					target_prop.transform = Transform3D(Basis(Vector3.UP, PI), Vector3(0.0, -0.06, 0.06))
+				if _keytar_strap_node != null:
+					_keytar_strap_node.visible = false
 			"hidden":
-				_keytar_mesh.visible = false
+				target_prop.visible = false
+	var kz := -0.172 if _using_forma_keytar else (-0.23 + _keytar_snug_z)
 	var front_defs := [
-		[Vector3(-0.50, 0.14, -0.25 + _keytar_snug_z), 0.058],
-		[Vector3(-0.24, 0.06, -0.23 + _keytar_snug_z), 0.092],
-		[Vector3(0.02, -0.01, -0.23 + _keytar_snug_z), 0.115],
-		[Vector3(0.25, -0.06, -0.24 + _keytar_snug_z), 0.105],
+		[Vector3(-0.46 if _using_forma_keytar else -0.50, 0.12 if _using_forma_keytar else 0.14, kz), 0.046 if _using_forma_keytar else 0.058],
+		[Vector3(-0.22 if _using_forma_keytar else -0.24, 0.06, kz), 0.068 if _using_forma_keytar else 0.092],
+		[Vector3(0.03 if _using_forma_keytar else 0.02, -0.01, kz), 0.088 if _using_forma_keytar else 0.115],
+		[Vector3(0.24 if _using_forma_keytar else 0.25, -0.05 if _using_forma_keytar else -0.06, kz), 0.080 if _using_forma_keytar else 0.105],
 	]
 	for i in range(mini(_keytar_shield_colliders.size(), front_defs.size())):
 		var c := _keytar_shield_colliders[i]
@@ -855,7 +902,10 @@ func set_keytar_mode(mode: String) -> void:
 			c.offset = p
 			c.radius = r
 		elif m == "back":
-			c.offset = Vector3(-p.x, p.y + 0.05, -p.z - 0.02)
+			if _using_forma_keytar:
+				c.offset = Vector3(-p.x, p.y + 0.02, -p.z - 0.02)
+			else:
+				c.offset = Vector3(-p.x, p.y - 0.06, -p.z + 0.06)
 			c.radius = r
 		else:
 			c.offset = Vector3(0.0, -5.0, 0.0)
@@ -1005,18 +1055,20 @@ func _push_point_out_of_obstacles(p_sp: Vector3, sh_sp: Vector3, max_reach: floa
 
 	# 2. Keytar Body & Neck OBBs
 	if _has_keytar_prop:
+		var b_c := Vector3(0.04, -0.015, -0.172) if _using_forma_keytar else Vector3(0.053, -0.020, -0.236 + _keytar_snug_z)
+		var b_h := Vector3(0.275, 0.112, 0.042) if _using_forma_keytar else Vector3(0.305, 0.128, 0.098)
 		var res_body := _push_point_out_of_keytar_obb(
-			cur_sp, sh_sp, max_reach, side, radius,
-			Vector3(0.053, -0.020, -0.236 + _keytar_snug_z), Vector3(0.305, 0.128, 0.098), false
+			cur_sp, sh_sp, max_reach, side, radius, b_c, b_h, false
 		)
 		if res_body["hit"]:
 			hit = true
 			cur_sp = res_body["pos"]
 			max_pen = maxf(max_pen, float(res_body["pen"]))
 
+		var n_c := Vector3(-0.43, 0.035, -0.172) if _using_forma_keytar else Vector3(-0.469, 0.025, -0.240 + _keytar_snug_z)
+		var n_h := Vector3(0.220, 0.055, 0.032) if _using_forma_keytar else Vector3(0.205, 0.085, 0.044)
 		var res_neck := _push_point_out_of_keytar_obb(
-			cur_sp, sh_sp, max_reach, side, radius,
-			Vector3(-0.469, 0.025, -0.240 + _keytar_snug_z), Vector3(0.205, 0.085, 0.044), true
+			cur_sp, sh_sp, max_reach, side, radius, n_c, n_h, true
 		)
 		if res_neck["hit"]:
 			hit = true
@@ -1406,7 +1458,7 @@ func _update_idle_animation(delta: float) -> void:
 		_update_motion_clip(delta)
 		_resolve_arm_keytar_collisions()
 		if _cloth_xpbd != null:
-			_cloth_xpbd.step(delta, _keytar_mode, _keytar_snug_z)
+			_cloth_xpbd.step(delta, _keytar_mode, _keytar_snug_z, _using_forma_keytar)
 	else:
 		avatar_pivot.position.y = sin(_breath_time * 1.8) * 0.012
 

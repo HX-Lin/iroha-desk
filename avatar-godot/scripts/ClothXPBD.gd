@@ -366,17 +366,17 @@ func _resolve_arm_collisions(
 	return pt
 
 
-func reset_and_settle(keytar_mode: String, steps: int = 40, keytar_snug_z: float = 0.032) -> void:
+func reset_and_settle(keytar_mode: String, steps: int = 40, keytar_snug_z: float = 0.032, using_forma_keytar: bool = false) -> void:
 	if _skeleton == null or _n_part == 0:
 		return
 	_eval_skin_positions()
 	_pos = _skin_pos.duplicate()
 	_prev_pos = _skin_pos.duplicate()
 	for _i in range(steps):
-		step(1.0 / 60.0, keytar_mode, keytar_snug_z)
+		step(1.0 / 60.0, keytar_mode, keytar_snug_z, using_forma_keytar)
 
 
-func step(delta: float, keytar_mode: String, keytar_snug_z: float = 0.032) -> void:
+func step(delta: float, keytar_mode: String, keytar_snug_z: float = 0.032, using_forma_keytar: bool = false) -> void:
 	if _skeleton == null or _n_part == 0:
 		return
 	_eval_skin_positions()
@@ -418,13 +418,16 @@ func step(delta: float, keytar_mode: String, keytar_snug_z: float = 0.032) -> vo
 	if check_keytar:
 		kt_xform = _get_keytar_spine_frame()
 		if keytar_mode == "back":
-			kt_xform = kt_xform * Transform3D(Basis(Vector3.UP, PI), Vector3(0.0, -0.06, 0.06))
+			if using_forma_keytar:
+				kt_xform = kt_xform * Transform3D(Basis(Vector3.UP, PI), Vector3(0.0, 0.02, -0.02))
+			else:
+				kt_xform = kt_xform * Transform3D(Basis(Vector3.UP, PI), Vector3(0.0, -0.06, 0.06))
 		kt_inv = kt_xform.affine_inverse()
 
-	var kt_body_c := Vector3(0.053, -0.020, -0.236 + keytar_snug_z)
-	var kt_body_h := Vector3(0.313, 0.136, 0.106)
-	var kt_neck_c := Vector3(-0.469, 0.025, -0.240 + keytar_snug_z)
-	var kt_neck_h := Vector3(0.213, 0.093, 0.052)
+	var kt_body_c := Vector3(0.04, -0.015, -0.172) if using_forma_keytar else Vector3(0.053, -0.020, -0.236 + keytar_snug_z)
+	var kt_body_h := Vector3(0.285, 0.120, 0.052) if using_forma_keytar else Vector3(0.313, 0.136, 0.106)
+	var kt_neck_c := Vector3(-0.43, 0.035, -0.172) if using_forma_keytar else Vector3(-0.469, 0.025, -0.240 + keytar_snug_z)
+	var kt_neck_h := Vector3(0.228, 0.062, 0.040) if using_forma_keytar else Vector3(0.213, 0.093, 0.052)
 
 	var dt_sub := clampf(delta, 0.001, 0.033) / 3.0
 	var g_step := g_skel * (dt_sub * dt_sub)
