@@ -300,12 +300,61 @@ def optimize_vrm(src_path: Path, dst_path: Path) -> None:
     overwrite_accessor(gltf, bin_data, p0_attrs["JOINTS_0"], joints)
     overwrite_accessor(gltf, bin_data, p0_attrs["WEIGHTS_0"], weights)
 
+    # 3b. Slim puffy inner fitted sleeve (Prim[10]) so it stays strictly inside wide sleeves
+    prim10 = body_mesh["primitives"][10]
+    t10 = read_accessor(gltf, bin_data, prim10["indices"]).reshape(-1, 3)
+    v10 = np.unique(t10)
+    other_v = set()
+    for pi, p in enumerate(body_mesh["primitives"]):
+        if pi != 10:
+            other_v.update(np.unique(read_accessor(gltf, bin_data, p["indices"])).tolist())
+    v10_excl = [int(vi) for vi in v10.tolist() if vi not in other_v]
+    slimmed_inner = 0
+    for vi in v10_excl:
+        px, py, pz = float(pos[vi, 0]), float(pos[vi, 1]), float(pos[vi, 2])
+        ax_v = abs(px)
+        if 0.13 <= ax_v <= 0.49 and py > 1.15:
+            dy = py - 1.2984
+            dz = pz - 0.0183
+            r = math.sqrt(dy * dy + dz * dz)
+            if r > 0.047:
+                t_sh = max(0.0, min(1.0, (ax_v - 0.13) / 0.04))
+                t_wr = max(0.0, min(1.0, (0.49 - ax_v) / 0.03))
+                blend = min(t_sh, t_wr)
+                target_r = r * (1.0 - blend) + 0.047 * blend
+                scale = target_r / r
+                pos[vi, 1] = 1.2984 + dy * scale
+                pos[vi, 2] = 0.0183 + dz * scale
+                slimmed_inner += 1
+    overwrite_accessor(gltf, bin_data, p0_attrs["POSITION"], pos)
+
     # Compact extracted sleeve mesh (Mesh[4]: IrohaWideSleeves)
     sl_used = np.unique(np.concatenate([t1_sleeve.reshape(-1), t8.reshape(-1)]))
     remap = np.full(len(pos), -1, dtype=np.int32)
     remap[sl_used] = np.arange(len(sl_used), dtype=np.int32)
 
-    sl_pos_acc = append_accessor(gltf, bin_data, pos[sl_used], "VEC3", target=34962, with_minmax=True)
+    sl_pos = pos[sl_used].copy()
+    pushed_outer = 0
+    for si in range(len(sl_pos)):
+        px, py, pz = float(sl_pos[si, 0]), float(sl_pos[si, 1]), float(sl_pos[si, 2])
+        ax_v = abs(px)
+        if ax_v >= 0.14:
+            dy = py - 1.2984
+            dz = pz - 0.0183
+            r = math.sqrt(dy * dy + dz * dz)
+            t_r = max(0.0, min(1.0, (ax_v - 0.14) / 0.08))
+            min_r = 0.056 + (0.068 - 0.056) * t_r
+            if 1e-5 < r < min_r:
+                sc = min_r / r
+                dy *= sc
+                dz *= sc
+                pushed_outer += 1
+            if dz > 0.14:
+                dz = 0.14 + (dz - 0.14) * 0.72
+            sl_pos[si, 1] = 1.2984 + dy
+            sl_pos[si, 2] = 0.0183 + dz
+
+    sl_pos_acc = append_accessor(gltf, bin_data, sl_pos, "VEC3", target=34962, with_minmax=True)
     sl_norm_acc = append_accessor(gltf, bin_data, norm[sl_used], "VEC3", target=34962)
     sl_uv_acc = append_accessor(gltf, bin_data, uv[sl_used], "VEC2", target=34962)
     sl_j_acc = append_accessor(gltf, bin_data, joints[sl_used], "VEC4", target=34962)
@@ -358,10 +407,17 @@ def optimize_vrm(src_path: Path, dst_path: Path) -> None:
     nodes[keytar_node_idx]["translation"] = spine_world.astype(float).tolist()
 
     write_glb(dst_path, gltf, bin_data)
+    # Measure forearm radial clearance (0.22 <= |x| <= 0.46)
+    v10_pts = pos[v10]
+    m10 = (np.abs(v10_pts[:, 0]) >= 0.22) & (np.abs(v10_pts[:, 0]) <= 0.46) & (v10_pts[:, 1] > 1.15)
+    r10_max = float(np.sqrt((v10_pts[m10, 1] - 1.2984) ** 2 + (v10_pts[m10, 2] - 0.0183) ** 2).max()) if m10.any() else 0.0
+    msl = (np.abs(sl_pos[:, 0]) >= 0.22) & (np.abs(sl_pos[:, 0]) <= 0.46)
+    rsl_min = float(np.sqrt((sl_pos[msl, 1] - 1.2984) ** 2 + (sl_pos[msl, 2] - 0.0183) ** 2).min()) if msl.any() else 0.0
     print(f"Optimized VRM saved -> {dst_path} ({dst_path.stat().st_size / 1e6:.2f} MB)")
     print(f"  Culled interior skin tris : {culled_count}")
     print(f"  Added SoftSkirt chains    : 8 chains (24 bones), reweighted {reweighted_skirt_verts} hem verts")
-    print(f"  Detached IrohaWideSleeves : {len(sl_used)} verts, {len(t1_sleeve)} outer + {len(t8)} inner tris")
+    print(f"  Slimmed InnerSleeve verts : {slimmed_inner} (forearm max_r={r10_max:.4f}m)")
+    print(f"  Detached IrohaWideSleeves : {len(sl_used)} verts ({pushed_outer} pushed out, forearm min_r={rsl_min:.4f}m), {len(t1_sleeve)} outer + {len(t8)} inner tris")
     print(f"  Keytar snugged +0.032m Z  : rigid Spine-local ({spine_world.round(4).tolist()})")
 
 

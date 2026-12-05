@@ -180,14 +180,14 @@ func setup(
 		var ax := absf(rp.x)
 		var rad := Vector2(rp.y - 1.2984, rp.z - 0.0183).length()
 		var pin_val := 0.0
-		if ax < 0.195 or (rad < 0.068 and rp.y > 1.285):
+		if ax < 0.190:
 			pin_val = 1.0
-		elif ax < 0.225:
-			var t := clampf((0.225 - ax) / 0.030, 0.0, 1.0)
+		elif ax < 0.220:
+			var t := clampf((0.220 - ax) / 0.030, 0.0, 1.0)
 			pin_val = t * t * (3.0 - 2.0 * t)
-		elif rad < 0.090 and rp.y > 1.270:
-			var t2 := clampf((0.090 - rad) / 0.022, 0.0, 1.0)
-			pin_val = maxf(pin_val, t2 * t2 * (3.0 - 2.0 * t2) * 0.75)
+		if rad < 0.078 and rp.y > 1.325:
+			var t2 := clampf((0.078 - rad) / 0.020, 0.0, 1.0)
+			pin_val = maxf(pin_val, t2 * t2 * (3.0 - 2.0 * t2) * 0.55)
 		_pin[p] = pin_val
 		var bell_t := clampf((ax - 0.22) / 0.30, 0.0, 1.0)
 		_max_tether[p] = lerpf(0.28, 0.38, bell_t)
@@ -336,7 +336,37 @@ func _get_keytar_spine_frame() -> Transform3D:
 	return Transform3D(keytar_basis, spine_pose.origin)
 
 
-func reset_and_settle(keytar_mode: String, steps: int = 24, keytar_snug_z: float = 0.032) -> void:
+func _resolve_arm_collisions(
+	pt: Vector3,
+	has_lu: bool, lua: Vector3, lla: Vector3,
+	has_lh: bool, lha: Vector3,
+	has_ru: bool, rua: Vector3, rla: Vector3,
+	has_rh: bool, rha: Vector3
+) -> Vector3:
+	if has_lu:
+		pt = _push_capsule(pt, lua, lla, 0.064)
+		var d_le := pt - lla
+		if d_le.length_squared() < 0.066 * 0.066:
+			pt = lla + (d_le.normalized() if d_le.length_squared() > 1e-10 else Vector3.UP) * 0.066
+	if has_lh:
+		pt = _push_capsule(pt, lla, lha, 0.062)
+		var d_lh := pt - lha
+		if d_lh.length_squared() < 0.052 * 0.052:
+			pt = lha + (d_lh.normalized() if d_lh.length_squared() > 1e-10 else Vector3.UP) * 0.052
+	if has_ru:
+		pt = _push_capsule(pt, rua, rla, 0.064)
+		var d_re := pt - rla
+		if d_re.length_squared() < 0.066 * 0.066:
+			pt = rla + (d_re.normalized() if d_re.length_squared() > 1e-10 else Vector3.UP) * 0.066
+	if has_rh:
+		pt = _push_capsule(pt, rla, rha, 0.062)
+		var d_rh := pt - rha
+		if d_rh.length_squared() < 0.052 * 0.052:
+			pt = rha + (d_rh.normalized() if d_rh.length_squared() > 1e-10 else Vector3.UP) * 0.052
+	return pt
+
+
+func reset_and_settle(keytar_mode: String, steps: int = 40, keytar_snug_z: float = 0.032) -> void:
 	if _skeleton == null or _n_part == 0:
 		return
 	_eval_skin_positions()
@@ -388,7 +418,7 @@ func step(delta: float, keytar_mode: String, keytar_snug_z: float = 0.032) -> vo
 	if check_keytar:
 		kt_xform = _get_keytar_spine_frame()
 		if keytar_mode == "back":
-			kt_xform = kt_xform * Transform3D(Basis(Vector3.UP, PI), Vector3(0.0, 0.05, -0.02))
+			kt_xform = kt_xform * Transform3D(Basis(Vector3.UP, PI), Vector3(0.0, -0.06, 0.06))
 		kt_inv = kt_xform.affine_inverse()
 
 	var kt_body_c := Vector3(0.053, -0.020, -0.236 + keytar_snug_z)
@@ -398,9 +428,9 @@ func step(delta: float, keytar_mode: String, keytar_snug_z: float = 0.032) -> vo
 
 	var dt_sub := clampf(delta, 0.001, 0.033) / 3.0
 	var g_step := g_skel * (dt_sub * dt_sub)
-	var damping := 0.90
+	var damping := 0.985
 	var stretch_k := 0.85
-	var bend_k := 0.22
+	var bend_k := 0.05
 
 	for _sub in range(3):
 		for p in range(_n_part):
@@ -414,7 +444,7 @@ func step(delta: float, keytar_mode: String, keytar_snug_z: float = 0.032) -> vo
 				var vel := (cur - _prev_pos[p]) * damping
 				_prev_pos[p] = cur
 				var nxt := cur + vel + g_step
-				nxt = nxt.lerp(sp, 0.018 * (1.0 - pin) + pin * 0.85)
+				nxt = nxt.lerp(sp, 0.004 * (1.0 - pin) + pin * 0.85)
 				_pos[p] = nxt
 
 		# 3 Gauss-Seidel stretch passes
@@ -475,14 +505,6 @@ func step(delta: float, keytar_mode: String, keytar_snug_z: float = 0.032) -> vo
 				pt = _push_capsule(pt, torso_a, torso_b, 0.114)
 			if has_head and (pt - head_c).length_squared() < 0.130 * 0.130:
 				pt = head_c + (pt - head_c).normalized() * 0.130
-			if has_lu:
-				pt = _push_capsule(pt, lua, lla, 0.048)
-			if has_lh:
-				pt = _push_capsule(pt, lla, lha, 0.044)
-			if has_ru:
-				pt = _push_capsule(pt, rua, rla, 0.048)
-			if has_rh:
-				pt = _push_capsule(pt, rla, rha, 0.044)
 			if has_ll:
 				pt = _push_capsule(pt, lla_leg, llb_leg, 0.078)
 			if has_rl:
@@ -495,7 +517,13 @@ func step(delta: float, keytar_mode: String, keytar_snug_z: float = 0.032) -> vo
 				if p_out != p_sp:
 					pt = kt_xform * p_out
 
+			pt = _resolve_arm_collisions(pt, has_lu, lua, lla, has_lh, lha, has_ru, rua, rla, has_rh, rha)
 			_pos[p] = pt
+
+	# Final post-substep arm clearance guarantee before mesh upload
+	for p in range(_n_part):
+		if _pin[p] < 0.999:
+			_pos[p] = _resolve_arm_collisions(_pos[p], has_lu, lua, lla, has_lh, lha, has_ru, rua, rla, has_rh, rha)
 
 	_upload_mesh()
 
