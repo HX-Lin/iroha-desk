@@ -72,3 +72,7 @@ tts/piper_iroha/output/
 motion-jepa/data/
 motion-jepa/checkpoints/
 motion-jepa/outputs/
+
+# Rust GDExtension build outputs
+avatar-godot/native/*/target/
+avatar-godot/bin/

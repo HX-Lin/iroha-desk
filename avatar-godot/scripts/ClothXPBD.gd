@@ -50,6 +50,14 @@ var _all_tri_p_surfs: Array = []
 var _r_tilt: Basis = Basis(Vector3.BACK, deg_to_rad(-11.0))
 var _r_tilt_t: Basis = _r_tilt.transposed()
 
+var _rust_solver = null
+var _rust_bone_mats: PackedFloat32Array = PackedFloat32Array()
+var _rust_coll_pts: PackedVector3Array = PackedVector3Array()
+
+
+func is_rust_backend() -> bool:
+	return _rust_solver != null
+
 
 func setup(
 	skeleton: Skeleton3D,
@@ -312,6 +320,47 @@ func setup(
 
 	_mesh = ArrayMesh.new()
 	_mesh_inst.mesh = _mesh
+	_rust_solver = null
+	if ClassDB.class_exists("IrohaClothSolver"):
+		var solver = ClassDB.instantiate("IrohaClothSolver")
+		if solver != null:
+			var bone_to_local := {}
+			for bi in range(_active_bones.size()):
+				bone_to_local[_active_bones[bi]] = bi
+			var p_bones_local := PackedInt32Array()
+			p_bones_local.resize(_part_bones.size())
+			for i in range(_part_bones.size()):
+				p_bones_local[i] = int(bone_to_local.get(_part_bones[i], 0))
+
+			var norm_tris := PackedInt32Array()
+			for tp in _tri_p_surfs:
+				norm_tris.append_array(tp)
+			var all_tris := PackedInt32Array()
+			for tp in _all_tri_p_surfs:
+				all_tris.append_array(tp)
+
+			var surf_v2p_flat := PackedInt32Array()
+			var surf_counts := PackedInt32Array()
+			for v2p in _v2ps:
+				surf_counts.append(v2p.size())
+				surf_v2p_flat.append_array(v2p)
+
+			var ok_p: bool = solver.configure_particles(
+				_zone, _rest_pos, _pin, _max_tether, _part_arm_side, p_bones_local, _part_weights
+			)
+			var ok_t: bool = ok_p and solver.configure_topology(
+				_edge_a, _edge_b, _edge_len, _bend_a, _bend_b, _bend_len,
+				norm_tris, all_tris, surf_v2p_flat, surf_counts
+			)
+			if ok_t:
+				_rust_solver = solver
+				_rust_bone_mats.resize(_active_bones.size() * 12)
+				_rust_coll_pts.resize(23)
+				var flags := _pack_rust_frame("none", 0.032, false)
+				_rust_solver.step_sim(1.0 / 60.0, Vector3(0.0, -9.8, 0.0), _rust_bone_mats, _rust_coll_pts, flags, true, true)
+				_upload_rust_mesh()
+				return true
+
 	_eval_skin_positions()
 	_pos = _skin_pos.duplicate()
 	_prev_pos = _skin_pos.duplicate()
@@ -358,29 +407,50 @@ func _push_capsule(pt: Vector3, a: Vector3, b: Vector3, radius: float) -> Vector
 	return pt
 
 
-func _push_obb_front_safe(pt_sp: Vector3, center_k: Vector3, half_k: Vector3, keytar_mode: String) -> Vector3:
+func _push_obb_arm_consistent(
+	pt_sp: Vector3,
+	center_k: Vector3,
+	half_k: Vector3,
+	arm_k: Vector3,
+	arm_side: int
+) -> Vector3:
 	var p_k := _r_tilt_t * pt_sp
 	var d := p_k - center_k
 	if absf(d.x) >= half_k.x or absf(d.y) >= half_k.y or absf(d.z) >= half_k.z:
 		return pt_sp
-	var px := half_k.x - absf(d.x)
-	var py := half_k.y - absf(d.y)
-	if keytar_mode == "front" and absf(p_k.x) < 0.175:
-		var pz_front := half_k.z + d.z
-		if pz_front <= px and pz_front <= py:
-			p_k.z = center_k.z - half_k.z
-		elif py <= px:
-			p_k.y = center_k.y + (half_k.y if d.y >= 0.0 else -half_k.y)
-		else:
-			p_k.x = center_k.x + (half_k.x if d.x >= 0.0 else -half_k.x)
+
+	var ad := arm_k - center_k
+
+	# 1. Legal Y face (strictly single-sided per sleeve: NEVER mix +Y and -Y)
+	var use_y_pos := (ad.y >= -0.03)
+	var py_legal := (half_k.y - d.y) if use_y_pos else (half_k.y + d.y)
+	var py_cost := py_legal * (0.70 if (use_y_pos and ad.y > half_k.y * 0.60) else 1.0)
+
+	# 2. Legal Z face (strictly single-sided per sleeve: NEVER mix +Z and -Z)
+	var use_z_pos := false
+	if ad.z > 0.015:
+		use_z_pos = true
+	elif ad.z < -0.015:
+		use_z_pos = false
 	else:
-		var pz := half_k.z - absf(d.z)
-		if pz <= px and pz <= py:
-			p_k.z = center_k.z + (half_k.z if d.z >= 0.0 else -half_k.z)
-		elif py <= px:
-			p_k.y = center_k.y + (half_k.y if d.y >= 0.0 else -half_k.y)
-		else:
-			p_k.x = center_k.x + (half_k.x if d.x >= 0.0 else -half_k.x)
+		use_z_pos = (ad.y < -0.02)
+	var pz_legal := (half_k.z - d.z) if use_z_pos else (half_k.z + d.z)
+
+	# 3. Legal X face (outer side only when arm is on that side of OBB)
+	var px_legal := 1e9
+	var use_x_pos := (arm_side == 1)
+	if use_x_pos and ad.x > 0.0:
+		px_legal = half_k.x - d.x
+	elif (not use_x_pos) and ad.x < 0.0:
+		px_legal = half_k.x + d.x
+
+	if pz_legal <= py_cost and pz_legal <= px_legal:
+		p_k.z = center_k.z + (half_k.z if use_z_pos else -half_k.z)
+	elif py_cost <= px_legal:
+		p_k.y = center_k.y + (half_k.y if use_y_pos else -half_k.y)
+	else:
+		p_k.x = center_k.x + (half_k.x if use_x_pos else -half_k.x)
+
 	return _r_tilt * p_k
 
 
@@ -450,7 +520,7 @@ func _resolve_all_sleeve_obstacles(
 	check_keytar: bool, kt_xform: Transform3D, kt_inv: Transform3D,
 	kt_body_c: Vector3, kt_body_h: Vector3,
 	kt_neck_c: Vector3, kt_neck_h: Vector3,
-	keytar_mode: String,
+	l_arm_k: Vector3, r_arm_k: Vector3,
 	has_lu: bool, lua: Vector3, lla: Vector3,
 	has_lh: bool, lha: Vector3,
 	has_ru: bool, rua: Vector3, rla: Vector3,
@@ -466,9 +536,11 @@ func _resolve_all_sleeve_obstacles(
 		pt = _push_capsule(pt, rla_leg, rlb_leg, 0.074)
 	pt = _resolve_arm_collisions(pt, p_idx, has_lu, lua, lla, has_lh, lha, has_ru, rua, rla, has_rh, rha)
 	if check_keytar:
+		var arm_side := _part_arm_side[p_idx]
+		var arm_k := l_arm_k if arm_side == -1 else r_arm_k
 		var p_sp := kt_inv * pt
-		var p_out := _push_obb_front_safe(p_sp, kt_body_c, kt_body_h, keytar_mode)
-		p_out = _push_obb_front_safe(p_out, kt_neck_c, kt_neck_h, keytar_mode)
+		var p_out := _push_obb_arm_consistent(p_sp, kt_body_c, kt_body_h, arm_k, arm_side)
+		p_out = _push_obb_arm_consistent(p_out, kt_neck_c, kt_neck_h, arm_k, arm_side)
 		if p_out != p_sp:
 			pt = kt_xform * p_out
 	return pt
@@ -495,8 +567,105 @@ func _resolve_skirt_collisions(
 	return pt
 
 
+func _pack_rust_frame(keytar_mode: String, keytar_snug_z: float, using_forma_keytar: bool) -> int:
+	for bi in range(_active_bones.size()):
+		var b := _active_bones[bi]
+		var xf := _skeleton.get_bone_global_pose(b) * (_inv_bind[b] as Transform3D)
+		var off := bi * 12
+		_rust_bone_mats[off + 0] = xf.basis.x.x
+		_rust_bone_mats[off + 1] = xf.basis.y.x
+		_rust_bone_mats[off + 2] = xf.basis.z.x
+		_rust_bone_mats[off + 3] = xf.origin.x
+		_rust_bone_mats[off + 4] = xf.basis.x.y
+		_rust_bone_mats[off + 5] = xf.basis.y.y
+		_rust_bone_mats[off + 6] = xf.basis.z.y
+		_rust_bone_mats[off + 7] = xf.origin.y
+		_rust_bone_mats[off + 8] = xf.basis.x.z
+		_rust_bone_mats[off + 9] = xf.basis.y.z
+		_rust_bone_mats[off + 10] = xf.basis.z.z
+		_rust_bone_mats[off + 11] = xf.origin.z
+
+	var flags := 0
+	var torso_top_key := "Chest" if _bone_idx.has("Chest") else "UpperChest"
+	if _bone_idx.has("Hips") and _bone_idx.has(torso_top_key):
+		flags |= (1 << 0)
+		_rust_coll_pts[0] = _skeleton.get_bone_global_pose(_bone_idx["Hips"]).origin + Vector3(0.0, 0.0, -0.015)
+		_rust_coll_pts[1] = _skeleton.get_bone_global_pose(_bone_idx[torso_top_key]).origin + Vector3(0.0, 0.0, -0.015)
+	if _bone_idx.has("Head"):
+		flags |= (1 << 1)
+		_rust_coll_pts[2] = _skeleton.get_bone_global_pose(_bone_idx["Head"]).origin + Vector3(0.0, 0.07, 0.0)
+	if _bone_idx.has("LeftUpperArm") and _bone_idx.has("LeftLowerArm"):
+		flags |= (1 << 2)
+		_rust_coll_pts[3] = _skeleton.get_bone_global_pose(_bone_idx["LeftUpperArm"]).origin
+		_rust_coll_pts[4] = _skeleton.get_bone_global_pose(_bone_idx["LeftLowerArm"]).origin
+	if _bone_idx.has("LeftLowerArm") and _bone_idx.has("LeftHand"):
+		flags |= (1 << 3)
+		_rust_coll_pts[5] = _skeleton.get_bone_global_pose(_bone_idx["LeftHand"]).origin
+	if _bone_idx.has("RightUpperArm") and _bone_idx.has("RightLowerArm"):
+		flags |= (1 << 4)
+		_rust_coll_pts[6] = _skeleton.get_bone_global_pose(_bone_idx["RightUpperArm"]).origin
+		_rust_coll_pts[7] = _skeleton.get_bone_global_pose(_bone_idx["RightLowerArm"]).origin
+	if _bone_idx.has("RightLowerArm") and _bone_idx.has("RightHand"):
+		flags |= (1 << 5)
+		_rust_coll_pts[8] = _skeleton.get_bone_global_pose(_bone_idx["RightHand"]).origin
+	if _bone_idx.has("LeftUpperLeg") and _bone_idx.has("LeftLowerLeg"):
+		flags |= (1 << 6)
+		_rust_coll_pts[9] = _skeleton.get_bone_global_pose(_bone_idx["LeftUpperLeg"]).origin
+		_rust_coll_pts[10] = _skeleton.get_bone_global_pose(_bone_idx["LeftLowerLeg"]).origin
+	if _bone_idx.has("RightUpperLeg") and _bone_idx.has("RightLowerLeg"):
+		flags |= (1 << 7)
+		_rust_coll_pts[11] = _skeleton.get_bone_global_pose(_bone_idx["RightUpperLeg"]).origin
+		_rust_coll_pts[12] = _skeleton.get_bone_global_pose(_bone_idx["RightLowerLeg"]).origin
+	if _bone_idx.has("Hips") and _bone_idx.has("Spine"):
+		flags |= (1 << 8)
+		_rust_coll_pts[13] = _skeleton.get_bone_global_pose(_bone_idx["Hips"]).origin
+		_rust_coll_pts[14] = _skeleton.get_bone_global_pose(_bone_idx["Spine"]).origin
+
+	if (_zone == "sleeves") and (keytar_mode == "front" or keytar_mode == "back") and _bone_idx.has("Spine"):
+		flags |= (1 << 9)
+		var kt_xform := _get_keytar_spine_frame()
+		if keytar_mode == "back":
+			if using_forma_keytar:
+				kt_xform = kt_xform * Transform3D(Basis(Vector3.UP, PI), Vector3(0.0, 0.06, 0.03))
+			else:
+				kt_xform = kt_xform * Transform3D(Basis(Vector3.UP, PI), Vector3(0.0, -0.06, 0.06))
+		_rust_coll_pts[15] = kt_xform.basis.x
+		_rust_coll_pts[16] = kt_xform.basis.y
+		_rust_coll_pts[17] = kt_xform.basis.z
+		_rust_coll_pts[18] = kt_xform.origin
+		_rust_coll_pts[19] = Vector3(0.050, -0.015, -0.176) if using_forma_keytar else Vector3(0.053, -0.020, -0.236 + keytar_snug_z)
+		_rust_coll_pts[20] = Vector3(0.282, 0.122, 0.042) if using_forma_keytar else Vector3(0.313, 0.136, 0.106)
+		_rust_coll_pts[21] = Vector3(-0.405, 0.002, -0.175) if using_forma_keytar else Vector3(-0.469, 0.025, -0.240 + keytar_snug_z)
+		_rust_coll_pts[22] = Vector3(0.226, 0.048, 0.032) if using_forma_keytar else Vector3(0.213, 0.093, 0.052)
+
+	return flags
+
+
+func _upload_rust_mesh() -> void:
+	_mesh.clear_surfaces()
+	for si in range(_surf_count):
+		var arr := []
+		arr.resize(Mesh.ARRAY_MAX)
+		arr[Mesh.ARRAY_VERTEX] = _rust_solver.get_surface_vertices(si)
+		arr[Mesh.ARRAY_NORMAL] = _rust_solver.get_surface_normals(si)
+		arr[Mesh.ARRAY_TEX_UV] = _uvs[si]
+		arr[Mesh.ARRAY_INDEX] = _idxs[si]
+		_mesh.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, arr)
+		if _mats[si] != null:
+			_mesh.surface_set_material(si, _mats[si])
+
+
 func reset_and_settle(keytar_mode: String, steps: int = 32, keytar_snug_z: float = 0.032, using_forma_keytar: bool = false) -> void:
 	if _skeleton == null or _n_part == 0:
+		return
+	if _rust_solver != null:
+		var g_skel := Vector3(0.0, -9.8, 0.0)
+		if _skeleton.is_inside_tree():
+			g_skel = _skeleton.global_transform.basis.orthonormalized().inverse() * Vector3(0.0, -9.8, 0.0)
+		var flags := _pack_rust_frame(keytar_mode, keytar_snug_z, using_forma_keytar)
+		for i in range(steps):
+			_rust_solver.step_sim(1.0 / 60.0, g_skel, _rust_bone_mats, _rust_coll_pts, flags, i == 0, i == steps - 1)
+		_upload_rust_mesh()
 		return
 	_eval_skin_positions()
 	_pos = _skin_pos.duplicate()
@@ -508,6 +677,14 @@ func reset_and_settle(keytar_mode: String, steps: int = 32, keytar_snug_z: float
 
 func step(delta: float, keytar_mode: String, keytar_snug_z: float = 0.032, using_forma_keytar: bool = false) -> void:
 	if _skeleton == null or _n_part == 0:
+		return
+	if _rust_solver != null:
+		var g_skel_r := Vector3(0.0, -9.8, 0.0)
+		if _skeleton.is_inside_tree():
+			g_skel_r = _skeleton.global_transform.basis.orthonormalized().inverse() * Vector3(0.0, -9.8, 0.0)
+		var flags := _pack_rust_frame(keytar_mode, keytar_snug_z, using_forma_keytar)
+		_rust_solver.step_sim(delta, g_skel_r, _rust_bone_mats, _rust_coll_pts, flags, false, true)
+		_upload_rust_mesh()
 		return
 	_eval_skin_positions()
 
@@ -549,6 +726,8 @@ func step(delta: float, keytar_mode: String, keytar_snug_z: float = 0.032, using
 	var check_keytar := (_zone == "sleeves") and (keytar_mode == "front" or keytar_mode == "back") and _bone_idx.has("Spine")
 	var kt_xform := Transform3D.IDENTITY
 	var kt_inv := Transform3D.IDENTITY
+	var l_arm_k := Vector3.ZERO
+	var r_arm_k := Vector3.ZERO
 	if check_keytar:
 		kt_xform = _get_keytar_spine_frame()
 		if keytar_mode == "back":
@@ -557,11 +736,15 @@ func step(delta: float, keytar_mode: String, keytar_snug_z: float = 0.032, using
 			else:
 				kt_xform = kt_xform * Transform3D(Basis(Vector3.UP, PI), Vector3(0.0, -0.06, 0.06))
 		kt_inv = kt_xform.affine_inverse()
+		var l_ref := lla.lerp(lha, 0.45) if has_lh else lla
+		var r_ref := rla.lerp(rha, 0.45) if has_rh else rla
+		l_arm_k = _r_tilt_t * (kt_inv * l_ref)
+		r_arm_k = _r_tilt_t * (kt_inv * r_ref)
 
 	var kt_body_c := Vector3(0.050, -0.015, -0.176) if using_forma_keytar else Vector3(0.053, -0.020, -0.236 + keytar_snug_z)
-	var kt_body_h := Vector3(0.276, 0.115, 0.035) if using_forma_keytar else Vector3(0.313, 0.136, 0.106)
+	var kt_body_h := Vector3(0.282, 0.122, 0.042) if using_forma_keytar else Vector3(0.313, 0.136, 0.106)
 	var kt_neck_c := Vector3(-0.405, 0.002, -0.175) if using_forma_keytar else Vector3(-0.469, 0.025, -0.240 + keytar_snug_z)
-	var kt_neck_h := Vector3(0.221, 0.043, 0.027) if using_forma_keytar else Vector3(0.213, 0.093, 0.052)
+	var kt_neck_h := Vector3(0.226, 0.048, 0.032) if using_forma_keytar else Vector3(0.213, 0.093, 0.052)
 
 	var n_sub := 2
 	var dt_sub := clampf(delta, 0.001, 0.033) / float(n_sub)
@@ -652,7 +835,7 @@ func step(delta: float, keytar_mode: String, keytar_snug_z: float = 0.032, using
 					has_ll, lla_leg, llb_leg,
 					has_rl, rla_leg, rlb_leg,
 					check_keytar, kt_xform, kt_inv,
-					kt_body_c, kt_body_h, kt_neck_c, kt_neck_h, keytar_mode,
+					kt_body_c, kt_body_h, kt_neck_c, kt_neck_h, l_arm_k, r_arm_k,
 					has_lu, lua, lla, has_lh, lha,
 					has_ru, rua, rla, has_rh, rha
 				)
@@ -672,7 +855,7 @@ func step(delta: float, keytar_mode: String, keytar_snug_z: float = 0.032, using
 					has_ll, lla_leg, llb_leg,
 					has_rl, rla_leg, rlb_leg,
 					check_keytar, kt_xform, kt_inv,
-					kt_body_c, kt_body_h, kt_neck_c, kt_neck_h, keytar_mode,
+					kt_body_c, kt_body_h, kt_neck_c, kt_neck_h, l_arm_k, r_arm_k,
 					has_lu, lua, lla, has_lh, lha,
 					has_ru, rua, rla, has_rh, rha
 				)
@@ -702,8 +885,18 @@ func _obb_pen(pt_sp: Vector3, center_k: Vector3, half_k: Vector3) -> float:
 
 
 func measure_max_penetration(keytar_mode: String = "none", keytar_snug_z: float = 0.04, using_forma_keytar: bool = false) -> Dictionary:
-	var out := {"arm": 0.0, "torso": 0.0, "keytar": 0.0, "leg": 0.0}
+	var out := {"arm": 0.0, "torso": 0.0, "keytar": 0.0, "leg": 0.0, "edge_keytar": 0.0}
 	if _skeleton == null or _n_part == 0:
+		return out
+	if _rust_solver != null:
+		var flags := _pack_rust_frame(keytar_mode, keytar_snug_z, using_forma_keytar)
+		var res: PackedFloat32Array = _rust_solver.measure_max_penetration(_rust_coll_pts, flags)
+		if res.size() >= 5:
+			out["arm"] = res[0]
+			out["torso"] = res[1]
+			out["keytar"] = res[2]
+			out["leg"] = res[3]
+			out["edge_keytar"] = res[4]
 		return out
 
 	var torso_top_key := "Chest" if _bone_idx.has("Chest") else "UpperChest"
@@ -745,9 +938,9 @@ func measure_max_penetration(keytar_mode: String = "none", keytar_snug_z: float 
 				kt_xform = kt_xform * Transform3D(Basis(Vector3.UP, PI), Vector3(0.0, -0.06, 0.06))
 		kt_inv = kt_xform.affine_inverse()
 	var kt_body_c := Vector3(0.050, -0.015, -0.176) if using_forma_keytar else Vector3(0.053, -0.020, -0.236 + keytar_snug_z)
-	var kt_body_h := Vector3(0.276, 0.115, 0.035) if using_forma_keytar else Vector3(0.313, 0.136, 0.106)
+	var kt_body_h := Vector3(0.282, 0.122, 0.042) if using_forma_keytar else Vector3(0.313, 0.136, 0.106)
 	var kt_neck_c := Vector3(-0.405, 0.002, -0.175) if using_forma_keytar else Vector3(-0.469, 0.025, -0.240 + keytar_snug_z)
-	var kt_neck_h := Vector3(0.221, 0.043, 0.027) if using_forma_keytar else Vector3(0.213, 0.093, 0.052)
+	var kt_neck_h := Vector3(0.226, 0.048, 0.032) if using_forma_keytar else Vector3(0.213, 0.093, 0.052)
 
 	var max_arm := 0.0
 	var max_torso := 0.0

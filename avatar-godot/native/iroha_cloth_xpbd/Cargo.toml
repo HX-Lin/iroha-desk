@@ -1,0 +1,15 @@
+[package]
+name = "iroha_cloth_xpbd"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+godot = "0.5.6"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1

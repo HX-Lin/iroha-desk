@@ -37,6 +37,7 @@ var _max_pen_after: float = 0.0
 var _max_cloth_arm_pen: float = 0.0
 var _max_cloth_torso_pen: float = 0.0
 var _max_cloth_keytar_pen: float = 0.0
+var _max_cloth_edge_keytar_pen: float = 0.0
 var _max_skirt_leg_pen: float = 0.0
 
 
@@ -727,6 +728,7 @@ func _apply_keyframe(intent_name: String, kf: Dictionary) -> void:
 		_max_cloth_arm_pen = maxf(_max_cloth_arm_pen, float(cpen.get("arm", 0.0)))
 		_max_cloth_torso_pen = maxf(_max_cloth_torso_pen, float(cpen.get("torso", 0.0)))
 		_max_cloth_keytar_pen = maxf(_max_cloth_keytar_pen, float(cpen.get("keytar", 0.0)))
+		_max_cloth_edge_keytar_pen = maxf(_max_cloth_edge_keytar_pen, float(cpen.get("edge_keytar", 0.0)))
 	if _skirt_xpbd != null:
 		var spen: Dictionary = _skirt_xpbd.measure_max_penetration(_keytar_mode, _keytar_snug_z, _using_forma_keytar)
 		_max_skirt_leg_pen = maxf(_max_skirt_leg_pen, float(spen.get("leg", 0.0)))
@@ -761,7 +763,7 @@ func _process(_delta: float) -> bool:
 			out_path = "/home/lin/data/workspace/Monorepo/motion-jepa/outputs/v2_expressive/jepa_v2_upright_preview.png"
 		_sheet.save_png(out_path)
 		print("Keytar arm clearance: max_pen_before=%.4f, max_pen_after=%.4f" % [_max_pen_before, _max_pen_after])
-		print("Cloth pen: arm=%.4f, torso=%.4f, keytar=%.4f, skirt_leg=%.4f" % [_max_cloth_arm_pen, _max_cloth_torso_pen, _max_cloth_keytar_pen, _max_skirt_leg_pen])
+		print("Cloth pen: arm=%.4f, torso=%.4f, keytar=%.4f, edge_keytar=%.4f, skirt_leg=%.4f" % [_max_cloth_arm_pen, _max_cloth_torso_pen, _max_cloth_keytar_pen, _max_cloth_edge_keytar_pen, _max_skirt_leg_pen])
 		if _cloth_frames > 0:
 			print("ClothXPBD dual-zone step: %.2f ms/frame" % [(float(_cloth_time_usec) / float(_cloth_frames)) / 1000.0])
 		print("Saved contact sheet -> ", out_path, " (", _sheet.get_width(), "x", _sheet.get_height(), ")")

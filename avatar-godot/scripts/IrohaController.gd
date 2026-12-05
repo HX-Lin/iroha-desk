@@ -826,12 +826,14 @@ func _init_skeleton_pose(root: Node) -> void:
 		var xpbd = ClothXPBDScript.new()
 		if xpbd.setup(_skeleton, sleeve_mesh_inst, _bone_idx, _bone_global_rest_basis, "sleeves"):
 			_cloth_xpbd = xpbd
-			print("[IrohaDesk] Initialized ClothXPBD for IrohaWideSleeves")
+			var backend := "Rust GDExtension (IrohaClothSolver)" if xpbd.is_rust_backend() else "GDScript"
+			print("[IrohaDesk] Initialized ClothXPBD for IrohaWideSleeves [%s]" % backend)
 	if skirt_mesh_inst != null:
 		var sxpbd = ClothXPBDScript.new()
 		if sxpbd.setup(_skeleton, skirt_mesh_inst, _bone_idx, _bone_global_rest_basis, "skirt"):
 			_skirt_xpbd = sxpbd
-			print("[IrohaDesk] Initialized ClothXPBD for IrohaSoftSkirt")
+			var sbackend := "Rust GDExtension (IrohaClothSolver)" if sxpbd.is_rust_backend() else "GDScript"
+			print("[IrohaDesk] Initialized ClothXPBD for IrohaSoftSkirt [%s]" % sbackend)
 
 	if _bone_idx.has("Spine"):
 		var has_forma_kt := ResourceLoader.exists("res://assets/models/iroha_keytar_forma.glb")

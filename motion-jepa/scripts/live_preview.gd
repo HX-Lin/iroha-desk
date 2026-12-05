@@ -43,6 +43,7 @@ var _g_was_pressed: bool = false
 var _max_cloth_arm_pen: float = 0.0
 var _max_cloth_torso_pen: float = 0.0
 var _max_cloth_keytar_pen: float = 0.0
+var _max_cloth_edge_keytar_pen: float = 0.0
 var _max_skirt_leg_pen: float = 0.0
 
 
@@ -771,6 +772,7 @@ func _apply_interpolated_frame(t: float, delta: float) -> void:
 		_max_cloth_arm_pen = maxf(_max_cloth_arm_pen, float(cpen.get("arm", 0.0)))
 		_max_cloth_torso_pen = maxf(_max_cloth_torso_pen, float(cpen.get("torso", 0.0)))
 		_max_cloth_keytar_pen = maxf(_max_cloth_keytar_pen, float(cpen.get("keytar", 0.0)))
+		_max_cloth_edge_keytar_pen = maxf(_max_cloth_edge_keytar_pen, float(cpen.get("edge_keytar", 0.0)))
 	if _skirt_xpbd != null:
 		_skirt_xpbd.step(delta, _keytar_mode, _keytar_snug_z, _using_forma_keytar)
 		var spen: Dictionary = _skirt_xpbd.measure_max_penetration(_keytar_mode, _keytar_snug_z, _using_forma_keytar)
@@ -787,7 +789,7 @@ func _apply_interpolated_frame(t: float, delta: float) -> void:
 func _process(delta: float) -> bool:
 	_frame_count += 1
 	if _quit_frames > 0 and _frame_count >= _quit_frames:
-		print("Live Cloth pen: arm=%.4f, torso=%.4f, keytar=%.4f, skirt_leg=%.4f" % [_max_cloth_arm_pen, _max_cloth_torso_pen, _max_cloth_keytar_pen, _max_skirt_leg_pen])
+		print("Live Cloth pen: arm=%.4f, torso=%.4f, keytar=%.4f, edge_keytar=%.4f, skirt_leg=%.4f" % [_max_cloth_arm_pen, _max_cloth_torso_pen, _max_cloth_keytar_pen, _max_cloth_edge_keytar_pen, _max_skirt_leg_pen])
 		quit(0)
 		return true
 
