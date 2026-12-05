@@ -157,7 +157,7 @@ impl DaemonClient {
             let payload = serde_json::to_string(&body).unwrap_or_else(|_| "{}".into());
             let res = ureq::post(&url)
                 .config()
-                .timeout_global(Some(Duration::from_secs(35)))
+                .timeout_global(Some(Duration::from_secs(95)))
                 .build()
                 .header("Content-Type", "application/json")
                 .send(payload.as_bytes());
@@ -228,7 +228,7 @@ impl DaemonClient {
             .unwrap_or_else(|_| "{}".into());
             let res = ureq::post(&url)
                 .config()
-                .timeout_global(Some(Duration::from_secs(35)))
+                .timeout_global(Some(Duration::from_secs(95)))
                 .build()
                 .header("Content-Type", "application/json")
                 .send(payload.as_bytes());

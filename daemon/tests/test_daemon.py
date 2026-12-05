@@ -324,3 +324,52 @@ def test_keytar_mode_endpoint(tmp_path: Path) -> None:
             assert res.json()["mode"] == mode
         bad = client.post("/keytar", json={"mode": "invalid"})
         assert bad.status_code == 422
+
+
+def test_chat_full_thinking_mode_and_reasoning_separation(tmp_path: Path, monkeypatch) -> None:
+    import httpx
+
+    monkeypatch.delenv("WAYLAND_DISPLAY", raising=False)
+    captured: list[dict] = []
+
+    class FakeResp:
+        def raise_for_status(self) -> None:
+            return None
+
+        def json(self) -> dict:
+            return {
+                "choices": [
+                    {
+                        "message": {
+                            "role": "assistant",
+                            "content": "<think>内部推导</think>答案是7.5度！",
+                            "reasoning_content": "先算时针每分钟0.5度，15分就是97.5度。",
+                        }
+                    }
+                ]
+            }
+
+    async def fake_post(self, url: str, json: dict | None = None, **kwargs):  # type: ignore[no-untyped-def]
+        captured.append({"url": url, "json": json})
+        return FakeResp()
+
+    monkeypatch.setattr(httpx.AsyncClient, "post", fake_post)
+
+    app = create_app(Settings(audio_tmp_dir=tmp_path, tts_backend="espeak-ng"))
+    with TestClient(app) as client:
+        h = client.get("/health").json()
+        assert h["chat_enable_thinking"] is True
+        assert h["chat_max_tokens"] == 2048
+
+        res = client.post("/chat", json={"message": "3点15分夹角多少", "speak": False})
+        assert res.status_code == 200
+        body = res.json()
+        assert body["thinking_enabled"] is True
+        assert body["reply"] == "答案是7.5度！"
+        assert "<think>" not in body["reply"]
+        assert "97.5度" in body["reasoning"]
+
+        assert len(captured) == 1
+        sent = captured[0]["json"]
+        assert sent["chat_template_kwargs"] == {"enable_thinking": True}
+        assert sent["max_tokens"] == 2048

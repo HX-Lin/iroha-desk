@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import os
 import random
+import re
 import shutil
 import signal
 import time
@@ -51,6 +52,8 @@ class ChatRequest(BaseModel):
     language: str | None = None
     desktop_notify: bool = False
     clear_history: bool = False
+    enable_thinking: bool | None = None
+    max_tokens: int | None = None
 
 
 class VoiceStopRequest(BaseModel):
@@ -235,6 +238,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             "watcher_backend": watcher.backend,
             "other_window_count": watcher.other_window_count,
             "lswt_available": shutil.which("lswt") is not None,
+            "chat_enable_thinking": cfg.chat_enable_thinking,
+            "chat_max_tokens": cfg.chat_max_tokens,
         }
 
     @app.get("/windows")
@@ -388,6 +393,20 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             desktop_notify=req.desktop_notify,
         )
 
+    def _extract_reply_and_reasoning(msg: dict) -> tuple[str, str]:
+        content = str(msg.get("content") or "")
+        reasoning = str(msg.get("reasoning_content") or "").strip()
+        think_blocks = re.findall(r"<think>(.*?)</think>", content, flags=re.DOTALL)
+        if think_blocks:
+            if not reasoning:
+                reasoning = "\n".join(b.strip() for b in think_blocks if b.strip()).strip()
+            content = re.sub(r"<think>.*?</think>", "", content, flags=re.DOTALL)
+        reply = content.strip()
+        if not reply and reasoning:
+            lines = [ln.strip() for ln in reasoning.splitlines() if ln.strip()]
+            reply = lines[-1] if lines else reasoning
+        return reply, reasoning
+
     async def _run_chat(
         message: str,
         system_prompt: str | None = None,
@@ -395,26 +414,31 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         language: str | None = None,
         desktop_notify: bool = False,
         clear_history: bool = False,
+        enable_thinking: bool | None = None,
+        max_tokens: int | None = None,
     ) -> dict:
         if clear_history:
             chat_history.clear()
+        use_thinking = cfg.chat_enable_thinking if enable_thinking is None else enable_thinking
+        max_tok = max_tokens or cfg.chat_max_tokens
         sys_prompt = system_prompt or "你是桌面数字人酒寄彩叶，请用简洁自然的中文回复用户。"
         messages = [{"role": "system", "content": sys_prompt}, *chat_history[-12:], {"role": "user", "content": message}]
         payload = {
             "model": cfg.llama_model,
             "temperature": 0.4,
-            "max_tokens": 256,
-            "chat_template_kwargs": {"enable_thinking": False},
+            "max_tokens": max_tok,
+            "chat_template_kwargs": {"enable_thinking": use_thinking},
             "messages": messages,
         }
         try:
-            async with httpx.AsyncClient(timeout=30.0) as client:
+            async with httpx.AsyncClient(timeout=cfg.chat_timeout_sec) as client:
                 resp = await client.post(
                     f"{cfg.llama_base_url.rstrip('/')}/chat/completions",
                     json=payload,
                 )
                 resp.raise_for_status()
-                reply_text = resp.json()["choices"][0]["message"]["content"].strip()
+                msg_obj = resp.json()["choices"][0]["message"]
+                reply_text, reasoning_text = _extract_reply_and_reasoning(msg_obj)
         except Exception as exc:
             raise HTTPException(status_code=502, detail=f"LFM3 request failed: {exc}") from exc
 
@@ -435,7 +459,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 speak=True,
                 desktop_notify=desktop_notify,
             )
-        return {"reply": reply_text, "speech": speech}
+        return {
+            "reply": reply_text,
+            "reasoning": reasoning_text,
+            "thinking_enabled": use_thinking,
+            "speech": speech,
+        }
 
     @app.post("/chat")
     async def chat(req: ChatRequest) -> dict:
@@ -446,6 +475,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             language=req.language,
             desktop_notify=req.desktop_notify,
             clear_history=req.clear_history,
+            enable_thinking=req.enable_thinking,
+            max_tokens=req.max_tokens,
         )
 
     @app.get("/voice/status")

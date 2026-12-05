@@ -154,7 +154,7 @@ test_cmd() {
 
 chat_cmd() {
   local msg="${1:-你好彩叶，简单介绍一下你自己吧！}"
-  python3 -c 'import json,sys,urllib.request; req=urllib.request.Request("http://127.0.0.1:9090/chat", data=json.dumps({"message":sys.argv[1]}).encode(), headers={"Content-Type":"application/json"}); print(urllib.request.urlopen(req, timeout=35).read().decode())' "$msg"
+  python3 -c 'import json,sys,urllib.request; req=urllib.request.Request("http://127.0.0.1:9090/chat", data=json.dumps({"message":sys.argv[1]}).encode(), headers={"Content-Type":"application/json"}); print(urllib.request.urlopen(req, timeout=95).read().decode())' "$msg"
 }
 
 case "${1:-}" in

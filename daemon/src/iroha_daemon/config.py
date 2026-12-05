@@ -14,6 +14,11 @@ class Settings:
     llama_base_url: str = os.getenv("LLAMA_BASE_URL", "http://127.0.0.1:8081/v1")
     llama_model: str = os.getenv("LLAMA_MODEL", "LiquidAI/LFM3-VL-2B-GGUF:Q4_0")
     llama_timeout_sec: float = float(os.getenv("LLAMA_TIMEOUT_SEC", "8.0"))
+    chat_enable_thinking: bool = (
+        os.getenv("IROHA_CHAT_THINKING", "1").strip().lower() not in ("0", "false", "no", "off")
+    )
+    chat_max_tokens: int = int(os.getenv("IROHA_CHAT_MAX_TOKENS", "2048"))
+    chat_timeout_sec: float = float(os.getenv("IROHA_CHAT_TIMEOUT_SEC", "90.0"))
     default_language: str = os.getenv("IROHA_LANG", "ja")
     tts_backend: str = os.getenv("TTS_BACKEND", "auto")
     genie_tts_url: str = os.getenv("GENIE_TTS_URL", "")
