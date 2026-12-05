@@ -1,0 +1,65 @@
+# VRM / PMX character assets (non-commercial personal license, local only)
+*.vrm
+*.vrm.import
+*.pmx
+*.vrma
+*.fbx
+avatar-godot/assets/models/*.zip
+avatar-godot/assets/models/*_terms.txt
+
+# Godot cache
+avatar-godot/.godot/
+
+# Daemon temporary synthesized audio & local Kokoro INT8 models
+daemon/tmp_audio/
+daemon/models/
+*.wav
+*.mp3
+*.ogg
+*.pcm
+
+# Python / Node environments & caches
+.venv/
+**/.venv/
+**/__pycache__/
+*.pyc
+.pytest_cache/
+**/.pytest_cache/
+node_modules/
+
+# Third-party reference clones
+third_party/*
+!third_party/README.md
+
+# Runtime agent state & SQLite artifacts
+*.db
+*.db-wal
+*.db-shm
+.agent-state.db*
+
+# TTS runtime data, weights, and personal voice clips
+tts/data/
+tts/models/
+tts/CharacterModels/
+tts/tmp_audio/
+tts/voices/*/refs/
+tts/voices/*/voice_profile.json
+tts/piper_iroha/dataset/
+tts/piper_iroha/work/
+tts/piper_iroha/output/
+*.onnx
+*.pt
+*.pth
+*.ckpt
+*.safetensors
+*.bin
+*.npy
+*.npz
+*.gguf
+*.tar.gz
+*.zip
+
+# Motion-JEPA datasets, checkpoints, and training outputs
+motion-jepa/data/
+motion-jepa/checkpoints/
+motion-jepa/outputs/

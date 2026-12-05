@@ -1,0 +1,597 @@
+from __future__ import annotations
+
+import asyncio
+import os
+import random
+import shutil
+import signal
+import time
+from contextlib import asynccontextmanager
+from typing import Literal
+
+import httpx
+from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
+from pydantic import BaseModel
+
+from .config import Settings
+from .motion import MotionEngine
+from .rewriter import PersonaRewriter
+from .stt import STTEngine
+from .tts import TTSEngine
+from .workspace_watcher import WorkspaceWatcher
+
+
+class NotifyRequest(BaseModel):
+    title: str = "系统通知"
+    message: str
+    source: str = "agent"
+    emotion: str = "neutral"
+    language: str | None = None
+    rewrite: bool = True
+    speak: bool = True
+    desktop_notify: bool = True
+
+
+class StateRequest(BaseModel):
+    state: Literal["FULL", "DOCKED", "SLEEP"]
+
+
+class WorkspaceRequest(BaseModel):
+    busy: bool | None = None
+
+
+class HibernateRequest(BaseModel):
+    stop_llama: bool = False
+
+
+class ChatRequest(BaseModel):
+    message: str
+    system_prompt: str | None = None
+    speak: bool = True
+    language: str | None = None
+    desktop_notify: bool = False
+    clear_history: bool = False
+
+
+class VoiceStopRequest(BaseModel):
+    auto_chat: bool = True
+    language: str | None = None
+    speak: bool = True
+
+
+class MotionModeRequest(BaseModel):
+    mode: Literal["dialogue_only", "idle_gentle", "active"]
+
+
+class MotionPlayRequest(BaseModel):
+    intent: str = "wave"
+    frames: int = 64
+
+
+class WebSocketHub:
+    def __init__(self) -> None:
+        self._clients: set[WebSocket] = set()
+
+    async def connect(self, ws: WebSocket) -> None:
+        await ws.accept()
+        self._clients.add(ws)
+
+    def disconnect(self, ws: WebSocket) -> None:
+        self._clients.discard(ws)
+
+    async def broadcast(self, payload: dict) -> None:
+        dead: list[WebSocket] = []
+        for client in list(self._clients):
+            try:
+                await client.send_json(payload)
+            except Exception:
+                dead.append(client)
+        for client in dead:
+            self._clients.discard(client)
+
+    @property
+    def client_count(self) -> int:
+        return len(self._clients)
+
+
+def create_app(settings: Settings | None = None) -> FastAPI:
+    cfg = settings or Settings()
+    hub = WebSocketHub()
+    rewriter = PersonaRewriter(cfg.llama_base_url, cfg.llama_model, cfg.llama_timeout_sec)
+    tts = TTSEngine(
+        tmp_dir=cfg.audio_tmp_dir,
+        backend=cfg.tts_backend,
+        piper_model_path=cfg.piper_model_path,
+        kokoro_model_path=cfg.kokoro_model_path,
+        genie_tts_url=cfg.genie_tts_url,
+        kokoro_dir=cfg.kokoro_dir,
+        kokoro_voice_ja=cfg.kokoro_voice_ja,
+        kokoro_voice_zh=cfg.kokoro_voice_zh,
+        kokoro_voice_en=cfg.kokoro_voice_en,
+        idle_unload_sec=cfg.tts_idle_unload_sec,
+        piper_plus_dir=cfg.piper_plus_dir,
+        piper_plus_fallback_repo=cfg.piper_plus_fallback_repo,
+    )
+    stt = STTEngine(
+        tmp_dir=cfg.audio_tmp_dir,
+        model_size=os.getenv("IROHA_STT_MODEL", "base"),
+        idle_unload_sec=cfg.tts_idle_unload_sec,
+    )
+    motion = MotionEngine(
+        runtime_dir=cfg.motion_runtime_dir,
+        idle_unload_sec=cfg.tts_idle_unload_sec,
+    )
+    chat_history: list[dict[str, str]] = []
+    autonomous_mode = (
+        cfg.autonomous_mode
+        if cfg.autonomous_mode in ("dialogue_only", "idle_gentle", "active")
+        else "idle_gentle"
+    )
+    current_avatar_state = "FULL"
+    last_interaction_ts = 0.0
+
+    async def _on_workspace_change(busy: bool) -> None:
+        await hub.broadcast({"type": "workspace_busy", "busy": busy})
+
+    watcher = WorkspaceWatcher(cfg.avatar_app_ids, cfg.workspace_poll_sec, _on_workspace_change)
+
+    @asynccontextmanager
+    async def lifespan(_: FastAPI):
+        watcher.start()
+        stop_idle = asyncio.Event()
+
+        async def _idle_tts_loop() -> None:
+            while not stop_idle.is_set():
+                try:
+                    await tts.maybe_unload_idle()
+                    await stt.maybe_unload_idle()
+                    await motion.maybe_unload_idle()
+                except Exception:
+                    pass
+                try:
+                    await asyncio.wait_for(stop_idle.wait(), timeout=15.0)
+                except asyncio.TimeoutError:
+                    pass
+
+        async def _autonomous_idle_loop() -> None:
+            idle_intents = ["nod", "thinking", "wave", "stroll", "turn", "happy", "squat"]
+            idle_weights = [0.25, 0.20, 0.15, 0.15, 0.10, 0.10, 0.05]
+            first_tick = True
+            while not stop_idle.is_set():
+                interval = 6.0 if first_tick else (8.0 if autonomous_mode == "active" else 14.0)
+                first_tick = False
+                try:
+                    await asyncio.wait_for(stop_idle.wait(), timeout=interval)
+                    break
+                except asyncio.TimeoutError:
+                    pass
+                if (
+                    autonomous_mode == "dialogue_only"
+                    or not motion.is_available
+                    or hub.client_count <= 0
+                    or current_avatar_state == "SLEEP"
+                    or (time.monotonic() - last_interaction_ts) <= 10.0
+                ):
+                    continue
+                try:
+                    intent = random.choices(idle_intents, weights=idle_weights, k=1)[0]
+                    m_payload = await motion.generate(intent, n_frames=64)
+                    if m_payload is not None:
+                        print(f"[iroha-daemon] idle_auto -> {intent} ({len(m_payload['frames'])}f)", flush=True)
+                        await hub.broadcast({"source": "idle_auto", **m_payload})
+                except Exception:
+                    pass
+
+        idle_task = asyncio.create_task(_idle_tts_loop())
+        auto_task = asyncio.create_task(_autonomous_idle_loop())
+        try:
+            yield
+        finally:
+            stop_idle.set()
+            await idle_task
+            await auto_task
+            await watcher.stop()
+
+    app = FastAPI(title="Iroha Desk Steward Daemon", version="0.2.0", lifespan=lifespan)
+    app.state.hub = hub
+    app.state.watcher = watcher
+    app.state.settings = cfg
+    app.state.tts = tts
+    app.state.stt = stt
+    app.state.motion = motion
+
+    @app.get("/health")
+    async def health() -> dict:
+        return {
+            "status": "ok",
+            "ws_clients": hub.client_count,
+            "tts_backend": tts.detect_backend(),
+            "tts_voice_mode": tts.active_voice_mode,
+            "tts_loaded": tts.is_loaded,
+            "stt_loaded": stt.is_loaded,
+            "motion_available": motion.is_available,
+            "motion_loaded": motion.is_loaded,
+            "autonomous_mode": autonomous_mode,
+            "voice_recording": stt.is_recording,
+            "default_language": cfg.default_language,
+            "genie_tts_url": cfg.genie_tts_url,
+            "workspace_busy": watcher.last_busy,
+            "watcher_backend": watcher.backend,
+            "other_window_count": watcher.other_window_count,
+            "lswt_available": shutil.which("lswt") is not None,
+        }
+
+    @app.get("/windows")
+    async def windows() -> dict:
+        await watcher.probe_once()
+        return {
+            "backend": watcher.backend,
+            "busy": watcher.last_busy,
+            "other_window_count": watcher.other_window_count,
+            "windows": watcher.last_windows,
+        }
+
+    @app.get("/resources")
+    async def resources() -> dict:
+        rss_mb = 0.0
+        try:
+            for line in open("/proc/self/status", encoding="utf-8"):
+                if line.startswith("VmRSS:"):
+                    rss_mb = round(int(line.split()[1]) / 1024.0, 1)
+                    break
+        except Exception:
+            pass
+
+        gpu_info = ""
+        if shutil.which("nvidia-smi"):
+            try:
+                proc = await asyncio.create_subprocess_exec(
+                    "nvidia-smi",
+                    "--query-gpu=memory.used,memory.total,utilization.gpu",
+                    "--format=csv,noheader",
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.DEVNULL,
+                )
+                out, _ = await asyncio.wait_for(proc.communicate(), timeout=2.0)
+                if proc.returncode == 0:
+                    gpu_info = out.decode("utf-8", errors="replace").strip()
+            except Exception:
+                pass
+
+        return {
+            "daemon_rss_mb": rss_mb,
+            "tts_loaded": tts.is_loaded,
+            "tts_voice_mode": tts.active_voice_mode,
+            "tts_idle_unload_sec": cfg.tts_idle_unload_sec,
+            "stt_loaded": stt.is_loaded,
+            "motion_available": motion.is_available,
+            "motion_loaded": motion.is_loaded,
+            "autonomous_mode": autonomous_mode,
+            "voice_recording": stt.is_recording,
+            "ws_clients": hub.client_count,
+            "workspace_busy": watcher.last_busy,
+            "gpu": gpu_info,
+        }
+
+    @app.websocket("/ws")
+    async def websocket_endpoint(ws: WebSocket) -> None:
+        await hub.connect(ws)
+        await ws.send_json({"type": "workspace_busy", "busy": watcher.last_busy})
+        try:
+            while True:
+                await ws.receive_text()
+        except WebSocketDisconnect:
+            hub.disconnect(ws)
+
+    async def _dispatch_notification(
+        title: str,
+        message: str,
+        source: str = "agent",
+        emotion: str = "neutral",
+        language: str | None = None,
+        rewrite: bool = True,
+        speak: bool = True,
+        desktop_notify: bool = True,
+    ) -> dict:
+        nonlocal last_interaction_ts
+        last_interaction_ts = time.monotonic()
+        lang = (language or cfg.default_language).strip().lower()
+        rw = await rewriter.rewrite(
+            title=title,
+            message=message,
+            requested_emotion=emotion,
+            enable_llm=rewrite,
+            language=lang,
+        )
+
+        tts_out = (
+            await tts.synthesize(rw.spoken_text, emotion=rw.emotion, language=lang)
+            if speak
+            else None
+        )
+        duration_hint = (
+            tts_out.duration_sec if tts_out else max(2.0, min(len(rw.spoken_text) * 0.14, 8.0))
+        )
+
+        if motion.is_available and rw.motion != "idle":
+            try:
+                m_payload = await motion.generate(rw.motion, n_frames=64)
+                if m_payload is not None:
+                    await hub.broadcast({"source": source, **m_payload})
+            except Exception:
+                pass
+
+        ws_payload = {
+            "type": "speak",
+            "text": rw.spoken_text,
+            "display_text": rw.display_text,
+            "emotion": rw.emotion,
+            "motion": rw.motion,
+            "language": lang,
+            "source": source,
+            "audio_path": tts_out.audio_path if tts_out else "",
+            "duration_hint": duration_hint,
+        }
+        await hub.broadcast(ws_payload)
+
+        if desktop_notify and shutil.which("notify-send"):
+            try:
+                proc = await asyncio.create_subprocess_exec(
+                    "notify-send",
+                    title,
+                    rw.display_text,
+                    stdout=asyncio.subprocess.DEVNULL,
+                    stderr=asyncio.subprocess.DEVNULL,
+                )
+                await asyncio.wait_for(proc.wait(), timeout=2.0)
+            except Exception:
+                pass
+
+        return {
+            "status": "dispatched",
+            "spoken_text": rw.spoken_text,
+            "display_text": rw.display_text,
+            "emotion": rw.emotion,
+            "language": lang,
+            "rewritten_by_llm": rw.rewritten_by_llm,
+            "audio_path": tts_out.audio_path if tts_out else "",
+            "tts_backend": tts_out.backend if tts_out else "none",
+            "ws_clients": hub.client_count,
+        }
+
+    @app.post("/notify")
+    async def notify(req: NotifyRequest) -> dict:
+        return await _dispatch_notification(
+            title=req.title,
+            message=req.message,
+            source=req.source,
+            emotion=req.emotion,
+            language=req.language,
+            rewrite=req.rewrite,
+            speak=req.speak,
+            desktop_notify=req.desktop_notify,
+        )
+
+    async def _run_chat(
+        message: str,
+        system_prompt: str | None = None,
+        speak: bool = True,
+        language: str | None = None,
+        desktop_notify: bool = False,
+        clear_history: bool = False,
+    ) -> dict:
+        if clear_history:
+            chat_history.clear()
+        sys_prompt = system_prompt or "你是桌面数字人酒寄彩叶，请用简洁自然的中文回复用户。"
+        messages = [{"role": "system", "content": sys_prompt}, *chat_history[-12:], {"role": "user", "content": message}]
+        payload = {
+            "model": cfg.llama_model,
+            "temperature": 0.4,
+            "max_tokens": 256,
+            "chat_template_kwargs": {"enable_thinking": False},
+            "messages": messages,
+        }
+        try:
+            async with httpx.AsyncClient(timeout=30.0) as client:
+                resp = await client.post(
+                    f"{cfg.llama_base_url.rstrip('/')}/chat/completions",
+                    json=payload,
+                )
+                resp.raise_for_status()
+                reply_text = resp.json()["choices"][0]["message"]["content"].strip()
+        except Exception as exc:
+            raise HTTPException(status_code=502, detail=f"LFM3 request failed: {exc}") from exc
+
+        chat_history.append({"role": "user", "content": message})
+        chat_history.append({"role": "assistant", "content": reply_text})
+        if len(chat_history) > 12:
+            del chat_history[:-12]
+
+        speech = None
+        if speak and reply_text:
+            speech = await _dispatch_notification(
+                title="彩叶回复",
+                message=reply_text,
+                source="chat",
+                emotion="neutral",
+                language=language,
+                rewrite=True,
+                speak=True,
+                desktop_notify=desktop_notify,
+            )
+        return {"reply": reply_text, "speech": speech}
+
+    @app.post("/chat")
+    async def chat(req: ChatRequest) -> dict:
+        return await _run_chat(
+            message=req.message,
+            system_prompt=req.system_prompt,
+            speak=req.speak,
+            language=req.language,
+            desktop_notify=req.desktop_notify,
+            clear_history=req.clear_history,
+        )
+
+    @app.get("/voice/status")
+    async def voice_status() -> dict:
+        return {
+            "recording": stt.is_recording,
+            "stt_loaded": stt.is_loaded,
+            "stt_model": stt.model_size,
+            "recorder": stt.detect_recorder(),
+        }
+
+    @app.post("/voice/start")
+    async def voice_start() -> dict:
+        recorder = await stt.start_recording()
+        if recorder is None:
+            raise HTTPException(status_code=503, detail="No PipeWire/PulseAudio recorder (pw-record/parecord) found.")
+        await hub.broadcast({"type": "listening", "active": True})
+        return {"status": "recording", "recorder": recorder}
+
+    @app.post("/voice/stop")
+    async def voice_stop(req: VoiceStopRequest | None = None) -> dict:
+        opts = req or VoiceStopRequest()
+        out = await stt.stop_and_transcribe(language=opts.language)
+        await hub.broadcast({"type": "listening", "active": False})
+        if not out.text:
+            return {"ok": False, "text": "", "language": out.language, "duration_sec": out.duration_sec, "error": "no_speech"}
+        if not opts.auto_chat:
+            return {"ok": True, "text": out.text, "language": out.language, "duration_sec": out.duration_sec}
+        chat_res = await _run_chat(
+            message=out.text,
+            speak=opts.speak,
+            language=opts.language,
+            desktop_notify=False,
+        )
+        return {
+            "ok": True,
+            "text": out.text,
+            "language": out.language,
+            "duration_sec": out.duration_sec,
+            "reply": chat_res["reply"],
+            "speech": chat_res["speech"],
+        }
+
+    @app.post("/v1/chat/completions")
+    async def openai_chat_proxy(request: Request) -> dict:
+        body = await request.json()
+        try:
+            async with httpx.AsyncClient(timeout=60.0) as client:
+                resp = await client.post(
+                    f"{cfg.llama_base_url.rstrip('/')}/chat/completions",
+                    json=body,
+                )
+                resp.raise_for_status()
+                data = resp.json()
+        except Exception as exc:
+            raise HTTPException(status_code=502, detail=f"LFM3 proxy failed: {exc}") from exc
+
+        if request.headers.get("x-iroha-speak", "1") != "0":
+            try:
+                content = str(data["choices"][0]["message"].get("content") or "").strip()
+                if content:
+                    asyncio.create_task(
+                        _dispatch_notification(
+                            title="AI 回复",
+                            message=content,
+                            source="v1-proxy",
+                            emotion="neutral",
+                            rewrite=True,
+                            speak=True,
+                            desktop_notify=False,
+                        )
+                    )
+            except Exception:
+                pass
+        return data
+
+    @app.get("/motion/status")
+    async def motion_status() -> dict:
+        return {
+            "available": motion.is_available,
+            "loaded": motion.is_loaded,
+            "autonomous_mode": autonomous_mode,
+            "intents": motion.available_intents,
+            "runtime_dir": str(cfg.motion_runtime_dir),
+        }
+
+    @app.post("/motion/mode")
+    async def set_motion_mode(req: MotionModeRequest) -> dict:
+        nonlocal autonomous_mode
+        autonomous_mode = req.mode
+        return {"status": "ok", "autonomous_mode": autonomous_mode}
+
+    @app.post("/motion/play")
+    async def play_motion(req: MotionPlayRequest) -> dict:
+        if not motion.is_available:
+            raise HTTPException(status_code=503, detail="Motion ONNX runtime bundle not found.")
+        n_frames = max(16, min(req.frames, 128))
+        m_payload = await motion.generate(req.intent, n_frames=n_frames)
+        if m_payload is None:
+            raise HTTPException(status_code=500, detail="Motion generation failed.")
+        await hub.broadcast({"source": "manual", **m_payload})
+        return {
+            "status": "ok",
+            "intent": m_payload["intent"],
+            "frames": len(m_payload["frames"]),
+            "ws_clients": hub.client_count,
+        }
+
+    @app.post("/state")
+    async def set_state(req: StateRequest) -> dict:
+        nonlocal current_avatar_state
+        current_avatar_state = req.state
+        await hub.broadcast({"type": "set_state", "state": req.state})
+        return {"status": "ok", "state": req.state, "ws_clients": hub.client_count}
+
+    @app.post("/workspace")
+    async def set_workspace(req: WorkspaceRequest) -> dict:
+        busy = await watcher.set_manual_override(req.busy)
+        return {"status": "ok", "busy": busy, "manual_override": watcher.manual_override}
+
+    @app.post("/tts/unload")
+    async def unload_tts() -> dict:
+        unloaded = await tts.unload()
+        return {"status": "ok", "unloaded": unloaded, "tts_loaded": tts.is_loaded}
+
+    @app.post("/tts/reload")
+    async def reload_tts() -> dict:
+        unloaded = await tts.unload()
+        return {
+            "status": "ok",
+            "reloaded": True,
+            "previous_unloaded": unloaded,
+            "tts_voice_mode": tts.active_voice_mode,
+        }
+
+    @app.post("/hibernate")
+    async def hibernate(req: HibernateRequest) -> dict:
+        nonlocal current_avatar_state
+        current_avatar_state = "SLEEP"
+        await hub.broadcast({"type": "set_state", "state": "SLEEP"})
+        tts_unloaded = await tts.unload()
+        await stt.unload()
+        await motion.unload()
+        if not tts_unloaded and cfg.genie_tts_url:
+            try:
+                async with httpx.AsyncClient(timeout=2.0) as client:
+                    resp = await client.post(f"{cfg.genie_tts_url.rstrip('/')}/unload")
+                    tts_unloaded = resp.status_code == 200
+            except Exception:
+                pass
+        llama_stopped = False
+        if req.stop_llama and cfg.llama_pid_file.exists():
+            try:
+                pid = int(cfg.llama_pid_file.read_text().strip())
+                os.kill(pid, signal.SIGTERM)
+                cfg.llama_pid_file.unlink(missing_ok=True)
+                llama_stopped = True
+            except Exception:
+                pass
+        return {"status": "hibernated", "tts_unloaded": tts_unloaded, "llama_stopped": llama_stopped}
+
+    return app
+
+
+app = create_app()

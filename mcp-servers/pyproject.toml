@@ -1,0 +1,27 @@
+[project]
+name = "iroha-mcp"
+version = "0.1.0"
+description = "Custom MCP servers for Pi and Antigravity multi-agent & Computer Use workflows"
+requires-python = ">=3.11,<3.14"
+dependencies = [
+    "mcp>=1.2.0",
+    "httpx>=0.27.0",
+    "pillow>=11.0.0",
+]
+
+[dependency-groups]
+dev = [
+    "pytest>=8.3.0",
+    "pytest-asyncio>=0.24.0",
+]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/iroha_mcp"]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+testpaths = ["tests"]

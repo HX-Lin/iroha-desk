@@ -1,0 +1,56 @@
+{
+  "mcpServers": {
+    "filesystem": {
+      "command": "npx",
+      "args": [
+        "-y",
+        "@modelcontextprotocol/server-filesystem",
+        "/home/lin/data/workspace/Monorepo"
+      ]
+    },
+    "iroha-agent-state": {
+      "command": "uv",
+      "args": [
+        "--directory",
+        "/home/lin/data/workspace/Monorepo/mcp-servers",
+        "run",
+        "python",
+        "-m",
+        "iroha_mcp.agent_state_mcp"
+      ]
+    },
+    "iroha-avatar-notify": {
+      "command": "uv",
+      "args": [
+        "--directory",
+        "/home/lin/data/workspace/Monorepo/mcp-servers",
+        "run",
+        "python",
+        "-m",
+        "iroha_mcp.avatar_notify_mcp"
+      ]
+    },
+    "iroha-tmux-runner": {
+      "command": "uv",
+      "args": [
+        "--directory",
+        "/home/lin/data/workspace/Monorepo/mcp-servers",
+        "run",
+        "python",
+        "-m",
+        "iroha_mcp.tmux_runner_mcp"
+      ]
+    },
+    "iroha-desktop-click": {
+      "command": "uv",
+      "args": [
+        "--directory",
+        "/home/lin/data/workspace/Monorepo/mcp-servers",
+        "run",
+        "python",
+        "-m",
+        "iroha_mcp.desktop_click_mcp"
+      ]
+    }
+  }
+}

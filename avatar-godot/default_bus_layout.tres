@@ -1,0 +1,10 @@
+[gd_resource type="AudioBusLayout" format=3]
+
+[sub_resource type="AudioEffectSpectrumAnalyzer" id="AudioEffectSpectrumAnalyzer_1"]
+resource_name = "SpectrumAnalyzer"
+buffer_length = 0.1
+fft_size = 2
+
+[resource]
+bus/0/effect/0/effect = SubResource("AudioEffectSpectrumAnalyzer_1")
+bus/0/effect/0/enabled = true

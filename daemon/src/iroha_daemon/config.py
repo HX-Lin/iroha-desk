@@ -1,0 +1,49 @@
+from __future__ import annotations
+
+import os
+from dataclasses import dataclass, field
+from pathlib import Path
+
+ROOT_DAEMON = Path(__file__).resolve().parents[2]
+
+
+@dataclass(slots=True)
+class Settings:
+    host: str = os.getenv("DAEMON_HOST", "127.0.0.1")
+    port: int = int(os.getenv("DAEMON_PORT", "9090"))
+    llama_base_url: str = os.getenv("LLAMA_BASE_URL", "http://127.0.0.1:8081/v1")
+    llama_model: str = os.getenv("LLAMA_MODEL", "LiquidAI/LFM3-VL-2B-GGUF:Q4_0")
+    llama_timeout_sec: float = float(os.getenv("LLAMA_TIMEOUT_SEC", "8.0"))
+    default_language: str = os.getenv("IROHA_LANG", "ja")
+    tts_backend: str = os.getenv("TTS_BACKEND", "auto")
+    genie_tts_url: str = os.getenv("GENIE_TTS_URL", "")
+    kokoro_dir: Path = Path(os.getenv("KOKORO_MODEL_DIR", str(ROOT_DAEMON / "models" / "kokoro")))
+    kokoro_voice_ja: str = os.getenv("KOKORO_VOICE_JA", "jf_alpha")
+    kokoro_voice_zh: str = os.getenv("KOKORO_VOICE_ZH", "jf_alpha")
+    kokoro_voice_en: str = os.getenv("KOKORO_VOICE_EN", "jf_alpha")
+    tts_idle_unload_sec: float = float(os.getenv("IROHA_TTS_IDLE_UNLOAD_SEC", "180"))
+    piper_plus_dir: Path = Path(
+        os.getenv("PIPER_PLUS_MODEL_DIR", str(ROOT_DAEMON / "models" / "iroha_piper"))
+    )
+    piper_plus_fallback_repo: str = os.getenv(
+        "PIPER_PLUS_FALLBACK_REPO", "ayousanz/piper-plus-tsukuyomi-chan"
+    )
+    piper_model_path: str = os.getenv("PIPER_MODEL_PATH", "")
+    kokoro_model_path: str = os.getenv("KOKORO_MODEL_PATH", "")
+    audio_tmp_dir: Path = Path(os.getenv("AUDIO_TMP_DIR", str(ROOT_DAEMON / "tmp_audio")))
+    workspace_poll_sec: float = float(os.getenv("WORKSPACE_POLL_SEC", "0.5"))
+    avatar_app_ids: tuple[str, ...] = field(
+        default_factory=lambda: tuple(
+            s.strip().lower()
+            for s in os.getenv("AVATAR_APP_IDS", "irohadesk,godot,godot4").split(",")
+            if s.strip()
+        )
+    )
+    llama_pid_file: Path = Path(os.getenv("LLAMA_PID_FILE", "/tmp/iroha-llama.pid"))
+    motion_runtime_dir: Path = Path(
+        os.getenv(
+            "IROHA_MOTION_RUNTIME_DIR",
+            str(ROOT_DAEMON.parent / "motion-jepa" / "outputs" / "v3_graceful" / "runtime"),
+        )
+    )
+    autonomous_mode: str = os.getenv("IROHA_AUTONOMOUS_MODE", "idle_gentle")

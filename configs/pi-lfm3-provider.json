@@ -1,0 +1,19 @@
+{
+  "providers": {
+    "local-lfm3": {
+      "baseUrl": "http://127.0.0.1:8081/v1",
+      "api": "openai-completions",
+      "apiKey": "local-no-key-needed",
+      "models": [
+        {
+          "id": "LiquidAI/LFM3-VL-2B-GGUF:Q4_0",
+          "name": "LFM3-VL-2B (Local Q4_0)",
+          "contextWindow": 32768,
+          "maxTokens": 4096,
+          "input": ["text", "image"],
+          "reasoning": false
+        }
+      ]
+    }
+  }
+}
