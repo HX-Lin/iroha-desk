@@ -96,7 +96,13 @@ fn main() -> Result<()> {
         kt_mode,
     )?;
 
-    let (cell_w, cell_h) = if args.mode == "sheet" { (240u32, 320u32) } else { (880u32, 1160u32) };
+    let (cell_w, cell_h) = if args.mode == "sheet" {
+        (240u32, 320u32)
+    } else if args.mode == "lift-test" {
+        (300u32, 400u32)
+    } else {
+        (880u32, 1160u32)
+    };
     let renderer = WgpuRenderer::new(&avatar, cell_w, cell_h)?;
     renderer.set_camera(Vec3::new(0.0, 0.92, 2.75), Vec3::new(0.0, 0.85, 0.0), 34.0);
     let bg = Vec4::new(0.10, 0.13, 0.18, 1.0);
@@ -127,6 +133,106 @@ fn main() -> Result<()> {
             cloth_ms,
             render_ms,
             read_peak_rss_mb(),
+            args.out.display()
+        );
+        return Ok(());
+    }
+
+    if args.mode == "lift-test" {
+        use glam::Quat;
+        let mut spring_bones = spring_bone::SpringBoneSim::from_vrm(&avatar);
+        avatar.root_yaw = std::f32::consts::PI;
+        avatar.apply_natural_pose(0.0, false, 0.0, 0.0);
+        avatar.update_global_poses();
+        avatar.resolve_arm_keytar_collisions();
+        spring_bones.reset(&avatar);
+        avatar.step_cloth(1.0 / 60.0, true);
+
+        let snap_frames = [0usize, 20, 40, 60, 85];
+        let mut strip = RgbaImage::new(5 * cell_w, cell_h);
+        let mut y_frame0 = 0.0_f32;
+        let mut y_frame45 = 0.0_f32;
+        let mut max_arm = 0.0_f32;
+        let mut max_kt = 0.0_f32;
+        let mut max_edge_kt = 0.0_f32;
+        let mut mean_drape_sum = 0.0_f32;
+        let mut max_drape_peak = 0.0_f32;
+
+        for f in 0..90usize {
+            let phase = (f as f32 / 45.0).min(2.0);
+            let lift = if phase <= 1.0 {
+                let t = phase;
+                t * t * (3.0 - 2.0 * t)
+            } else {
+                let t = 2.0 - phase;
+                t * t * (3.0 - 2.0 * t)
+            };
+            avatar.apply_natural_pose(f as f32 / 60.0, false, 0.0, 0.0);
+            let arm_z = 68.0 - 118.0 * lift; // 68 deg down -> -50 deg raised!
+            let elbow_y = -16.0 - 54.0 * lift;
+            avatar.blend_bone_skel_rotation(
+                "LeftUpperArm",
+                Quat::from_rotation_x((8.0 + 18.0 * lift).to_radians())
+                    * Quat::from_rotation_z(arm_z.to_radians()),
+                1.0,
+            );
+            avatar.blend_bone_skel_rotation(
+                "RightUpperArm",
+                Quat::from_rotation_x((8.0 + 18.0 * lift).to_radians())
+                    * Quat::from_rotation_z((-arm_z).to_radians()),
+                1.0,
+            );
+            avatar.blend_bone_skel_rotation("LeftLowerArm", Quat::from_rotation_y(elbow_y.to_radians()), 1.0);
+            avatar.blend_bone_skel_rotation("RightLowerArm", Quat::from_rotation_y((-elbow_y).to_radians()), 1.0);
+
+            avatar.update_global_poses();
+            avatar.resolve_arm_keytar_collisions();
+            spring_bones.step(&mut avatar, 1.0 / 60.0, kt_mode);
+            avatar.step_cloth(1.0 / 60.0, false); // Continuous live physics (no reset!)
+
+            if let Some(sim) = avatar.sleeve_sim.as_ref() {
+                let mut sum_y = 0.0_f32;
+                let mut cnt = 0usize;
+                for p in 0..sim.n_part {
+                    if sim.rest_pos[p].x.abs() > 0.30 {
+                        sum_y += sim.pos[p].y;
+                        cnt += 1;
+                    }
+                }
+                let avg_y = if cnt > 0 { sum_y / cnt as f32 } else { 0.0 };
+                if f == 0 {
+                    y_frame0 = avg_y;
+                } else if f == 45 {
+                    y_frame45 = avg_y;
+                }
+                let sc = avatar.build_cloth_colliders(true);
+                let pen = sim.measure_max_penetration(&sc);
+                max_arm = max_arm.max(pen[0]);
+                max_kt = max_kt.max(pen[2]);
+                max_edge_kt = max_edge_kt.max(pen[4]);
+                let soft = sim.measure_softness();
+                mean_drape_sum += soft[0];
+                max_drape_peak = max_drape_peak.max(soft[1]);
+            }
+
+            if let Some(slot) = snap_frames.iter().position(|&sf| sf == f) {
+                avatar.evaluate_world_vertices();
+                let rgba = renderer.render_rgba8(&avatar, bg);
+                let cell = RgbaImage::from_raw(cell_w, cell_h, rgba).unwrap();
+                imageops::overlay(&mut strip, &cell, (slot as u32 * cell_w) as i64, 0);
+            }
+        }
+        strip.save(&args.out)?;
+        println!(
+            "lift-test (90 live frames, reset_cloth=false): sleeve_y_lift={:.4} m (f0={:.3} -> f45={:.3}) | max_arm_pen={:.4} | max_kt={:.4} | max_edge_kt={:.4} | mean_drape={:.4} | max_drape={:.4} | saved -> {}",
+            y_frame45 - y_frame0,
+            y_frame0,
+            y_frame45,
+            max_arm,
+            max_kt,
+            max_edge_kt,
+            mean_drape_sum / 90.0,
+            max_drape_peak,
             args.out.display()
         );
         return Ok(());

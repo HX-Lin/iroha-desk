@@ -910,24 +910,27 @@ impl VrmAvatar {
                 if ax < 0.145 {
                     pin_val = 1.0;
                     tether_val = 0.01;
-                } else if ax < 0.195 {
-                    if rad < 0.075 && dz < 0.045 {
-                        let t = ((0.195 - ax) / 0.050).clamp(0.0, 1.0);
-                        pin_val = t * t * (3.0 - 2.0 * t);
-                        tether_val = 0.08 + (0.01 - 0.08) * pin_val;
+                } else if ax < 0.200 {
+                    if dy > -0.020 && dz < 0.065 {
+                        let t = ((0.200 - ax) / 0.055).clamp(0.0, 1.0);
+                        pin_val = 0.65 + 0.35 * (t * t * (3.0 - 2.0 * t));
+                        tether_val = 0.045 - 0.035 * t;
                     } else {
                         pin_val = 0.0;
                         tether_val = 0.28;
                     }
-                } else if rad < 0.068 && dy > -0.015 && dz < 0.032 {
-                    let tr = ((0.068 - rad) / 0.022).clamp(0.0, 1.0);
-                    let tz = ((0.032 - dz) / 0.028).clamp(0.0, 1.0);
-                    pin_val = 0.16 * tr * tz;
-                    tether_val = 0.26 - 0.14 * (tr * tz);
                 } else {
-                    let bell_t = ((ax - 0.195) / 0.34).clamp(0.0, 1.0);
-                    pin_val = 0.0;
-                    tether_val = 0.36 + (0.52 - 0.36) * bell_t;
+                    let ty = ((dy + 0.005) / 0.055).clamp(0.0, 1.0);
+                    let tz = ((0.075 - dz) / 0.065).clamp(0.0, 1.0);
+                    let top_w = if dy > -0.005 && dz < 0.075 && rad < 0.115 { ty * tz } else { 0.0 };
+                    if top_w > 0.02 {
+                        pin_val = (0.78 * top_w).clamp(0.0, 0.78);
+                        tether_val = 0.030 + (0.30 - 0.030) * (1.0 - top_w);
+                    } else {
+                        let bell_t = ((ax - 0.200) / 0.34).clamp(0.0, 1.0);
+                        pin_val = 0.0;
+                        tether_val = 0.36 + (0.50 - 0.36) * bell_t;
+                    }
                 }
                 pin[p] = pin_val;
                 max_tether[p] = tether_val;

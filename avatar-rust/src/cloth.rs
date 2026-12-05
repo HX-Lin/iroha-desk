@@ -784,9 +784,20 @@ impl ClothSim {
                 } else {
                     let sp_prev = self.prev_skin_pos[p].lerp(self.skin_pos[p], prev_alpha);
                     let d_skin = sp - sp_prev;
-                    let mut carry = d_skin * (pin * 0.65);
+                    let carry_fac = if self.zone == ClothZone::Sleeves {
+                        if pin > 0.001 {
+                            (pin * 1.05).min(0.92)
+                        } else if d_skin.length_squared() > 0.015 * 0.015 {
+                            0.08
+                        } else {
+                            0.0
+                        }
+                    } else {
+                        pin * 0.65
+                    };
+                    let mut carry = d_skin * carry_fac;
                     if d_skin.length_squared() > 0.08 * 0.08 {
-                        carry = d_skin * (0.15 + pin * 0.50);
+                        carry = d_skin * (0.18 + pin * 0.65).min(0.92);
                     }
                     let cur = self.pos[p] + carry;
                     let vel = (self.pos[p] - self.prev_pos[p]) * damping;
@@ -838,11 +849,12 @@ impl ClothSim {
                 }
             }
 
+            let att_base = if self.zone == ClothZone::Sleeves { 3.5e-6_f32 } else { 8.0e-6_f32 };
             for p in 0..self.n_part {
                 let pin = self.pin[p];
                 if pin > 0.001 && pin < 0.999 {
                     let inv_m = self.inv_mass[p];
-                    let alpha_att = (0.0018_f32 / (pin * pin)) / dt2;
+                    let alpha_att = (att_base / (pin * pin)) / dt2;
                     let w = inv_m / (inv_m + alpha_att);
                     let d = (self.skin_sub[p] - self.pos[p]) * w;
                     self.pos[p] += d;
