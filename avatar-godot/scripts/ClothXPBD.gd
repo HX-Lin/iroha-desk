@@ -189,18 +189,27 @@ func setup(
 		if _zone == "sleeves":
 			var ax := absf(rp.x)
 			var rad := Vector2(rp.y - 1.2984, rp.z - 0.0183).length()
+			var dz := rp.z - 0.0183
 			var pin_val := 0.0
+			var tether_val := 0.24
 			if ax < 0.195:
 				pin_val = 1.0
+				tether_val = 0.01
 			elif ax < 0.230:
 				var t := clampf((0.230 - ax) / 0.035, 0.0, 1.0)
 				pin_val = t * t * (3.0 - 2.0 * t)
-			if rad < 0.082 and rp.y > 1.320:
-				var t2 := clampf((0.082 - rad) / 0.020, 0.0, 1.0)
-				pin_val = maxf(pin_val, t2 * t2 * (3.0 - 2.0 * t2) * 0.45)
+				tether_val = lerpf(0.06, 0.01, pin_val)
+			else:
+				if rad < 0.088 and dz < 0.065:
+					var tr := clampf((0.088 - rad) / 0.025, 0.0, 1.0)
+					var tz := clampf((0.065 - dz) / 0.035, 0.0, 1.0)
+					pin_val = 0.55 * tr * tz
+					tether_val = lerpf(0.18, 0.045, tr * tz)
+				else:
+					var bell_t := clampf((ax - 0.22) / 0.30, 0.0, 1.0)
+					tether_val = lerpf(0.18, 0.30, bell_t)
 			_pin[p] = pin_val
-			var bell_t := clampf((ax - 0.22) / 0.30, 0.0, 1.0)
-			_max_tether[p] = lerpf(0.28, 0.38, bell_t)
+			_max_tether[p] = tether_val
 			_part_arm_side[p] = -1 if rp.x < 0.0 else 1
 			_part_is_top[p] = 1 if (rp.y - 1.2984) > -0.015 else 0
 		else:
@@ -349,34 +358,29 @@ func _push_capsule(pt: Vector3, a: Vector3, b: Vector3, radius: float) -> Vector
 	return pt
 
 
-func _push_arm_top_aware(pt: Vector3, a: Vector3, b: Vector3, radius: float, is_top: bool) -> Vector3:
-	var cp := _closest_point_on_segment(pt, a, b)
-	var d := pt - cp
-	var dist2 := d.length_squared()
-	if is_top and dist2 < 0.072 * 0.072 and d.y < 0.015:
-		return cp + (d + Vector3(0.0, 0.055, 0.0)).normalized() * 0.068
-	if dist2 < radius * radius:
-		var dist := sqrt(dist2)
-		if dist < 1e-5:
-			return cp + Vector3(0.0, radius, 0.0)
-		return cp + d * (radius / dist)
-	return pt
-
-
-func _push_obb(pt_sp: Vector3, center_k: Vector3, half_k: Vector3) -> Vector3:
+func _push_obb_front_safe(pt_sp: Vector3, center_k: Vector3, half_k: Vector3, keytar_mode: String) -> Vector3:
 	var p_k := _r_tilt_t * pt_sp
 	var d := p_k - center_k
 	if absf(d.x) >= half_k.x or absf(d.y) >= half_k.y or absf(d.z) >= half_k.z:
 		return pt_sp
 	var px := half_k.x - absf(d.x)
 	var py := half_k.y - absf(d.y)
-	var pz := half_k.z - absf(d.z)
-	if pz <= px and pz <= py:
-		p_k.z = center_k.z + (half_k.z if d.z >= 0.0 else -half_k.z)
-	elif py <= px:
-		p_k.y = center_k.y + (half_k.y if d.y >= 0.0 else -half_k.y)
+	if keytar_mode == "front" and absf(p_k.x) < 0.175:
+		var pz_front := half_k.z + d.z
+		if pz_front <= px and pz_front <= py:
+			p_k.z = center_k.z - half_k.z
+		elif py <= px:
+			p_k.y = center_k.y + (half_k.y if d.y >= 0.0 else -half_k.y)
+		else:
+			p_k.x = center_k.x + (half_k.x if d.x >= 0.0 else -half_k.x)
 	else:
-		p_k.x = center_k.x + (half_k.x if d.x >= 0.0 else -half_k.x)
+		var pz := half_k.z - absf(d.z)
+		if pz <= px and pz <= py:
+			p_k.z = center_k.z + (half_k.z if d.z >= 0.0 else -half_k.z)
+		elif py <= px:
+			p_k.y = center_k.y + (half_k.y if d.y >= 0.0 else -half_k.y)
+		else:
+			p_k.x = center_k.x + (half_k.x if d.x >= 0.0 else -half_k.x)
 	return _r_tilt * p_k
 
 
@@ -397,39 +401,76 @@ func _resolve_arm_collisions(
 	has_rh: bool, rha: Vector3
 ) -> Vector3:
 	var side := _part_arm_side[p_idx]
-	var is_top := _part_is_top[p_idx] != 0
-	if has_lu:
-		if side == -1:
-			pt = _push_arm_top_aware(pt, lua, lla, 0.064, is_top)
-		else:
-			pt = _push_capsule(pt, lua, lla, 0.056)
-		var d_le := pt - lla
-		if d_le.length_squared() < 0.066 * 0.066:
-			pt = lla + (d_le.normalized() if d_le.length_squared() > 1e-10 else Vector3.UP) * 0.066
-	if has_lh:
-		if side == -1:
-			pt = _push_arm_top_aware(pt, lla, lha, 0.062, is_top)
-		else:
-			pt = _push_capsule(pt, lla, lha, 0.054)
-		var d_lh := pt - lha
-		if d_lh.length_squared() < 0.052 * 0.052:
-			pt = lha + (d_lh.normalized() if d_lh.length_squared() > 1e-10 else Vector3.UP) * 0.052
-	if has_ru:
-		if side == 1:
-			pt = _push_arm_top_aware(pt, rua, rla, 0.064, is_top)
-		else:
-			pt = _push_capsule(pt, rua, rla, 0.056)
-		var d_re := pt - rla
-		if d_re.length_squared() < 0.066 * 0.066:
-			pt = rla + (d_re.normalized() if d_re.length_squared() > 1e-10 else Vector3.UP) * 0.066
-	if has_rh:
-		if side == 1:
-			pt = _push_arm_top_aware(pt, rla, rha, 0.062, is_top)
-		else:
-			pt = _push_capsule(pt, rla, rha, 0.054)
-		var d_rh := pt - rha
-		if d_rh.length_squared() < 0.052 * 0.052:
-			pt = rha + (d_rh.normalized() if d_rh.length_squared() > 1e-10 else Vector3.UP) * 0.052
+	if side == -1:
+		if (has_ru or has_rh) and (pt - rla).length_squared() < 0.34 * 0.34:
+			if has_ru:
+				pt = _push_capsule(pt, rua, rla, 0.040)
+			if has_rh:
+				pt = _push_capsule(pt, rla, rha, 0.038)
+		if has_lu:
+			pt = _push_capsule(pt, lua, lla, 0.052)
+		if has_lh:
+			pt = _push_capsule(pt, lla, lha, 0.050)
+		if has_lu:
+			var d_le := pt - lla
+			if d_le.length_squared() < 0.054 * 0.054:
+				pt = lla + (d_le.normalized() if d_le.length_squared() > 1e-10 else Vector3.UP) * 0.054
+		if has_lh:
+			var d_lh := pt - lha
+			if d_lh.length_squared() < 0.044 * 0.044:
+				pt = lha + (d_lh.normalized() if d_lh.length_squared() > 1e-10 else Vector3.UP) * 0.044
+	else:
+		if (has_lu or has_lh) and (pt - lla).length_squared() < 0.34 * 0.34:
+			if has_lu:
+				pt = _push_capsule(pt, lua, lla, 0.040)
+			if has_lh:
+				pt = _push_capsule(pt, lla, lha, 0.038)
+		if has_ru:
+			pt = _push_capsule(pt, rua, rla, 0.052)
+		if has_rh:
+			pt = _push_capsule(pt, rla, rha, 0.050)
+		if has_ru:
+			var d_re := pt - rla
+			if d_re.length_squared() < 0.054 * 0.054:
+				pt = rla + (d_re.normalized() if d_re.length_squared() > 1e-10 else Vector3.UP) * 0.054
+		if has_rh:
+			var d_rh := pt - rha
+			if d_rh.length_squared() < 0.044 * 0.044:
+				pt = rha + (d_rh.normalized() if d_rh.length_squared() > 1e-10 else Vector3.UP) * 0.044
+	return pt
+
+
+func _resolve_all_sleeve_obstacles(
+	pt: Vector3,
+	p_idx: int,
+	has_torso: bool, torso_a: Vector3, torso_b: Vector3,
+	has_head: bool, head_c: Vector3,
+	has_ll: bool, lla_leg: Vector3, llb_leg: Vector3,
+	has_rl: bool, rla_leg: Vector3, rlb_leg: Vector3,
+	check_keytar: bool, kt_xform: Transform3D, kt_inv: Transform3D,
+	kt_body_c: Vector3, kt_body_h: Vector3,
+	kt_neck_c: Vector3, kt_neck_h: Vector3,
+	keytar_mode: String,
+	has_lu: bool, lua: Vector3, lla: Vector3,
+	has_lh: bool, lha: Vector3,
+	has_ru: bool, rua: Vector3, rla: Vector3,
+	has_rh: bool, rha: Vector3
+) -> Vector3:
+	if has_torso:
+		pt = _push_capsule(pt, torso_a, torso_b, 0.082)
+	if has_head and pt.y > head_c.y - 0.14 and (pt - head_c).length_squared() < 0.125 * 0.125:
+		pt = head_c + (pt - head_c).normalized() * 0.125
+	if has_ll and pt.y < lla_leg.y + 0.08:
+		pt = _push_capsule(pt, lla_leg, llb_leg, 0.074)
+	if has_rl and pt.y < rla_leg.y + 0.08:
+		pt = _push_capsule(pt, rla_leg, rlb_leg, 0.074)
+	pt = _resolve_arm_collisions(pt, p_idx, has_lu, lua, lla, has_lh, lha, has_ru, rua, rla, has_rh, rha)
+	if check_keytar:
+		var p_sp := kt_inv * pt
+		var p_out := _push_obb_front_safe(p_sp, kt_body_c, kt_body_h, keytar_mode)
+		p_out = _push_obb_front_safe(p_out, kt_neck_c, kt_neck_h, keytar_mode)
+		if p_out != p_sp:
+			pt = kt_xform * p_out
 	return pt
 
 
@@ -440,17 +481,17 @@ func _resolve_skirt_collisions(
 	has_rl: bool, rla_leg: Vector3, rlb_leg: Vector3
 ) -> Vector3:
 	if has_pelvis:
-		pt = _push_capsule(pt, hips_p, spine_p, 0.115)
+		pt = _push_capsule(pt, hips_p, spine_p, 0.104)
 	if has_ll:
 		var dl := pt - lla_leg
-		if dl.length_squared() < 0.095 * 0.095:
-			pt = lla_leg + (dl.normalized() if dl.length_squared() > 1e-10 else Vector3.FORWARD) * 0.095
-		pt = _push_capsule(pt, lla_leg, llb_leg, 0.088)
+		if dl.length_squared() < 0.078 * 0.078:
+			pt = lla_leg + (dl.normalized() if dl.length_squared() > 1e-10 else Vector3.FORWARD) * 0.078
+		pt = _push_capsule(pt, lla_leg, llb_leg, 0.074)
 	if has_rl:
 		var dr := pt - rla_leg
-		if dr.length_squared() < 0.095 * 0.095:
-			pt = rla_leg + (dr.normalized() if dr.length_squared() > 1e-10 else Vector3.FORWARD) * 0.095
-		pt = _push_capsule(pt, rla_leg, rlb_leg, 0.088)
+		if dr.length_squared() < 0.078 * 0.078:
+			pt = rla_leg + (dr.normalized() if dr.length_squared() > 1e-10 else Vector3.FORWARD) * 0.078
+		pt = _push_capsule(pt, rla_leg, rlb_leg, 0.074)
 	return pt
 
 
@@ -475,9 +516,10 @@ func step(delta: float, keytar_mode: String, keytar_snug_z: float = 0.032, using
 		g_skel = _skeleton.global_transform.basis.orthonormalized().inverse() * Vector3(0.0, -9.8, 0.0)
 
 	# Gather frame collision primitives in skeleton space
-	var has_torso := _bone_idx.has("Hips") and _bone_idx.has("UpperChest")
-	var torso_a := _skeleton.get_bone_global_pose(_bone_idx["Hips"]).origin if has_torso else Vector3.ZERO
-	var torso_b := _skeleton.get_bone_global_pose(_bone_idx["UpperChest"]).origin if has_torso else Vector3.ZERO
+	var torso_top_key := "Chest" if _bone_idx.has("Chest") else "UpperChest"
+	var has_torso := _bone_idx.has("Hips") and _bone_idx.has(torso_top_key)
+	var torso_a := (_skeleton.get_bone_global_pose(_bone_idx["Hips"]).origin + Vector3(0.0, 0.0, -0.015)) if has_torso else Vector3.ZERO
+	var torso_b := (_skeleton.get_bone_global_pose(_bone_idx[torso_top_key]).origin + Vector3(0.0, 0.0, -0.015)) if has_torso else Vector3.ZERO
 	var has_pelvis := _bone_idx.has("Hips") and _bone_idx.has("Spine")
 	var hips_p := _skeleton.get_bone_global_pose(_bone_idx["Hips"]).origin if has_pelvis else Vector3.ZERO
 	var spine_p := _skeleton.get_bone_global_pose(_bone_idx["Spine"]).origin if has_pelvis else Vector3.ZERO
@@ -511,23 +553,23 @@ func step(delta: float, keytar_mode: String, keytar_snug_z: float = 0.032, using
 		kt_xform = _get_keytar_spine_frame()
 		if keytar_mode == "back":
 			if using_forma_keytar:
-				kt_xform = kt_xform * Transform3D(Basis(Vector3.UP, PI), Vector3(0.0, 0.02, -0.02))
+				kt_xform = kt_xform * Transform3D(Basis(Vector3.UP, PI), Vector3(0.0, 0.06, 0.03))
 			else:
 				kt_xform = kt_xform * Transform3D(Basis(Vector3.UP, PI), Vector3(0.0, -0.06, 0.06))
 		kt_inv = kt_xform.affine_inverse()
 
-	var kt_body_c := Vector3(0.04, -0.015, -0.172) if using_forma_keytar else Vector3(0.053, -0.020, -0.236 + keytar_snug_z)
-	var kt_body_h := Vector3(0.285, 0.120, 0.052) if using_forma_keytar else Vector3(0.313, 0.136, 0.106)
-	var kt_neck_c := Vector3(-0.43, 0.035, -0.172) if using_forma_keytar else Vector3(-0.469, 0.025, -0.240 + keytar_snug_z)
-	var kt_neck_h := Vector3(0.228, 0.062, 0.040) if using_forma_keytar else Vector3(0.213, 0.093, 0.052)
+	var kt_body_c := Vector3(0.050, -0.015, -0.176) if using_forma_keytar else Vector3(0.053, -0.020, -0.236 + keytar_snug_z)
+	var kt_body_h := Vector3(0.276, 0.115, 0.035) if using_forma_keytar else Vector3(0.313, 0.136, 0.106)
+	var kt_neck_c := Vector3(-0.405, 0.002, -0.175) if using_forma_keytar else Vector3(-0.469, 0.025, -0.240 + keytar_snug_z)
+	var kt_neck_h := Vector3(0.221, 0.043, 0.027) if using_forma_keytar else Vector3(0.213, 0.093, 0.052)
 
 	var n_sub := 2
 	var dt_sub := clampf(delta, 0.001, 0.033) / float(n_sub)
 	var g_step := g_skel * (dt_sub * dt_sub)
-	var damping := 0.975
+	var damping := 0.96
 	var stretch_k := 0.88
-	var bend_k := 0.04
-	var carry_frac := 0.62 / float(n_sub)
+	var bend_k := 0.05
+	var carry_frac := 0.72 / float(n_sub)
 
 	for _sub in range(n_sub):
 		for p in range(_n_part):
@@ -603,21 +645,17 @@ func step(delta: float, keytar_mode: String, keytar_snug_z: float = 0.032, using
 				pt = sp + diff.normalized() * max_d
 
 			if _zone == "sleeves":
-				if has_torso:
-					pt = _push_capsule(pt, torso_a, torso_b, 0.114)
-				if has_head and (pt - head_c).length_squared() < 0.130 * 0.130:
-					pt = head_c + (pt - head_c).normalized() * 0.130
-				if has_ll:
-					pt = _push_capsule(pt, lla_leg, llb_leg, 0.078)
-				if has_rl:
-					pt = _push_capsule(pt, rla_leg, rlb_leg, 0.078)
-				if check_keytar:
-					var p_sp := kt_inv * pt
-					var p_out := _push_obb(p_sp, kt_body_c, kt_body_h)
-					p_out = _push_obb(p_out, kt_neck_c, kt_neck_h)
-					if p_out != p_sp:
-						pt = kt_xform * p_out
-				pt = _resolve_arm_collisions(pt, p, has_lu, lua, lla, has_lh, lha, has_ru, rua, rla, has_rh, rha)
+				pt = _resolve_all_sleeve_obstacles(
+					pt, p,
+					has_torso, torso_a, torso_b,
+					has_head, head_c,
+					has_ll, lla_leg, llb_leg,
+					has_rl, rla_leg, rlb_leg,
+					check_keytar, kt_xform, kt_inv,
+					kt_body_c, kt_body_h, kt_neck_c, kt_neck_h, keytar_mode,
+					has_lu, lua, lla, has_lh, lha,
+					has_ru, rua, rla, has_rh, rha
+				)
 			else:
 				pt = _resolve_skirt_collisions(pt, has_pelvis, hips_p, spine_p, has_ll, lla_leg, llb_leg, has_rl, rla_leg, rlb_leg)
 
@@ -627,7 +665,17 @@ func step(delta: float, keytar_mode: String, keytar_snug_z: float = 0.032, using
 	if _zone == "sleeves":
 		for p in range(_n_part):
 			if _pin[p] < 0.999:
-				_pos[p] = _resolve_arm_collisions(_pos[p], p, has_lu, lua, lla, has_lh, lha, has_ru, rua, rla, has_rh, rha)
+				_pos[p] = _resolve_all_sleeve_obstacles(
+					_pos[p], p,
+					has_torso, torso_a, torso_b,
+					has_head, head_c,
+					has_ll, lla_leg, llb_leg,
+					has_rl, rla_leg, rlb_leg,
+					check_keytar, kt_xform, kt_inv,
+					kt_body_c, kt_body_h, kt_neck_c, kt_neck_h, keytar_mode,
+					has_lu, lua, lla, has_lh, lha,
+					has_ru, rua, rla, has_rh, rha
+				)
 	else:
 		for p in range(_n_part):
 			if _pin[p] < 0.999:
@@ -635,6 +683,133 @@ func step(delta: float, keytar_mode: String, keytar_snug_z: float = 0.032, using
 
 	_prev_skin_pos = _skin_pos.duplicate()
 	_upload_mesh()
+
+
+func _capsule_pen(pt: Vector3, a: Vector3, b: Vector3, radius: float) -> float:
+	var cp := _closest_point_on_segment(pt, a, b)
+	return maxf(0.0, radius - pt.distance_to(cp))
+
+
+func _obb_pen(pt_sp: Vector3, center_k: Vector3, half_k: Vector3) -> float:
+	var p_k := _r_tilt_t * pt_sp
+	var d := p_k - center_k
+	if absf(d.x) >= half_k.x or absf(d.y) >= half_k.y or absf(d.z) >= half_k.z:
+		return 0.0
+	var px := half_k.x - absf(d.x)
+	var py := half_k.y - absf(d.y)
+	var pz := half_k.z - absf(d.z)
+	return minf(px, minf(py, pz))
+
+
+func measure_max_penetration(keytar_mode: String = "none", keytar_snug_z: float = 0.04, using_forma_keytar: bool = false) -> Dictionary:
+	var out := {"arm": 0.0, "torso": 0.0, "keytar": 0.0, "leg": 0.0}
+	if _skeleton == null or _n_part == 0:
+		return out
+
+	var torso_top_key := "Chest" if _bone_idx.has("Chest") else "UpperChest"
+	var has_torso := _bone_idx.has("Hips") and _bone_idx.has(torso_top_key)
+	var torso_a := (_skeleton.get_bone_global_pose(_bone_idx["Hips"]).origin + Vector3(0.0, 0.0, -0.015)) if has_torso else Vector3.ZERO
+	var torso_b := (_skeleton.get_bone_global_pose(_bone_idx[torso_top_key]).origin + Vector3(0.0, 0.0, -0.015)) if has_torso else Vector3.ZERO
+	var has_pelvis := _bone_idx.has("Hips") and _bone_idx.has("Spine")
+	var hips_p := _skeleton.get_bone_global_pose(_bone_idx["Hips"]).origin if has_pelvis else Vector3.ZERO
+	var spine_p := _skeleton.get_bone_global_pose(_bone_idx["Spine"]).origin if has_pelvis else Vector3.ZERO
+	var has_head := _bone_idx.has("Head")
+	var head_c := (_skeleton.get_bone_global_pose(_bone_idx["Head"]).origin + Vector3(0.0, 0.07, 0.0)) if has_head else Vector3.ZERO
+
+	var has_lu := _bone_idx.has("LeftUpperArm") and _bone_idx.has("LeftLowerArm")
+	var lua := _skeleton.get_bone_global_pose(_bone_idx["LeftUpperArm"]).origin if has_lu else Vector3.ZERO
+	var lla := _skeleton.get_bone_global_pose(_bone_idx["LeftLowerArm"]).origin if has_lu else Vector3.ZERO
+	var has_lh := _bone_idx.has("LeftLowerArm") and _bone_idx.has("LeftHand")
+	var lha := _skeleton.get_bone_global_pose(_bone_idx["LeftHand"]).origin if has_lh else Vector3.ZERO
+	var has_ru := _bone_idx.has("RightUpperArm") and _bone_idx.has("RightLowerArm")
+	var rua := _skeleton.get_bone_global_pose(_bone_idx["RightUpperArm"]).origin if has_ru else Vector3.ZERO
+	var rla := _skeleton.get_bone_global_pose(_bone_idx["RightLowerArm"]).origin if has_ru else Vector3.ZERO
+	var has_rh := _bone_idx.has("RightLowerArm") and _bone_idx.has("RightHand")
+	var rha := _skeleton.get_bone_global_pose(_bone_idx["RightHand"]).origin if has_rh else Vector3.ZERO
+
+	var has_ll := _bone_idx.has("LeftUpperLeg") and _bone_idx.has("LeftLowerLeg")
+	var lla_leg := _skeleton.get_bone_global_pose(_bone_idx["LeftUpperLeg"]).origin if has_ll else Vector3.ZERO
+	var llb_leg := _skeleton.get_bone_global_pose(_bone_idx["LeftLowerLeg"]).origin if has_ll else Vector3.ZERO
+	var has_rl := _bone_idx.has("RightUpperLeg") and _bone_idx.has("RightLowerLeg")
+	var rla_leg := _skeleton.get_bone_global_pose(_bone_idx["RightUpperLeg"]).origin if has_rl else Vector3.ZERO
+	var rlb_leg := _skeleton.get_bone_global_pose(_bone_idx["RightLowerLeg"]).origin if has_rl else Vector3.ZERO
+
+	var check_keytar := (_zone == "sleeves") and (keytar_mode == "front" or keytar_mode == "back") and _bone_idx.has("Spine")
+	var kt_inv := Transform3D.IDENTITY
+	if check_keytar:
+		var kt_xform := _get_keytar_spine_frame()
+		if keytar_mode == "back":
+			if using_forma_keytar:
+				kt_xform = kt_xform * Transform3D(Basis(Vector3.UP, PI), Vector3(0.0, 0.06, 0.03))
+			else:
+				kt_xform = kt_xform * Transform3D(Basis(Vector3.UP, PI), Vector3(0.0, -0.06, 0.06))
+		kt_inv = kt_xform.affine_inverse()
+	var kt_body_c := Vector3(0.050, -0.015, -0.176) if using_forma_keytar else Vector3(0.053, -0.020, -0.236 + keytar_snug_z)
+	var kt_body_h := Vector3(0.276, 0.115, 0.035) if using_forma_keytar else Vector3(0.313, 0.136, 0.106)
+	var kt_neck_c := Vector3(-0.405, 0.002, -0.175) if using_forma_keytar else Vector3(-0.469, 0.025, -0.240 + keytar_snug_z)
+	var kt_neck_h := Vector3(0.221, 0.043, 0.027) if using_forma_keytar else Vector3(0.213, 0.093, 0.052)
+
+	var max_arm := 0.0
+	var max_torso := 0.0
+	var max_keytar := 0.0
+	var max_leg := 0.0
+	for p in range(_n_part):
+		if _pin[p] >= 0.999:
+			continue
+		var pt := _pos[p]
+		if _zone == "sleeves":
+			var side := _part_arm_side[p]
+			if side == -1:
+				if (has_ru or has_rh) and (pt - rla).length_squared() < 0.34 * 0.34:
+					if has_ru:
+						max_arm = maxf(max_arm, _capsule_pen(pt, rua, rla, 0.040))
+					if has_rh:
+						max_arm = maxf(max_arm, _capsule_pen(pt, rla, rha, 0.038))
+				if has_lu:
+					max_arm = maxf(max_arm, _capsule_pen(pt, lua, lla, 0.052))
+					max_arm = maxf(max_arm, maxf(0.0, 0.054 - pt.distance_to(lla)))
+				if has_lh:
+					max_arm = maxf(max_arm, _capsule_pen(pt, lla, lha, 0.050))
+					max_arm = maxf(max_arm, maxf(0.0, 0.044 - pt.distance_to(lha)))
+			else:
+				if (has_lu or has_lh) and (pt - lla).length_squared() < 0.34 * 0.34:
+					if has_lu:
+						max_arm = maxf(max_arm, _capsule_pen(pt, lua, lla, 0.040))
+					if has_lh:
+						max_arm = maxf(max_arm, _capsule_pen(pt, lla, lha, 0.038))
+				if has_ru:
+					max_arm = maxf(max_arm, _capsule_pen(pt, rua, rla, 0.052))
+					max_arm = maxf(max_arm, maxf(0.0, 0.054 - pt.distance_to(rla)))
+				if has_rh:
+					max_arm = maxf(max_arm, _capsule_pen(pt, rla, rha, 0.050))
+					max_arm = maxf(max_arm, maxf(0.0, 0.044 - pt.distance_to(rha)))
+			if has_torso:
+				max_torso = maxf(max_torso, _capsule_pen(pt, torso_a, torso_b, 0.082))
+			if has_head and pt.y > head_c.y - 0.14:
+				max_torso = maxf(max_torso, maxf(0.0, 0.125 - pt.distance_to(head_c)))
+			if has_ll and pt.y < lla_leg.y + 0.08:
+				max_torso = maxf(max_torso, _capsule_pen(pt, lla_leg, llb_leg, 0.074))
+			if has_rl and pt.y < rla_leg.y + 0.08:
+				max_torso = maxf(max_torso, _capsule_pen(pt, rla_leg, rlb_leg, 0.074))
+			if check_keytar:
+				var p_sp := kt_inv * pt
+				max_keytar = maxf(max_keytar, _obb_pen(p_sp, kt_body_c, kt_body_h))
+				max_keytar = maxf(max_keytar, _obb_pen(p_sp, kt_neck_c, kt_neck_h))
+		else:
+			if has_pelvis:
+				max_leg = maxf(max_leg, _capsule_pen(pt, hips_p, spine_p, 0.104))
+			if has_ll:
+				max_leg = maxf(max_leg, maxf(0.0, 0.078 - pt.distance_to(lla_leg)))
+				max_leg = maxf(max_leg, _capsule_pen(pt, lla_leg, llb_leg, 0.074))
+			if has_rl:
+				max_leg = maxf(max_leg, maxf(0.0, 0.078 - pt.distance_to(rla_leg)))
+				max_leg = maxf(max_leg, _capsule_pen(pt, rla_leg, rlb_leg, 0.074))
+
+	out["arm"] = max_arm
+	out["torso"] = max_torso
+	out["keytar"] = max_keytar
+	out["leg"] = max_leg
+	return out
 
 
 func _upload_mesh() -> void:

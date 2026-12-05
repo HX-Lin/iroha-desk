@@ -40,6 +40,10 @@ var _keytar_node: Node3D = null
 var _keytar_strap_node: Node3D = null
 var _using_forma_keytar: bool = false
 var _g_was_pressed: bool = false
+var _max_cloth_arm_pen: float = 0.0
+var _max_cloth_torso_pen: float = 0.0
+var _max_cloth_keytar_pen: float = 0.0
+var _max_skirt_leg_pen: float = 0.0
 
 
 func _initialize() -> void:
@@ -249,7 +253,7 @@ func _set_keytar_mode(mode: String) -> void:
 			"back":
 				target_prop.visible = true
 				if _using_forma_keytar:
-					target_prop.transform = Transform3D(Basis(Vector3.UP, PI), Vector3(0.0, 0.02, -0.02))
+					target_prop.transform = Transform3D(Basis(Vector3.UP, PI), Vector3(0.0, 0.06, 0.03))
 				else:
 					target_prop.transform = Transform3D(Basis(Vector3.UP, PI), Vector3(0.0, -0.06, 0.06))
 				if _keytar_strap_node != null:
@@ -272,7 +276,7 @@ func _set_keytar_mode(mode: String) -> void:
 			c.radius = r
 		elif m == "back":
 			if _using_forma_keytar:
-				c.offset = Vector3(-p.x, p.y + 0.02, -p.z - 0.02)
+				c.offset = Vector3(-p.x, p.y + 0.06, -p.z + 0.03)
 			else:
 				c.offset = Vector3(-p.x, p.y - 0.06, -p.z + 0.06)
 			c.radius = r
@@ -435,7 +439,7 @@ func _push_point_out_of_keytar_obb(
 	var best_pen := 0.0
 	var reach_lim := max_reach * 0.985
 
-	if p_k.z > -0.150 and absf(p_k.x) > 0.135:
+	if p_k.z > (center_k.z + he.z * 0.35) and absf(p_k.x) > 0.135:
 		var p_back := Vector3(p_k.x, p_k.y, center_k.z + he.z)
 		var pen_back := (center_k.z + he.z) - p_k.z
 		if pen_back < best_cost:
@@ -452,14 +456,24 @@ func _push_point_out_of_keytar_obb(
 			best_k = p_front
 			best_pen = pen_front
 
-	var p_up := Vector3(p_k.x, center_k.y + he.y, minf(p_k.z, center_k.z - 0.05))
+	var p_up := Vector3(p_k.x, center_k.y + he.y, p_k.z)
 	var pen_up := (center_k.y + he.y) - p_k.y
-	if pen_up < best_cost:
+	if (r_tilt * p_up - sh_sp).length() <= reach_lim and pen_up < best_cost:
 		best_cost = pen_up
 		best_k = p_up
 		best_pen = pen_up
 
-	if not is_neck and side == "Right" and p_k.x > 0.18:
+	if p_k.y < center_k.y - 0.03:
+		var p_down := Vector3(p_k.x, center_k.y - he.y, p_k.z)
+		if (r_tilt * p_down - sh_sp).length() <= reach_lim:
+			var pen_down := p_k.y - (center_k.y - he.y)
+			var cost_down := pen_down * 1.05
+			if cost_down < best_cost:
+				best_cost = cost_down
+				best_k = p_down
+				best_pen = pen_down
+
+	if not is_neck and side == "Right" and p_k.x > 0.10:
 		var p_side := Vector3(center_k.x + he.x, p_k.y, p_k.z)
 		if (r_tilt * p_side - sh_sp).length() <= reach_lim:
 			var pen_side := he.x - absf(d.x)
@@ -476,6 +490,10 @@ func _push_point_out_of_keytar_obb(
 				best_k = p_side_l
 				best_pen = pen_side_l
 
+	if best_cost >= 1e8:
+		best_k = p_up
+		best_pen = pen_up
+
 	return {"hit": true, "pos": r_tilt * best_k, "pen": best_pen}
 
 
@@ -490,7 +508,7 @@ func _push_point_out_of_obstacles(p_sp: Vector3, sh_sp: Vector3, max_reach: floa
 		var dx := cur_sp.x - cx
 		var dz := cur_sp.z - cz
 		var dist_xz := sqrt(dx * dx + dz * dz)
-		var r_torso := 0.092 + radius
+		var r_torso := 0.096 + radius
 		if dist_xz < r_torso:
 			var pen_t := r_torso - dist_xz
 			max_pen = maxf(max_pen, pen_t)
@@ -505,20 +523,21 @@ func _push_point_out_of_obstacles(p_sp: Vector3, sh_sp: Vector3, max_reach: floa
 			cur_sp.z = cz + dir_xz.y * r_torso
 
 	if _has_keytar_prop:
-		var b_c := Vector3(0.04, -0.015, -0.172) if _using_forma_keytar else Vector3(0.053, -0.020, -0.236 + _keytar_snug_z)
-		var b_h := Vector3(0.275, 0.112, 0.042) if _using_forma_keytar else Vector3(0.305, 0.128, 0.098)
+		var kt_rad := (radius + 0.012) if _using_forma_keytar else radius
+		var b_c := Vector3(0.050, -0.015, -0.176) if _using_forma_keytar else Vector3(0.053, -0.020, -0.236 + _keytar_snug_z)
+		var b_h := Vector3(0.275, 0.114, 0.034) if _using_forma_keytar else Vector3(0.305, 0.128, 0.098)
 		var res_body := _push_point_out_of_keytar_obb(
-			cur_sp, sh_sp, max_reach, side, radius, b_c, b_h, false
+			cur_sp, sh_sp, max_reach, side, kt_rad, b_c, b_h, false
 		)
 		if res_body["hit"]:
 			hit = true
 			cur_sp = res_body["pos"]
 			max_pen = maxf(max_pen, float(res_body["pen"]))
 
-		var n_c := Vector3(-0.43, 0.035, -0.172) if _using_forma_keytar else Vector3(-0.469, 0.025, -0.240 + _keytar_snug_z)
-		var n_h := Vector3(0.220, 0.055, 0.032) if _using_forma_keytar else Vector3(0.205, 0.085, 0.044)
+		var n_c := Vector3(-0.405, 0.002, -0.175) if _using_forma_keytar else Vector3(-0.469, 0.025, -0.240 + _keytar_snug_z)
+		var n_h := Vector3(0.220, 0.042, 0.026) if _using_forma_keytar else Vector3(0.205, 0.085, 0.044)
 		var res_neck := _push_point_out_of_keytar_obb(
-			cur_sp, sh_sp, max_reach, side, radius, n_c, n_h, true
+			cur_sp, sh_sp, max_reach, side, kt_rad, n_c, n_h, true
 		)
 		if res_neck["hit"]:
 			hit = true
@@ -573,14 +592,14 @@ func _resolve_arm_keytar_collisions() -> float:
 		var arm_l_len := (ha0 - el0).length()
 		var max_reach := arm_u_len + arm_l_len
 
-		for _iter in range(8):
+		for _iter in range(12):
 			var sh_skel: Vector3 = _skeleton.get_bone_global_pose(u_idx).origin
 			var el_skel: Vector3 = _skeleton.get_bone_global_pose(l_idx).origin
 			var ha_skel: Vector3 = _skeleton.get_bone_global_pose(h_idx).origin
 			var sh_sp: Vector3 = kt_inv * sh_skel
 			var el_sp: Vector3 = kt_inv * el_skel
 
-			var res_el := _push_point_out_of_obstacles(el_sp, sh_sp, max_reach, side, 0.036)
+			var res_el := _push_point_out_of_obstacles(el_sp, sh_sp, arm_u_len, side, 0.036)
 			if res_el["hit"]:
 				_aim_bone_toward(u_key, sh_skel, el_skel, kt_xform * (res_el["pos"] as Vector3), 0.95)
 				sh_skel = _skeleton.get_bone_global_pose(u_idx).origin
@@ -590,10 +609,10 @@ func _resolve_arm_keytar_collisions() -> float:
 
 			var tip_dir := (ha_skel - el_skel).normalized()
 			var samples := [
-				{"t": 0.45, "pt": el_skel.lerp(ha_skel, 0.45), "r": 0.038, "is_mid1": true, "is_tip": false},
-				{"t": 0.78, "pt": el_skel.lerp(ha_skel, 0.78), "r": 0.036, "is_mid1": false, "is_tip": false},
-				{"t": 1.00, "pt": ha_skel, "r": 0.036, "is_mid1": false, "is_tip": false},
-				{"t": 1.00, "pt": ha_skel + tip_dir * 0.070, "r": 0.030, "is_mid1": false, "is_tip": true},
+				{"t": 0.45, "pt": el_skel.lerp(ha_skel, 0.45), "r": 0.038, "reach": arm_u_len + 0.45 * arm_l_len, "is_mid1": true, "is_tip": false},
+				{"t": 0.78, "pt": el_skel.lerp(ha_skel, 0.78), "r": 0.036, "reach": arm_u_len + 0.78 * arm_l_len, "is_mid1": false, "is_tip": false},
+				{"t": 1.00, "pt": ha_skel, "r": 0.036, "reach": max_reach, "is_mid1": false, "is_tip": false},
+				{"t": 1.00, "pt": ha_skel + tip_dir * 0.070, "r": 0.030, "reach": max_reach + 0.070, "is_mid1": false, "is_tip": true},
 			]
 
 			var best_pen := 0.0
@@ -601,7 +620,7 @@ func _resolve_arm_keytar_collisions() -> float:
 			var best_sample := {}
 			for s in samples:
 				var p_sp: Vector3 = kt_inv * (s["pt"] as Vector3)
-				var res := _push_point_out_of_obstacles(p_sp, sh_sp, max_reach, side, float(s["r"]))
+				var res := _push_point_out_of_obstacles(p_sp, sh_sp, float(s["reach"]), side, float(s["r"]))
 				if res["hit"] and float(res["pen"]) > best_pen:
 					best_pen = float(res["pen"])
 					best_res = res
@@ -611,7 +630,7 @@ func _resolve_arm_keytar_collisions() -> float:
 				var tgt_skel: Vector3 = kt_xform * (best_res["pos"] as Vector3)
 				var best_pt: Vector3 = best_sample["pt"]
 				var unreachable_from_elbow := (tgt_skel - el_skel).length() > arm_l_len * 1.15
-				var u_weight := 0.70 if (bool(best_sample["is_mid1"]) or unreachable_from_elbow) else 0.45
+				var u_weight := 0.85 if (bool(best_sample["is_mid1"]) or unreachable_from_elbow) else 0.55
 				_aim_bone_toward(u_key, sh_skel, best_pt, tgt_skel, u_weight)
 
 				el_skel = _skeleton.get_bone_global_pose(l_idx).origin
@@ -622,6 +641,8 @@ func _resolve_arm_keytar_collisions() -> float:
 				else:
 					cur_pt_after = el_skel.lerp(ha_skel, float(best_sample["t"]))
 				_aim_bone_toward(l_key, el_skel, cur_pt_after, tgt_skel, 1.0)
+			elif not res_el["hit"]:
+				break
 
 	return 0.0
 
@@ -746,8 +767,14 @@ func _apply_interpolated_frame(t: float, delta: float) -> void:
 	_resolve_arm_keytar_collisions()
 	if _cloth_xpbd != null:
 		_cloth_xpbd.step(delta, _keytar_mode, _keytar_snug_z, _using_forma_keytar)
+		var cpen: Dictionary = _cloth_xpbd.measure_max_penetration(_keytar_mode, _keytar_snug_z, _using_forma_keytar)
+		_max_cloth_arm_pen = maxf(_max_cloth_arm_pen, float(cpen.get("arm", 0.0)))
+		_max_cloth_torso_pen = maxf(_max_cloth_torso_pen, float(cpen.get("torso", 0.0)))
+		_max_cloth_keytar_pen = maxf(_max_cloth_keytar_pen, float(cpen.get("keytar", 0.0)))
 	if _skirt_xpbd != null:
 		_skirt_xpbd.step(delta, _keytar_mode, _keytar_snug_z, _using_forma_keytar)
+		var spen: Dictionary = _skirt_xpbd.measure_max_penetration(_keytar_mode, _keytar_snug_z, _using_forma_keytar)
+		_max_skirt_leg_pen = maxf(_max_skirt_leg_pen, float(spen.get("leg", 0.0)))
 	_ground_feet_to_floor()
 	_update_face_and_gaze(intent_name, kf0, kf1, alpha, yaw, yaw_future, delta, damp)
 
@@ -760,6 +787,7 @@ func _apply_interpolated_frame(t: float, delta: float) -> void:
 func _process(delta: float) -> bool:
 	_frame_count += 1
 	if _quit_frames > 0 and _frame_count >= _quit_frames:
+		print("Live Cloth pen: arm=%.4f, torso=%.4f, keytar=%.4f, skirt_leg=%.4f" % [_max_cloth_arm_pen, _max_cloth_torso_pen, _max_cloth_keytar_pen, _max_skirt_leg_pen])
 		quit(0)
 		return true
 
