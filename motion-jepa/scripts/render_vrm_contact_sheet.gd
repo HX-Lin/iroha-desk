@@ -21,6 +21,9 @@ var _rest_foot_y: float = 0.129
 var _rest_toe_y: float = 0.04
 var _has_keytar_prop: bool = false
 var _cloth_xpbd = null
+var _skirt_xpbd = null
+var _cloth_time_usec: int = 0
+var _cloth_frames: int = 0
 var _keytar_mesh: MeshInstance3D = null
 var _keytar_attach: BoneAttachment3D = null
 var _keytar_mode: String = "front"
@@ -132,6 +135,7 @@ func _initialize() -> void:
 
 func _init_skeleton_and_face(root_node: Node) -> void:
 	var sleeve_mesh_inst: MeshInstance3D = null
+	var skirt_mesh_inst: MeshInstance3D = null
 	var stack: Array[Node] = [root_node]
 	while not stack.is_empty():
 		var n: Node = stack.pop_back()
@@ -142,6 +146,8 @@ func _init_skeleton_and_face(root_node: Node) -> void:
 			var nm := mi.name.to_lower()
 			if nm.contains("irohawidesleeves"):
 				sleeve_mesh_inst = mi
+			elif nm.contains("irohasoftskirt"):
+				skirt_mesh_inst = mi
 			elif mi.visible and (nm.contains("tripo") or nm.contains("guitar") or nm.contains("keytar")):
 				_keytar_mesh = mi
 				_has_keytar_prop = true
@@ -170,8 +176,12 @@ func _init_skeleton_and_face(root_node: Node) -> void:
 		_rest_toe_y = minf(lt_r, rt_r)
 	if sleeve_mesh_inst != null:
 		var xpbd = ClothXPBDScript.new()
-		if xpbd.setup(_skeleton, sleeve_mesh_inst, _bone_idx, _bone_global_rest_basis):
+		if xpbd.setup(_skeleton, sleeve_mesh_inst, _bone_idx, _bone_global_rest_basis, "sleeves"):
 			_cloth_xpbd = xpbd
+	if skirt_mesh_inst != null:
+		var sxpbd = ClothXPBDScript.new()
+		if sxpbd.setup(_skeleton, skirt_mesh_inst, _bone_idx, _bone_global_rest_basis, "skirt"):
+			_skirt_xpbd = sxpbd
 	if _bone_idx.has("Spine"):
 		var has_forma_kt := ResourceLoader.exists("res://assets/models/iroha_keytar_forma.glb")
 		var has_forma_acc := ResourceLoader.exists("res://assets/models/iroha_accessories_forma.glb")
@@ -679,7 +689,16 @@ func _apply_keyframe(intent_name: String, kf: Dictionary) -> void:
 	_max_pen_before = maxf(_max_pen_before, pen_before)
 	_max_pen_after = maxf(_max_pen_after, pen_after)
 	if _cloth_xpbd != null:
-		_cloth_xpbd.reset_and_settle(_keytar_mode, 40, _keytar_snug_z, _using_forma_keytar)
+		_cloth_xpbd.reset_and_settle(_keytar_mode, 32, _keytar_snug_z, _using_forma_keytar)
+	if _skirt_xpbd != null:
+		_skirt_xpbd.reset_and_settle(_keytar_mode, 32, _keytar_snug_z, _using_forma_keytar)
+	var t0_us := Time.get_ticks_usec()
+	if _cloth_xpbd != null:
+		_cloth_xpbd.step(1.0 / 60.0, _keytar_mode, _keytar_snug_z, _using_forma_keytar)
+	if _skirt_xpbd != null:
+		_skirt_xpbd.step(1.0 / 60.0, _keytar_mode, _keytar_snug_z, _using_forma_keytar)
+	_cloth_time_usec += Time.get_ticks_usec() - t0_us
+	_cloth_frames += 1
 	_ground_feet_to_floor()
 
 
@@ -711,6 +730,8 @@ func _process(_delta: float) -> bool:
 			out_path = "/home/lin/data/workspace/Monorepo/motion-jepa/outputs/v2_expressive/jepa_v2_upright_preview.png"
 		_sheet.save_png(out_path)
 		print("Keytar arm clearance: max_pen_before=%.4f, max_pen_after=%.4f" % [_max_pen_before, _max_pen_after])
+		if _cloth_frames > 0:
+			print("ClothXPBD dual-zone step: %.2f ms/frame" % [(float(_cloth_time_usec) / float(_cloth_frames)) / 1000.0])
 		print("Saved contact sheet -> ", out_path, " (", _sheet.get_width(), "x", _sheet.get_height(), ")")
 		quit(0)
 		return true

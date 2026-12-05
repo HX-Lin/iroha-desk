@@ -135,6 +135,117 @@ def compute_node_world_pos(nodes: list[dict], idx: int, parent: dict[int, int]) 
     return t
 
 
+def _blend_skin_midpoint(
+    ja: np.ndarray, wa: np.ndarray, jb: np.ndarray, wb: np.ndarray
+) -> tuple[np.ndarray, np.ndarray]:
+    acc: dict[int, float] = {}
+    for j_arr, w_arr in ((ja, wa), (jb, wb)):
+        for k in range(4):
+            w = float(w_arr[k])
+            if w > 1e-5:
+                ji = int(j_arr[k])
+                acc[ji] = acc.get(ji, 0.0) + 0.5 * w
+    items = sorted(acc.items(), key=lambda x: -x[1])[:4]
+    j_out = np.zeros(4, dtype=np.uint16)
+    w_out = np.zeros(4, dtype=np.float32)
+    tot = sum(v for _, v in items) + 1e-9
+    for idx, (ji, w) in enumerate(items):
+        j_out[idx] = ji
+        w_out[idx] = w / tot
+    return j_out, w_out
+
+
+def subdivide_surface_1to4(
+    pos: np.ndarray,
+    norm: np.ndarray,
+    uv: np.ndarray,
+    joints: np.ndarray,
+    weights: np.ndarray,
+    tris_list: list[np.ndarray],
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, list[np.ndarray]]:
+    p_l = pos.tolist()
+    n_l = norm.tolist()
+    u_l = uv.tolist()
+    j_l = joints.tolist()
+    w_l = weights.tolist()
+    edge_mid: dict[tuple[int, int], int] = {}
+
+    def get_mid(a: int, b: int) -> int:
+        key = (a, b) if a < b else (b, a)
+        if key in edge_mid:
+            return edge_mid[key]
+        idx = len(p_l)
+        pa, pb = np.array(p_l[a], dtype=np.float32), np.array(p_l[b], dtype=np.float32)
+        na, nb = np.array(n_l[a], dtype=np.float32), np.array(n_l[b], dtype=np.float32)
+        ua, ub = np.array(u_l[a], dtype=np.float32), np.array(u_l[b], dtype=np.float32)
+        nm = na + nb
+        nlen = float(np.linalg.norm(nm))
+        nm = (nm / nlen) if nlen > 1e-6 else na
+        jm, wm = _blend_skin_midpoint(
+            np.array(j_l[a], dtype=np.uint16),
+            np.array(w_l[a], dtype=np.float32),
+            np.array(j_l[b], dtype=np.uint16),
+            np.array(w_l[b], dtype=np.float32),
+        )
+        p_l.append((0.5 * (pa + pb)).tolist())
+        n_l.append(nm.tolist())
+        u_l.append((0.5 * (ua + ub)).tolist())
+        j_l.append(jm.tolist())
+        w_l.append(wm.tolist())
+        edge_mid[key] = idx
+        return idx
+
+    new_tris_list: list[np.ndarray] = []
+    for tris in tris_list:
+        out = np.empty((len(tris) * 4, 3), dtype=np.uint32)
+        for ti, (a, b, c) in enumerate(tris.tolist()):
+            mab = get_mid(a, b)
+            mbc = get_mid(b, c)
+            mca = get_mid(c, a)
+            o = ti * 4
+            out[o] = (a, mab, mca)
+            out[o + 1] = (b, mbc, mab)
+            out[o + 2] = (c, mca, mbc)
+            out[o + 3] = (mab, mbc, mca)
+        new_tris_list.append(out)
+
+    return (
+        np.array(p_l, dtype=np.float32),
+        np.array(n_l, dtype=np.float32),
+        np.array(u_l, dtype=np.float32),
+        np.array(j_l, dtype=np.uint16),
+        np.array(w_l, dtype=np.float32),
+        new_tris_list,
+    )
+
+
+def taubin_smooth(
+    pts: np.ndarray,
+    tris_list: list[np.ndarray],
+    free_mask: np.ndarray,
+    iters: int = 2,
+    lam: float = 0.35,
+    mu: float = -0.36,
+) -> np.ndarray:
+    adj: list[set[int]] = [set() for _ in range(len(pts))]
+    for tris in tris_list:
+        for a, b, c in tris.tolist():
+            adj[a].add(b); adj[a].add(c)
+            adj[b].add(a); adj[b].add(c)
+            adj[c].add(a); adj[c].add(b)
+    cur = pts.copy()
+    for _ in range(iters):
+        for factor in (lam, mu):
+            nxt = cur.copy()
+            for vi in range(len(cur)):
+                if free_mask[vi] and adj[vi]:
+                    nb = list(adj[vi])
+                    avg = cur[nb].mean(axis=0)
+                    nxt[vi] = cur[vi] + factor * (avg - cur[vi])
+            cur = nxt
+    return cur
+
+
 def optimize_vrm(src_path: Path, dst_path: Path) -> None:
     gltf, bin_data = read_glb(src_path)
     nodes = gltf["nodes"]
@@ -334,6 +445,13 @@ def optimize_vrm(src_path: Path, dst_path: Path) -> None:
     remap[sl_used] = np.arange(len(sl_used), dtype=np.int32)
 
     sl_pos = pos[sl_used].copy()
+    sl_norm = norm[sl_used].copy()
+    sl_uv = uv[sl_used].copy()
+    sl_j = joints[sl_used].copy()
+    sl_w = weights[sl_used].copy()
+    t_outer_local = remap[t1_sleeve].astype(np.uint32)
+    t_inner_local = remap[t8].astype(np.uint32)
+
     pushed_outer = 0
     for si in range(len(sl_pos)):
         px, py, pz = float(sl_pos[si, 0]), float(sl_pos[si, 1]), float(sl_pos[si, 2])
@@ -354,11 +472,25 @@ def optimize_vrm(src_path: Path, dst_path: Path) -> None:
             sl_pos[si, 1] = 1.2984 + dy
             sl_pos[si, 2] = 0.0183 + dz
 
+    # 2-pass Taubin smoothing + strict arm radial clearance on wide sleeves
+    sl_free = np.abs(sl_pos[:, 0]) > 0.20
+    sl_pos = taubin_smooth(sl_pos, [t_outer_local, t_inner_local], sl_free, iters=2, lam=0.35, mu=-0.36)
+    for si in range(len(sl_pos)):
+        ax_v = abs(float(sl_pos[si, 0]))
+        if ax_v >= 0.20:
+            dy = float(sl_pos[si, 1]) - 1.2984
+            dz = float(sl_pos[si, 2]) - 0.0183
+            r = math.sqrt(dy * dy + dz * dz)
+            if 1e-5 < r < 0.068:
+                sc = 0.068 / r
+                sl_pos[si, 1] = 1.2984 + dy * sc
+                sl_pos[si, 2] = 0.0183 + dz * sc
+
     sl_pos_acc = append_accessor(gltf, bin_data, sl_pos, "VEC3", target=34962, with_minmax=True)
-    sl_norm_acc = append_accessor(gltf, bin_data, norm[sl_used], "VEC3", target=34962)
-    sl_uv_acc = append_accessor(gltf, bin_data, uv[sl_used], "VEC2", target=34962)
-    sl_j_acc = append_accessor(gltf, bin_data, joints[sl_used], "VEC4", target=34962)
-    sl_w_acc = append_accessor(gltf, bin_data, weights[sl_used], "VEC4", target=34962)
+    sl_norm_acc = append_accessor(gltf, bin_data, sl_norm, "VEC3", target=34962)
+    sl_uv_acc = append_accessor(gltf, bin_data, sl_uv, "VEC2", target=34962)
+    sl_j_acc = append_accessor(gltf, bin_data, sl_j, "VEC4", target=34962)
+    sl_w_acc = append_accessor(gltf, bin_data, sl_w, "VEC4", target=34962)
 
     sl_attrs = {
         "POSITION": sl_pos_acc,
@@ -367,8 +499,8 @@ def optimize_vrm(src_path: Path, dst_path: Path) -> None:
         "JOINTS_0": sl_j_acc,
         "WEIGHTS_0": sl_w_acc,
     }
-    t_outer_idx = append_accessor(gltf, bin_data, remap[t1_sleeve].astype(np.uint32).reshape(-1), "SCALAR", target=34963)
-    t_inner_idx = append_accessor(gltf, bin_data, remap[t8].astype(np.uint32).reshape(-1), "SCALAR", target=34963)
+    t_outer_idx = append_accessor(gltf, bin_data, t_outer_local.reshape(-1), "SCALAR", target=34963)
+    t_inner_idx = append_accessor(gltf, bin_data, t_inner_local.reshape(-1), "SCALAR", target=34963)
 
     sleeve_mesh = {
         "name": "IrohaWideSleeves",
@@ -377,6 +509,46 @@ def optimize_vrm(src_path: Path, dst_path: Path) -> None:
             {"attributes": dict(sl_attrs), "indices": t_inner_idx, "material": prim8["material"], "mode": 4},
         ],
     }
+
+    # 3c. Detach skirt/coat-hem from Body primitives [1, 6, 7, 11] into IrohaSoftSkirt (Mesh[5])
+    sk_tris_by_mat: list[tuple[int, np.ndarray]] = []
+    for pi in [1, 6, 7, 11]:
+        p_obj = body_mesh["primitives"][pi]
+        tris_pi = read_accessor(gltf, bin_data, p_obj["indices"]).reshape(-1, 3)
+        c_pi = pos[tris_pi].mean(axis=1)
+        hem_mask = (c_pi[:, 1] < 0.94) & (np.abs(c_pi[:, 0]) < 0.25)
+        if hem_mask.any():
+            sk_tris_by_mat.append((p_obj["material"], tris_pi[hem_mask]))
+            kept_pi = tris_pi[~hem_mask].astype(np.uint32)
+            p_obj["indices"] = append_accessor(gltf, bin_data, kept_pi.reshape(-1), "SCALAR", target=34963)
+
+    sk_used = np.unique(np.concatenate([t.reshape(-1) for _, t in sk_tris_by_mat]))
+    sk_remap = np.full(len(pos), -1, dtype=np.int32)
+    sk_remap[sk_used] = np.arange(len(sk_used), dtype=np.int32)
+    sk_pos = pos[sk_used].copy()
+    sk_tris_local = [sk_remap[t].astype(np.uint32) for _, t in sk_tris_by_mat]
+    sk_free = sk_pos[:, 1] < 0.90
+    sk_pos = taubin_smooth(sk_pos, sk_tris_local, sk_free, iters=1, lam=0.30, mu=-0.31)
+
+    sk_pos_acc = append_accessor(gltf, bin_data, sk_pos, "VEC3", target=34962, with_minmax=True)
+    sk_norm_acc = append_accessor(gltf, bin_data, norm[sk_used], "VEC3", target=34962)
+    sk_uv_acc = append_accessor(gltf, bin_data, uv[sk_used], "VEC2", target=34962)
+    sk_j_acc = append_accessor(gltf, bin_data, joints[sk_used], "VEC4", target=34962)
+    sk_w_acc = append_accessor(gltf, bin_data, weights[sk_used], "VEC4", target=34962)
+    sk_attrs = {
+        "POSITION": sk_pos_acc,
+        "NORMAL": sk_norm_acc,
+        "TEXCOORD_0": sk_uv_acc,
+        "JOINTS_0": sk_j_acc,
+        "WEIGHTS_0": sk_w_acc,
+    }
+    sk_prims = []
+    for (mat_idx, _), t_loc in zip(sk_tris_by_mat, sk_tris_local):
+        t_acc = append_accessor(gltf, bin_data, t_loc.reshape(-1), "SCALAR", target=34963)
+        sk_prims.append({"attributes": dict(sk_attrs), "indices": t_acc, "material": mat_idx, "mode": 4})
+
+    skirt_mesh = {"name": "IrohaSoftSkirt", "primitives": sk_prims}
+
     # Remove Prim[8] from Body mesh
     body_mesh["primitives"].pop(8)
 
@@ -385,6 +557,12 @@ def optimize_vrm(src_path: Path, dst_path: Path) -> None:
     sleeve_node_idx = len(nodes)
     nodes.append({"mesh": sleeve_mesh_idx, "name": "IrohaWideSleeves", "skin": body_skin_idx})
     gltf["scenes"][gltf.get("scene", 0)]["nodes"].append(sleeve_node_idx)
+
+    skirt_mesh_idx = len(meshes)
+    meshes.append(skirt_mesh)
+    skirt_node_idx = len(nodes)
+    nodes.append({"mesh": skirt_mesh_idx, "name": "IrohaSoftSkirt", "skin": body_skin_idx})
+    gltf["scenes"][gltf.get("scene", 0)]["nodes"].append(skirt_node_idx)
 
     # -------------------------------------------------------------------------
     # 4. Snug rigid-Spine keytar (tripo_node_6bbabe85)
@@ -417,7 +595,8 @@ def optimize_vrm(src_path: Path, dst_path: Path) -> None:
     print(f"  Culled interior skin tris : {culled_count}")
     print(f"  Added SoftSkirt chains    : 8 chains (24 bones), reweighted {reweighted_skirt_verts} hem verts")
     print(f"  Slimmed InnerSleeve verts : {slimmed_inner} (forearm max_r={r10_max:.4f}m)")
-    print(f"  Detached IrohaWideSleeves : {len(sl_used)} verts ({pushed_outer} pushed out, forearm min_r={rsl_min:.4f}m), {len(t1_sleeve)} outer + {len(t8)} inner tris")
+    print(f"  Detached IrohaWideSleeves : {len(sl_pos)} verts ({pushed_outer} pushed out, forearm min_r={rsl_min:.4f}m), {len(t_outer_local)} outer + {len(t_inner_local)} inner tris")
+    print(f"  Detached IrohaSoftSkirt   : {len(sk_pos)} verts, {sum(len(t) for t in sk_tris_local)} tris across {len(sk_prims)} materials")
     print(f"  Keytar snugged +0.032m Z  : rigid Spine-local ({spine_world.round(4).tolist()})")
 
 

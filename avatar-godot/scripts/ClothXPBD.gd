@@ -6,26 +6,27 @@ var _mesh_inst: MeshInstance3D = null
 var _mesh: ArrayMesh = null
 var _bone_idx: Dictionary = {}
 var _bone_global_rest_basis: Dictionary = {}
+var _zone: String = "sleeves"
 
-var _mat0: Material = null
-var _mat1: Material = null
-
-var _uv0: PackedVector2Array = PackedVector2Array()
-var _uv1: PackedVector2Array = PackedVector2Array()
-var _idx0: PackedInt32Array = PackedInt32Array()
-var _idx1: PackedInt32Array = PackedInt32Array()
-
-var _v2p0: PackedInt32Array = PackedInt32Array()
-var _v2p1: PackedInt32Array = PackedInt32Array()
+var _surf_count: int = 0
+var _mats: Array = []
+var _uvs: Array = []
+var _idxs: Array = []
+var _v2ps: Array = []
+var _out_vs: Array = []
+var _out_ns: Array = []
 
 var _n_part: int = 0
 var _pos: PackedVector3Array = PackedVector3Array()
 var _prev_pos: PackedVector3Array = PackedVector3Array()
 var _rest_pos: PackedVector3Array = PackedVector3Array()
 var _skin_pos: PackedVector3Array = PackedVector3Array()
+var _prev_skin_pos: PackedVector3Array = PackedVector3Array()
 var _normals: PackedVector3Array = PackedVector3Array()
 var _pin: PackedFloat32Array = PackedFloat32Array()
 var _max_tether: PackedFloat32Array = PackedFloat32Array()
+var _part_arm_side: PackedInt32Array = PackedInt32Array()
+var _part_is_top: PackedByteArray = PackedByteArray()
 
 # Skinning per particle (4 bones + 4 weights packed)
 var _part_bones: PackedInt32Array = PackedInt32Array()
@@ -42,14 +43,9 @@ var _bend_a: PackedInt32Array = PackedInt32Array()
 var _bend_b: PackedInt32Array = PackedInt32Array()
 var _bend_len: PackedFloat32Array = PackedFloat32Array()
 
-# Surface 0 particle-indexed triangles for fast normal calculation
-var _tri0_p: PackedInt32Array = PackedInt32Array()
-
-# Reusable vertex output buffers
-var _out_v0: PackedVector3Array = PackedVector3Array()
-var _out_n0: PackedVector3Array = PackedVector3Array()
-var _out_v1: PackedVector3Array = PackedVector3Array()
-var _out_n1: PackedVector3Array = PackedVector3Array()
+# Particle-indexed triangles for fast normal calculation
+var _tri_p_surfs: Array = []
+var _all_tri_p_surfs: Array = []
 
 var _r_tilt: Basis = Basis(Vector3.BACK, deg_to_rad(-11.0))
 var _r_tilt_t: Basis = _r_tilt.transposed()
@@ -57,43 +53,39 @@ var _r_tilt_t: Basis = _r_tilt.transposed()
 
 func setup(
 	skeleton: Skeleton3D,
-	sleeve_mesh_inst: MeshInstance3D,
+	mesh_inst: MeshInstance3D,
 	bone_idx: Dictionary,
-	bone_global_rest_basis: Dictionary
+	bone_global_rest_basis: Dictionary,
+	zone: String = "sleeves"
 ) -> bool:
-	if skeleton == null or sleeve_mesh_inst == null or sleeve_mesh_inst.mesh == null:
+	if skeleton == null or mesh_inst == null or mesh_inst.mesh == null:
 		return false
-	var src_mesh := sleeve_mesh_inst.mesh
-	if src_mesh.get_surface_count() < 2:
+	var src_mesh := mesh_inst.mesh
+	_surf_count = src_mesh.get_surface_count()
+	if _surf_count < 1:
+		return false
+	if zone == "sleeves" and _surf_count < 2:
 		return false
 
 	_skeleton = skeleton
-	_mesh_inst = sleeve_mesh_inst
+	_mesh_inst = mesh_inst
 	_bone_idx = bone_idx
 	_bone_global_rest_basis = bone_global_rest_basis
+	_zone = zone
 
-	_mat0 = sleeve_mesh_inst.get_active_material(0)
-	if _mat0 == null:
-		_mat0 = src_mesh.surface_get_material(0)
-	_mat1 = sleeve_mesh_inst.get_active_material(1)
-	if _mat1 == null:
-		_mat1 = src_mesh.surface_get_material(1)
-
-	var arr0 := src_mesh.surface_get_arrays(0)
-	var arr1 := src_mesh.surface_get_arrays(1)
-	var v0: PackedVector3Array = arr0[Mesh.ARRAY_VERTEX]
-	var v1: PackedVector3Array = arr1[Mesh.ARRAY_VERTEX]
-	_uv0 = arr0[Mesh.ARRAY_TEX_UV]
-	_uv1 = arr1[Mesh.ARRAY_TEX_UV]
-	_idx0 = arr0[Mesh.ARRAY_INDEX]
-	_idx1 = arr1[Mesh.ARRAY_INDEX]
-	var b0: PackedInt32Array = arr0[Mesh.ARRAY_BONES]
-	var w0: PackedFloat32Array = arr0[Mesh.ARRAY_WEIGHTS]
-	var b1: PackedInt32Array = arr1[Mesh.ARRAY_BONES]
-	var w1: PackedFloat32Array = arr1[Mesh.ARRAY_WEIGHTS]
+	_mats.clear()
+	_uvs.clear()
+	_idxs.clear()
+	_v2ps.clear()
+	_out_vs.clear()
+	_out_ns.clear()
+	_tri_p_surfs.clear()
+	_all_tri_p_surfs.clear()
+	_inv_bind.clear()
+	_bone_mats.clear()
 
 	# Map skin bind indices to skeleton bone indices
-	var skin := sleeve_mesh_inst.skin
+	var skin := mesh_inst.skin
 	var bind_to_skel := {}
 	if skin != null:
 		for bi in range(skin.get_bind_count()):
@@ -106,16 +98,12 @@ func setup(
 				bind_to_skel[bi] = sk_b
 				_inv_bind[sk_b] = skin.get_bind_pose(bi)
 
-	# Weld coincident rest positions across surface 0 & 1 within 6.5 mm
-	var cell_sz := 0.0065
+	var cell_sz := 0.0065 if _zone == "sleeves" else 0.0040
 	var grid := {}
 	var p_list: Array[Vector3] = []
 	var pb_list: Array[int] = []
 	var pw_list: Array[float] = []
 	var active_set := {}
-
-	_v2p0.resize(v0.size())
-	_v2p1.resize(v1.size())
 
 	var weld_vertex := func(pos_v: Vector3, bi_off: int, bones_arr: PackedInt32Array, weights_arr: PackedFloat32Array) -> int:
 		var gx := int(floorf(pos_v.x / cell_sz))
@@ -158,42 +146,78 @@ func setup(
 			pw_list.append(wt)
 		return pid
 
-	for i in range(v0.size()):
-		_v2p0[i] = weld_vertex.call(v0[i], i * 4, b0, w0)
-	for i in range(v1.size()):
-		_v2p1[i] = weld_vertex.call(v1[i], i * 4, b1, w1)
+	for si in range(_surf_count):
+		var mat := mesh_inst.get_active_material(si)
+		if mat == null:
+			mat = src_mesh.surface_get_material(si)
+		_mats.append(mat)
+		var arr := src_mesh.surface_get_arrays(si)
+		var vs: PackedVector3Array = arr[Mesh.ARRAY_VERTEX]
+		_uvs.append(arr[Mesh.ARRAY_TEX_UV])
+		_idxs.append(arr[Mesh.ARRAY_INDEX])
+		var bs: PackedInt32Array = arr[Mesh.ARRAY_BONES]
+		var ws: PackedFloat32Array = arr[Mesh.ARRAY_WEIGHTS]
+		var v2p := PackedInt32Array()
+		v2p.resize(vs.size())
+		for i in range(vs.size()):
+			v2p[i] = weld_vertex.call(vs[i], i * 4, bs, ws)
+		_v2ps.append(v2p)
+		var ov := PackedVector3Array()
+		ov.resize(vs.size())
+		_out_vs.append(ov)
+		var on := PackedVector3Array()
+		on.resize(vs.size())
+		_out_ns.append(on)
 
 	_n_part = p_list.size()
 	_pos = PackedVector3Array(p_list)
 	_rest_pos = PackedVector3Array(p_list)
 	_prev_pos = PackedVector3Array(p_list)
 	_skin_pos = PackedVector3Array(p_list)
+	_prev_skin_pos = PackedVector3Array(p_list)
 	_normals.resize(_n_part)
 	_pin.resize(_n_part)
 	_max_tether.resize(_n_part)
+	_part_arm_side.resize(_n_part)
+	_part_is_top.resize(_n_part)
 	_part_bones = PackedInt32Array(pb_list)
 	_part_weights = PackedFloat32Array(pw_list)
 	_active_bones = PackedInt32Array(active_set.keys())
 
 	for p in range(_n_part):
 		var rp := _rest_pos[p]
-		var ax := absf(rp.x)
-		var rad := Vector2(rp.y - 1.2984, rp.z - 0.0183).length()
-		var pin_val := 0.0
-		if ax < 0.190:
-			pin_val = 1.0
-		elif ax < 0.220:
-			var t := clampf((0.220 - ax) / 0.030, 0.0, 1.0)
-			pin_val = t * t * (3.0 - 2.0 * t)
-		if rad < 0.078 and rp.y > 1.325:
-			var t2 := clampf((0.078 - rad) / 0.020, 0.0, 1.0)
-			pin_val = maxf(pin_val, t2 * t2 * (3.0 - 2.0 * t2) * 0.55)
-		_pin[p] = pin_val
-		var bell_t := clampf((ax - 0.22) / 0.30, 0.0, 1.0)
-		_max_tether[p] = lerpf(0.28, 0.38, bell_t)
+		if _zone == "sleeves":
+			var ax := absf(rp.x)
+			var rad := Vector2(rp.y - 1.2984, rp.z - 0.0183).length()
+			var pin_val := 0.0
+			if ax < 0.195:
+				pin_val = 1.0
+			elif ax < 0.230:
+				var t := clampf((0.230 - ax) / 0.035, 0.0, 1.0)
+				pin_val = t * t * (3.0 - 2.0 * t)
+			if rad < 0.082 and rp.y > 1.320:
+				var t2 := clampf((0.082 - rad) / 0.020, 0.0, 1.0)
+				pin_val = maxf(pin_val, t2 * t2 * (3.0 - 2.0 * t2) * 0.45)
+			_pin[p] = pin_val
+			var bell_t := clampf((ax - 0.22) / 0.30, 0.0, 1.0)
+			_max_tether[p] = lerpf(0.28, 0.38, bell_t)
+			_part_arm_side[p] = -1 if rp.x < 0.0 else 1
+			_part_is_top[p] = 1 if (rp.y - 1.2984) > -0.015 else 0
+		else:
+			var py := rp.y
+			var pin_sk := 0.0
+			if py >= 0.915:
+				pin_sk = 1.0
+			elif py >= 0.865:
+				var ts := clampf((py - 0.865) / 0.050, 0.0, 1.0)
+				pin_sk = ts * ts * (3.0 - 2.0 * ts)
+			_pin[p] = pin_sk
+			var hem_t := clampf((0.915 - py) / 0.30, 0.0, 1.0)
+			_max_tether[p] = lerpf(0.06, 0.22, hem_t)
+			_part_arm_side[p] = 0
+			_part_is_top[p] = 0
 
-	# Build structural stretch edges & bending edges from surface 0 triangles
-	_tri0_p.resize(_idx0.size())
+	# Build structural stretch edges & bending edges across ALL surfaces
 	var edge_opp := {}
 	var edge_seen := {}
 	var ea: Array[int] = []
@@ -202,47 +226,65 @@ func setup(
 	var ba: Array[int] = []
 	var bb: Array[int] = []
 	var blen: Array[float] = []
+	var deg := PackedInt32Array()
+	deg.resize(_n_part)
+	deg.fill(0)
 
-	for ti in range(0, _idx0.size(), 3):
-		var p0 := _v2p0[_idx0[ti]]
-		var p1 := _v2p0[_idx0[ti + 1]]
-		var p2 := _v2p0[_idx0[ti + 2]]
-		_tri0_p[ti] = p0
-		_tri0_p[ti + 1] = p1
-		_tri0_p[ti + 2] = p2
+	var norm_surfs := 1 if _zone == "sleeves" else _surf_count
+	for si in range(_surf_count):
+		var idxs: PackedInt32Array = _idxs[si]
+		var v2p: PackedInt32Array = _v2ps[si]
+		var tri_p := PackedInt32Array()
+		tri_p.resize(idxs.size())
+		for ti in range(0, idxs.size(), 3):
+			var p0 := v2p[idxs[ti]]
+			var p1 := v2p[idxs[ti + 1]]
+			var p2 := v2p[idxs[ti + 2]]
+			tri_p[ti] = p0
+			tri_p[ti + 1] = p1
+			tri_p[ti + 2] = p2
+			var pairs := [[p0, p1, p2], [p1, p2, p0], [p2, p0, p1]]
+			for pair in pairs:
+				var a: int = pair[0]
+				var b: int = pair[1]
+				var opp: int = pair[2]
+				if a == b:
+					continue
+				var lo := mini(a, b)
+				var hi := maxi(a, b)
+				var ekey := Vector2i(lo, hi)
+				if not edge_seen.has(ekey):
+					var rest_d := (_rest_pos[lo] - _rest_pos[hi]).length()
+					if rest_d > 1e-5:
+						edge_seen[ekey] = true
+						ea.append(lo)
+						eb.append(hi)
+						elen.append(rest_d)
+						deg[lo] += 1
+						deg[hi] += 1
+				if edge_opp.has(ekey):
+					var other_opp: int = edge_opp[ekey]
+					if other_opp != opp:
+						var b_lo := mini(opp, other_opp)
+						var b_hi := maxi(opp, other_opp)
+						var bkey := Vector2i(b_lo, b_hi)
+						if not edge_seen.has(bkey):
+							var bd := (_rest_pos[b_lo] - _rest_pos[b_hi]).length()
+							if bd > 1e-5:
+								edge_seen[bkey] = true
+								ba.append(b_lo)
+								bb.append(b_hi)
+								blen.append(bd)
+				else:
+					edge_opp[ekey] = opp
+		_all_tri_p_surfs.append(tri_p)
+		if si < norm_surfs:
+			_tri_p_surfs.append(tri_p)
 
-		var pairs := [[p0, p1, p2], [p1, p2, p0], [p2, p0, p1]]
-		for pair in pairs:
-			var a: int = pair[0]
-			var b: int = pair[1]
-			var opp: int = pair[2]
-			if a == b:
-				continue
-			var lo := mini(a, b)
-			var hi := maxi(a, b)
-			var ekey := Vector2i(lo, hi)
-			if not edge_seen.has(ekey):
-				var rest_d := (_rest_pos[lo] - _rest_pos[hi]).length()
-				if rest_d > 1e-5:
-					edge_seen[ekey] = true
-					ea.append(lo)
-					eb.append(hi)
-					elen.append(rest_d)
-			if edge_opp.has(ekey):
-				var other_opp: int = edge_opp[ekey]
-				if other_opp != opp:
-					var b_lo := mini(opp, other_opp)
-					var b_hi := maxi(opp, other_opp)
-					var bkey := Vector2i(b_lo, b_hi)
-					if not edge_seen.has(bkey):
-						var bd := (_rest_pos[b_lo] - _rest_pos[b_hi]).length()
-						if bd > 1e-5:
-							edge_seen[bkey] = true
-							ba.append(b_lo)
-							bb.append(b_hi)
-							blen.append(bd)
-			else:
-				edge_opp[ekey] = opp
+	# Pin any orphan particle (0 stretch edges) to prevent dangling spikes
+	for p in range(_n_part):
+		if deg[p] == 0:
+			_pin[p] = 1.0
 
 	_edge_a = PackedInt32Array(ea)
 	_edge_b = PackedInt32Array(eb)
@@ -251,12 +293,7 @@ func setup(
 	_bend_b = PackedInt32Array(bb)
 	_bend_len = PackedFloat32Array(blen)
 
-	_out_v0.resize(v0.size())
-	_out_n0.resize(v0.size())
-	_out_v1.resize(v1.size())
-	_out_n1.resize(v1.size())
-
-	# Detach GPU skinning and reparent sleeve mesh directly under Skeleton3D
+	# Detach GPU skinning and reparent mesh directly under Skeleton3D
 	_mesh_inst.skin = null
 	if _mesh_inst.get_parent() != _skeleton:
 		if _mesh_inst.get_parent() != null:
@@ -269,6 +306,7 @@ func setup(
 	_eval_skin_positions()
 	_pos = _skin_pos.duplicate()
 	_prev_pos = _skin_pos.duplicate()
+	_prev_skin_pos = _skin_pos.duplicate()
 	_upload_mesh()
 	return true
 
@@ -311,6 +349,20 @@ func _push_capsule(pt: Vector3, a: Vector3, b: Vector3, radius: float) -> Vector
 	return pt
 
 
+func _push_arm_top_aware(pt: Vector3, a: Vector3, b: Vector3, radius: float, is_top: bool) -> Vector3:
+	var cp := _closest_point_on_segment(pt, a, b)
+	var d := pt - cp
+	var dist2 := d.length_squared()
+	if is_top and dist2 < 0.072 * 0.072 and d.y < 0.015:
+		return cp + (d + Vector3(0.0, 0.055, 0.0)).normalized() * 0.068
+	if dist2 < radius * radius:
+		var dist := sqrt(dist2)
+		if dist < 1e-5:
+			return cp + Vector3(0.0, radius, 0.0)
+		return cp + d * (radius / dist)
+	return pt
+
+
 func _push_obb(pt_sp: Vector3, center_k: Vector3, half_k: Vector3) -> Vector3:
 	var p_k := _r_tilt_t * pt_sp
 	var d := p_k - center_k
@@ -338,40 +390,77 @@ func _get_keytar_spine_frame() -> Transform3D:
 
 func _resolve_arm_collisions(
 	pt: Vector3,
+	p_idx: int,
 	has_lu: bool, lua: Vector3, lla: Vector3,
 	has_lh: bool, lha: Vector3,
 	has_ru: bool, rua: Vector3, rla: Vector3,
 	has_rh: bool, rha: Vector3
 ) -> Vector3:
+	var side := _part_arm_side[p_idx]
+	var is_top := _part_is_top[p_idx] != 0
 	if has_lu:
-		pt = _push_capsule(pt, lua, lla, 0.064)
+		if side == -1:
+			pt = _push_arm_top_aware(pt, lua, lla, 0.064, is_top)
+		else:
+			pt = _push_capsule(pt, lua, lla, 0.056)
 		var d_le := pt - lla
 		if d_le.length_squared() < 0.066 * 0.066:
 			pt = lla + (d_le.normalized() if d_le.length_squared() > 1e-10 else Vector3.UP) * 0.066
 	if has_lh:
-		pt = _push_capsule(pt, lla, lha, 0.062)
+		if side == -1:
+			pt = _push_arm_top_aware(pt, lla, lha, 0.062, is_top)
+		else:
+			pt = _push_capsule(pt, lla, lha, 0.054)
 		var d_lh := pt - lha
 		if d_lh.length_squared() < 0.052 * 0.052:
 			pt = lha + (d_lh.normalized() if d_lh.length_squared() > 1e-10 else Vector3.UP) * 0.052
 	if has_ru:
-		pt = _push_capsule(pt, rua, rla, 0.064)
+		if side == 1:
+			pt = _push_arm_top_aware(pt, rua, rla, 0.064, is_top)
+		else:
+			pt = _push_capsule(pt, rua, rla, 0.056)
 		var d_re := pt - rla
 		if d_re.length_squared() < 0.066 * 0.066:
 			pt = rla + (d_re.normalized() if d_re.length_squared() > 1e-10 else Vector3.UP) * 0.066
 	if has_rh:
-		pt = _push_capsule(pt, rla, rha, 0.062)
+		if side == 1:
+			pt = _push_arm_top_aware(pt, rla, rha, 0.062, is_top)
+		else:
+			pt = _push_capsule(pt, rla, rha, 0.054)
 		var d_rh := pt - rha
 		if d_rh.length_squared() < 0.052 * 0.052:
 			pt = rha + (d_rh.normalized() if d_rh.length_squared() > 1e-10 else Vector3.UP) * 0.052
 	return pt
 
 
-func reset_and_settle(keytar_mode: String, steps: int = 40, keytar_snug_z: float = 0.032, using_forma_keytar: bool = false) -> void:
+func _resolve_skirt_collisions(
+	pt: Vector3,
+	has_pelvis: bool, hips_p: Vector3, spine_p: Vector3,
+	has_ll: bool, lla_leg: Vector3, llb_leg: Vector3,
+	has_rl: bool, rla_leg: Vector3, rlb_leg: Vector3
+) -> Vector3:
+	if has_pelvis:
+		pt = _push_capsule(pt, hips_p, spine_p, 0.115)
+	if has_ll:
+		var dl := pt - lla_leg
+		if dl.length_squared() < 0.095 * 0.095:
+			pt = lla_leg + (dl.normalized() if dl.length_squared() > 1e-10 else Vector3.FORWARD) * 0.095
+		pt = _push_capsule(pt, lla_leg, llb_leg, 0.088)
+	if has_rl:
+		var dr := pt - rla_leg
+		if dr.length_squared() < 0.095 * 0.095:
+			pt = rla_leg + (dr.normalized() if dr.length_squared() > 1e-10 else Vector3.FORWARD) * 0.095
+		pt = _push_capsule(pt, rla_leg, rlb_leg, 0.088)
+	return pt
+
+
+func reset_and_settle(keytar_mode: String, steps: int = 32, keytar_snug_z: float = 0.032, using_forma_keytar: bool = false) -> void:
 	if _skeleton == null or _n_part == 0:
 		return
 	_eval_skin_positions()
 	_pos = _skin_pos.duplicate()
 	_prev_pos = _skin_pos.duplicate()
+	_prev_skin_pos = _skin_pos.duplicate()
 	for _i in range(steps):
 		step(1.0 / 60.0, keytar_mode, keytar_snug_z, using_forma_keytar)
 
@@ -389,6 +478,9 @@ func step(delta: float, keytar_mode: String, keytar_snug_z: float = 0.032, using
 	var has_torso := _bone_idx.has("Hips") and _bone_idx.has("UpperChest")
 	var torso_a := _skeleton.get_bone_global_pose(_bone_idx["Hips"]).origin if has_torso else Vector3.ZERO
 	var torso_b := _skeleton.get_bone_global_pose(_bone_idx["UpperChest"]).origin if has_torso else Vector3.ZERO
+	var has_pelvis := _bone_idx.has("Hips") and _bone_idx.has("Spine")
+	var hips_p := _skeleton.get_bone_global_pose(_bone_idx["Hips"]).origin if has_pelvis else Vector3.ZERO
+	var spine_p := _skeleton.get_bone_global_pose(_bone_idx["Spine"]).origin if has_pelvis else Vector3.ZERO
 
 	var has_head := _bone_idx.has("Head")
 	var head_c := (_skeleton.get_bone_global_pose(_bone_idx["Head"]).origin + Vector3(0.0, 0.07, 0.0)) if has_head else Vector3.ZERO
@@ -412,7 +504,7 @@ func step(delta: float, keytar_mode: String, keytar_snug_z: float = 0.032, using
 	var rla_leg := _skeleton.get_bone_global_pose(_bone_idx["RightUpperLeg"]).origin if has_rl else Vector3.ZERO
 	var rlb_leg := _skeleton.get_bone_global_pose(_bone_idx["RightLowerLeg"]).origin if has_rl else Vector3.ZERO
 
-	var check_keytar := (keytar_mode == "front" or keytar_mode == "back") and _bone_idx.has("Spine")
+	var check_keytar := (_zone == "sleeves") and (keytar_mode == "front" or keytar_mode == "back") and _bone_idx.has("Spine")
 	var kt_xform := Transform3D.IDENTITY
 	var kt_inv := Transform3D.IDENTITY
 	if check_keytar:
@@ -429,13 +521,15 @@ func step(delta: float, keytar_mode: String, keytar_snug_z: float = 0.032, using
 	var kt_neck_c := Vector3(-0.43, 0.035, -0.172) if using_forma_keytar else Vector3(-0.469, 0.025, -0.240 + keytar_snug_z)
 	var kt_neck_h := Vector3(0.228, 0.062, 0.040) if using_forma_keytar else Vector3(0.213, 0.093, 0.052)
 
-	var dt_sub := clampf(delta, 0.001, 0.033) / 3.0
+	var n_sub := 2
+	var dt_sub := clampf(delta, 0.001, 0.033) / float(n_sub)
 	var g_step := g_skel * (dt_sub * dt_sub)
-	var damping := 0.985
-	var stretch_k := 0.85
-	var bend_k := 0.05
+	var damping := 0.975
+	var stretch_k := 0.88
+	var bend_k := 0.04
+	var carry_frac := 0.62 / float(n_sub)
 
-	for _sub in range(3):
+	for _sub in range(n_sub):
 		for p in range(_n_part):
 			var pin := _pin[p]
 			var sp := _skin_pos[p]
@@ -443,15 +537,19 @@ func step(delta: float, keytar_mode: String, keytar_snug_z: float = 0.032, using
 				_prev_pos[p] = sp
 				_pos[p] = sp
 			else:
-				var cur := _pos[p]
-				var vel := (cur - _prev_pos[p]) * damping
+				var d_skin := sp - _prev_skin_pos[p]
+				if d_skin.length_squared() > 0.18 * 0.18:
+					d_skin = d_skin.normalized() * 0.18
+				var carry := d_skin * carry_frac
+				var cur := _pos[p] + carry
+				var vel := (_pos[p] - _prev_pos[p]) * damping
 				_prev_pos[p] = cur
 				var nxt := cur + vel + g_step
 				nxt = nxt.lerp(sp, 0.004 * (1.0 - pin) + pin * 0.85)
 				_pos[p] = nxt
 
-		# 3 Gauss-Seidel stretch passes
-		for _gs in range(3):
+		# 2 Gauss-Seidel stretch passes
+		for _gs in range(2):
 			for ei in range(_edge_a.size()):
 				var ia := _edge_a[ei]
 				var ib := _edge_b[ei]
@@ -504,30 +602,38 @@ func step(delta: float, keytar_mode: String, keytar_snug_z: float = 0.032, using
 			if diff.length_squared() > max_d * max_d:
 				pt = sp + diff.normalized() * max_d
 
-			if has_torso:
-				pt = _push_capsule(pt, torso_a, torso_b, 0.114)
-			if has_head and (pt - head_c).length_squared() < 0.130 * 0.130:
-				pt = head_c + (pt - head_c).normalized() * 0.130
-			if has_ll:
-				pt = _push_capsule(pt, lla_leg, llb_leg, 0.078)
-			if has_rl:
-				pt = _push_capsule(pt, rla_leg, rlb_leg, 0.078)
+			if _zone == "sleeves":
+				if has_torso:
+					pt = _push_capsule(pt, torso_a, torso_b, 0.114)
+				if has_head and (pt - head_c).length_squared() < 0.130 * 0.130:
+					pt = head_c + (pt - head_c).normalized() * 0.130
+				if has_ll:
+					pt = _push_capsule(pt, lla_leg, llb_leg, 0.078)
+				if has_rl:
+					pt = _push_capsule(pt, rla_leg, rlb_leg, 0.078)
+				if check_keytar:
+					var p_sp := kt_inv * pt
+					var p_out := _push_obb(p_sp, kt_body_c, kt_body_h)
+					p_out = _push_obb(p_out, kt_neck_c, kt_neck_h)
+					if p_out != p_sp:
+						pt = kt_xform * p_out
+				pt = _resolve_arm_collisions(pt, p, has_lu, lua, lla, has_lh, lha, has_ru, rua, rla, has_rh, rha)
+			else:
+				pt = _resolve_skirt_collisions(pt, has_pelvis, hips_p, spine_p, has_ll, lla_leg, llb_leg, has_rl, rla_leg, rlb_leg)
 
-			if check_keytar:
-				var p_sp := kt_inv * pt
-				var p_out := _push_obb(p_sp, kt_body_c, kt_body_h)
-				p_out = _push_obb(p_out, kt_neck_c, kt_neck_h)
-				if p_out != p_sp:
-					pt = kt_xform * p_out
-
-			pt = _resolve_arm_collisions(pt, has_lu, lua, lla, has_lh, lha, has_ru, rua, rla, has_rh, rha)
 			_pos[p] = pt
 
-	# Final post-substep arm clearance guarantee before mesh upload
-	for p in range(_n_part):
-		if _pin[p] < 0.999:
-			_pos[p] = _resolve_arm_collisions(_pos[p], has_lu, lua, lla, has_lh, lha, has_ru, rua, rla, has_rh, rha)
+	# Final post-substep clearance guarantee before mesh upload
+	if _zone == "sleeves":
+		for p in range(_n_part):
+			if _pin[p] < 0.999:
+				_pos[p] = _resolve_arm_collisions(_pos[p], p, has_lu, lua, lla, has_lh, lha, has_ru, rua, rla, has_rh, rha)
+	else:
+		for p in range(_n_part):
+			if _pin[p] < 0.999:
+				_pos[p] = _resolve_skirt_collisions(_pos[p], has_pelvis, hips_p, spine_p, has_ll, lla_leg, llb_leg, has_rl, rla_leg, rlb_leg)
 
+	_prev_skin_pos = _skin_pos.duplicate()
 	_upload_mesh()
 
 
@@ -535,50 +641,76 @@ func _upload_mesh() -> void:
 	for p in range(_n_part):
 		_normals[p] = Vector3.ZERO
 
-	for ti in range(0, _tri0_p.size(), 3):
-		var p0 := _tri0_p[ti]
-		var p1 := _tri0_p[ti + 1]
-		var p2 := _tri0_p[ti + 2]
-		var e1 := _pos[p1] - _pos[p0]
-		var e2 := _pos[p2] - _pos[p0]
-		var fn := e2.cross(e1)
-		_normals[p0] += fn
-		_normals[p1] += fn
-		_normals[p2] += fn
+	for tri_p in _tri_p_surfs:
+		var tarr: PackedInt32Array = tri_p
+		for ti in range(0, tarr.size(), 3):
+			var p0 := tarr[ti]
+			var p1 := tarr[ti + 1]
+			var p2 := tarr[ti + 2]
+			var e1 := _pos[p1] - _pos[p0]
+			var e2 := _pos[p2] - _pos[p0]
+			var fn := e2.cross(e1)
+			_normals[p0] += fn
+			_normals[p1] += fn
+			_normals[p2] += fn
 
 	for p in range(_n_part):
 		var n := _normals[p]
-		_normals[p] = n.normalized() if n.length_squared() > 1e-10 else Vector3.UP
+		if n.length_squared() > 1e-10:
+			_normals[p] = n.normalized()
+		else:
+			_normals[p] = Vector3.ZERO
 
-	for i in range(_v2p0.size()):
-		var p := _v2p0[i]
-		var n := _normals[p]
-		_out_v0[i] = _pos[p] + n * 0.0010
-		_out_n0[i] = n
-
-	for i in range(_v2p1.size()):
-		var p := _v2p1[i]
-		var n := _normals[p]
-		_out_v1[i] = _pos[p] - n * 0.0010
-		_out_n1[i] = n
+	# Fallback normals for any surface-1-only boundary particles
+	if _all_tri_p_surfs.size() > _tri_p_surfs.size():
+		var need_fb := false
+		for p in range(_n_part):
+			if _normals[p] == Vector3.ZERO:
+				need_fb = true
+				break
+		if need_fb:
+			for si in range(_tri_p_surfs.size(), _all_tri_p_surfs.size()):
+				var tarr: PackedInt32Array = _all_tri_p_surfs[si]
+				for ti in range(0, tarr.size(), 3):
+					var p0 := tarr[ti]
+					var p1 := tarr[ti + 1]
+					var p2 := tarr[ti + 2]
+					if _normals[p0] == Vector3.ZERO or _normals[p1] == Vector3.ZERO or _normals[p2] == Vector3.ZERO:
+						var fn := (_pos[p2] - _pos[p0]).cross(_pos[p1] - _pos[p0])
+						if _normals[p0].length_squared() < 1e-10:
+							_normals[p0] += fn
+						if _normals[p1].length_squared() < 1e-10:
+							_normals[p1] += fn
+						if _normals[p2].length_squared() < 1e-10:
+							_normals[p2] += fn
+			for p in range(_n_part):
+				var n := _normals[p]
+				_normals[p] = n.normalized() if n.length_squared() > 1e-10 else Vector3.UP
+	else:
+		for p in range(_n_part):
+			if _normals[p] == Vector3.ZERO:
+				_normals[p] = Vector3.UP
 
 	_mesh.clear_surfaces()
-	var arr0 := []
-	arr0.resize(Mesh.ARRAY_MAX)
-	arr0[Mesh.ARRAY_VERTEX] = _out_v0
-	arr0[Mesh.ARRAY_NORMAL] = _out_n0
-	arr0[Mesh.ARRAY_TEX_UV] = _uv0
-	arr0[Mesh.ARRAY_INDEX] = _idx0
-	_mesh.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, arr0)
-	if _mat0 != null:
-		_mesh.surface_set_material(0, _mat0)
+	for si in range(_surf_count):
+		var v2p: PackedInt32Array = _v2ps[si]
+		var ov: PackedVector3Array = _out_vs[si]
+		var on: PackedVector3Array = _out_ns[si]
+		var off := 0.0
+		if _zone == "sleeves":
+			off = 0.0010 if si == 0 else -0.0010
+		for i in range(v2p.size()):
+			var p := v2p[i]
+			var n := _normals[p]
+			ov[i] = _pos[p] + n * off
+			on[i] = n
 
-	var arr1 := []
-	arr1.resize(Mesh.ARRAY_MAX)
-	arr1[Mesh.ARRAY_VERTEX] = _out_v1
-	arr1[Mesh.ARRAY_NORMAL] = _out_n1
-	arr1[Mesh.ARRAY_TEX_UV] = _uv1
-	arr1[Mesh.ARRAY_INDEX] = _idx1
-	_mesh.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, arr1)
-	if _mat1 != null:
-		_mesh.surface_set_material(1, _mat1)
+		var arr := []
+		arr.resize(Mesh.ARRAY_MAX)
+		arr[Mesh.ARRAY_VERTEX] = ov
+		arr[Mesh.ARRAY_NORMAL] = on
+		arr[Mesh.ARRAY_TEX_UV] = _uvs[si]
+		arr[Mesh.ARRAY_INDEX] = _idxs[si]
+		_mesh.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, arr)
+		if _mats[si] != null:
+			_mesh.surface_set_material(si, _mats[si])

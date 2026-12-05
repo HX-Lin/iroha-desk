@@ -57,6 +57,7 @@ var _rest_foot_y: float = 0.129
 var _rest_toe_y: float = 0.04
 var _has_keytar_prop: bool = false
 var _cloth_xpbd = null
+var _skirt_xpbd = null
 var _keytar_mesh: MeshInstance3D = null
 var _keytar_attach: BoneAttachment3D = null
 var _keytar_mode: String = "front"
@@ -395,7 +396,9 @@ func _load_avatar_or_placeholder() -> void:
 			_apply_natural_pose(0.0, false)
 			_resolve_arm_keytar_collisions()
 			if _cloth_xpbd != null:
-				_cloth_xpbd.reset_and_settle(_keytar_mode, 40, _keytar_snug_z, _using_forma_keytar)
+				_cloth_xpbd.reset_and_settle(_keytar_mode, 32, _keytar_snug_z, _using_forma_keytar)
+			if _skirt_xpbd != null:
+				_skirt_xpbd.reset_and_settle(_keytar_mode, 32, _keytar_snug_z, _using_forma_keytar)
 			print("[IrohaDesk] Loaded VRM model: ", vrm_path)
 			print("[IrohaDesk] Mapped blend shapes: ", _blend_targets.keys())
 			return
@@ -746,6 +749,7 @@ func _init_skeleton_pose(root: Node) -> void:
 	_bone_global_rest_basis.clear()
 	_has_keytar_prop = false
 	_cloth_xpbd = null
+	_skirt_xpbd = null
 	_keytar_mesh = null
 	_keytar_attach = null
 	_keytar_snug_z = 0.0
@@ -754,6 +758,7 @@ func _init_skeleton_pose(root: Node) -> void:
 	_using_forma_keytar = false
 
 	var sleeve_mesh_inst: MeshInstance3D = null
+	var skirt_mesh_inst: MeshInstance3D = null
 	var stack: Array[Node] = [root]
 	while not stack.is_empty():
 		var n: Node = stack.pop_back()
@@ -764,6 +769,8 @@ func _init_skeleton_pose(root: Node) -> void:
 			var nm := mi.name.to_lower()
 			if nm.contains("irohawidesleeves"):
 				sleeve_mesh_inst = mi
+			elif nm.contains("irohasoftskirt"):
+				skirt_mesh_inst = mi
 			elif mi.visible and (nm.contains("tripo") or nm.contains("guitar") or nm.contains("keytar")):
 				_keytar_mesh = mi
 				_has_keytar_prop = true
@@ -817,9 +824,14 @@ func _init_skeleton_pose(root: Node) -> void:
 
 	if sleeve_mesh_inst != null:
 		var xpbd = ClothXPBDScript.new()
-		if xpbd.setup(_skeleton, sleeve_mesh_inst, _bone_idx, _bone_global_rest_basis):
+		if xpbd.setup(_skeleton, sleeve_mesh_inst, _bone_idx, _bone_global_rest_basis, "sleeves"):
 			_cloth_xpbd = xpbd
 			print("[IrohaDesk] Initialized ClothXPBD for IrohaWideSleeves")
+	if skirt_mesh_inst != null:
+		var sxpbd = ClothXPBDScript.new()
+		if sxpbd.setup(_skeleton, skirt_mesh_inst, _bone_idx, _bone_global_rest_basis, "skirt"):
+			_skirt_xpbd = sxpbd
+			print("[IrohaDesk] Initialized ClothXPBD for IrohaSoftSkirt")
 
 	if _bone_idx.has("Spine"):
 		var has_forma_kt := ResourceLoader.exists("res://assets/models/iroha_keytar_forma.glb")
@@ -1459,6 +1471,8 @@ func _update_idle_animation(delta: float) -> void:
 		_resolve_arm_keytar_collisions()
 		if _cloth_xpbd != null:
 			_cloth_xpbd.step(delta, _keytar_mode, _keytar_snug_z, _using_forma_keytar)
+		if _skirt_xpbd != null:
+			_skirt_xpbd.step(delta, _keytar_mode, _keytar_snug_z, _using_forma_keytar)
 	else:
 		avatar_pivot.position.y = sin(_breath_time * 1.8) * 0.012
 
