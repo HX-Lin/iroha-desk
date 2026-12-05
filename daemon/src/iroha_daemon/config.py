@@ -19,6 +19,15 @@ class Settings:
     )
     chat_max_tokens: int = int(os.getenv("IROHA_CHAT_MAX_TOKENS", "2048"))
     chat_timeout_sec: float = float(os.getenv("IROHA_CHAT_TIMEOUT_SEC", "90.0"))
+    chat_temperature: float = float(os.getenv("IROHA_CHAT_TEMP", "0.15"))
+    chat_enable_tools: bool = (
+        os.getenv("IROHA_CHAT_TOOLS", "1").strip().lower() not in ("0", "false", "no", "off")
+    )
+    chat_max_tool_steps: int = int(os.getenv("IROHA_CHAT_MAX_TOOL_STEPS", "4"))
+    memory_db_path: Path = Path(
+        os.getenv("IROHA_MEMORY_DB", str(ROOT_DAEMON / "data" / "iroha_memory.db"))
+    )
+    workspace_root: Path = Path(os.getenv("IROHA_WORKSPACE_ROOT", str(ROOT_DAEMON.parent)))
     default_language: str = os.getenv("IROHA_LANG", "ja")
     tts_backend: str = os.getenv("TTS_BACKEND", "auto")
     genie_tts_url: str = os.getenv("GENIE_TTS_URL", "")

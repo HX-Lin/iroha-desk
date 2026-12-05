@@ -373,3 +373,149 @@ def test_chat_full_thinking_mode_and_reasoning_separation(tmp_path: Path, monkey
         sent = captured[0]["json"]
         assert sent["chat_template_kwargs"] == {"enable_thinking": True}
         assert sent["max_tokens"] == 2048
+
+
+def test_memory_store_episodic_mistake_book_and_dpo_capture(tmp_path: Path) -> None:
+    from iroha_daemon.memory import MemoryStore
+
+    store = MemoryStore(tmp_path / "mem.db")
+    store.add_rule("回答尽量简洁，重点标粗", category="preference")
+    ep_id = store.record_episode(
+        user_msg="帮我导出视频到桌面",
+        assistant_reply="已导出到 /tmp/out.mp4",
+        reasoning="默认选了 /tmp",
+        tools_used=[],
+    )
+    corr = store.record_correction(
+        correction="不对，以后导出路径固定放到 ~/Videos/exports/",
+        lesson="导出视频时固定放到 ~/Videos/exports/，不要放 /tmp",
+        episode_id=ep_id,
+    )
+    assert corr is not None and corr["episode_id"] == ep_id
+
+    # Relevant query retrieves the mistake-book lesson; unrelated query stays clean (no noise)
+    lessons_hit = store.retrieve_lessons("帮我导出视频", min_score=0.22)
+    assert len(lessons_hit) == 1
+    assert "~/Videos/exports/" in lessons_hit[0]["lesson"]
+
+    lessons_miss = store.retrieve_lessons("今天东京天气怎么样", min_score=0.22)
+    assert lessons_miss == []
+
+    dpo_out = tmp_path / "exported_dpo.jsonl"
+    assert store.export_dpo_jsonl(dpo_out) == 1
+    assert "~/Videos/exports/" in dpo_out.read_text(encoding="utf-8")
+    assert store.stats()["dpo_pairs"] == 1
+    store.close()
+
+
+async def test_tools_python_eval_and_workspace_sandbox(tmp_path: Path) -> None:
+    from iroha_daemon.memory import MemoryStore
+    from iroha_daemon.tools import ToolExecutor
+
+    (tmp_path / "hello.txt").write_text("line1\nline2\n", encoding="utf-8")
+    store = MemoryStore(tmp_path / "mem.db")
+    ex = ToolExecutor(tmp_path, store)
+
+    res_ok, ok, _ = await ex.execute("python_eval", '{"expression": "123456 * 789123"}')
+    assert ok is True
+    assert "97421969088" in res_ok
+
+    res_bad, ok_bad, _ = await ex.execute("python_eval", '{"expression": "__import__(\\"os\\").listdir(\\".\\")"}')
+    assert ok_bad is False
+    assert "Forbidden" in res_bad
+
+    res_f, ok_f, _ = await ex.execute("read_workspace_file", '{"path": "hello.txt"}')
+    assert ok_f is True and "line2" in res_f
+
+    res_esc, ok_esc, _ = await ex.execute("read_workspace_file", '{"path": "../../etc/passwd"}')
+    assert ok_esc is False
+    store.close()
+
+
+def test_chat_tool_calling_loop_and_dynamic_time_prompt(tmp_path: Path, monkeypatch) -> None:
+    import datetime as dt
+    import httpx
+
+    monkeypatch.delenv("WAYLAND_DISPLAY", raising=False)
+    calls: list[dict] = []
+
+    class FakeResp:
+        def __init__(self, payload: dict) -> None:
+            self._payload = payload
+
+        def raise_for_status(self) -> None:
+            return None
+
+        def json(self) -> dict:
+            return self._payload
+
+    async def fake_post(self, url: str, json: dict | None = None, **kwargs):  # type: ignore[no-untyped-def]
+        calls.append(json or {})
+        if len(calls) == 1:
+            return FakeResp(
+                {
+                    "choices": [
+                        {
+                            "message": {
+                                "role": "assistant",
+                                "content": "",
+                                "reasoning_content": "需要精确乘法，调用 python_eval。",
+                                "tool_calls": [
+                                    {
+                                        "id": "tc_1",
+                                        "type": "function",
+                                        "function": {
+                                            "name": "python_eval",
+                                            "arguments": '{"expression": "123456 * 789123"}',
+                                        },
+                                    }
+                                ],
+                            }
+                        }
+                    ]
+                }
+            )
+        return FakeResp(
+            {
+                "choices": [
+                    {
+                        "message": {
+                            "role": "assistant",
+                            "content": "精确结果是 97421969088！",
+                            "reasoning_content": "工具返回了 97421969088。",
+                        }
+                    }
+                ]
+            }
+        )
+
+    monkeypatch.setattr(httpx.AsyncClient, "post", fake_post)
+
+    app = create_app(
+        Settings(
+            audio_tmp_dir=tmp_path / "audio",
+            memory_db_path=tmp_path / "mem.db",
+            tts_backend="espeak-ng",
+        )
+    )
+    with TestClient(app) as client:
+        res = client.post("/chat", json={"message": "帮我算 123456 * 789123", "speak": False})
+        assert res.status_code == 200
+        body = res.json()
+        assert body["tools_used"] == ["python_eval"]
+        assert "97421969088" in body["reply"]
+        assert body["episode_id"] >= 1
+
+        # Verify dynamic local date injected in system prompt
+        today_str = dt.datetime.now().astimezone().strftime("%Y-%m-%d")
+        assert today_str in calls[0]["messages"][0]["content"]
+        # Verify tool output was passed back in step 2
+        assert calls[1]["messages"][-1]["role"] == "tool"
+        assert "97421969088" in calls[1]["messages"][-1]["content"]
+
+        # Verify /memory and /feedback endpoints
+        mem = client.get("/memory").json()
+        assert mem["stats"]["episodes"] == 1
+        fb = client.post("/feedback", json={"correction": "以后用千分位逗号", "episode_id": body["episode_id"]})
+        assert fb.status_code == 200
+        assert fb.json()["stats"]["dpo_pairs"] == 1

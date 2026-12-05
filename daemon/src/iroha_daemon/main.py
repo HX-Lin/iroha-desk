@@ -15,9 +15,11 @@ from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconn
 from pydantic import BaseModel
 
 from .config import Settings
+from .memory import MemoryStore
 from .motion import MotionEngine
 from .rewriter import PersonaRewriter
 from .stt import STTEngine
+from .tools import ToolExecutor, build_dynamic_system_prompt
 from .tts import TTSEngine
 from .workspace_watcher import WorkspaceWatcher
 
@@ -54,6 +56,18 @@ class ChatRequest(BaseModel):
     clear_history: bool = False
     enable_thinking: bool | None = None
     max_tokens: int | None = None
+    enable_tools: bool | None = None
+
+
+class MemoryRuleRequest(BaseModel):
+    rule: str
+    category: str = "preference"
+
+
+class FeedbackRequest(BaseModel):
+    correction: str
+    lesson: str = ""
+    episode_id: int | None = None
 
 
 class VoiceStopRequest(BaseModel):
@@ -128,6 +142,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         runtime_dir=cfg.motion_runtime_dir,
         idle_unload_sec=cfg.tts_idle_unload_sec,
     )
+    memory = MemoryStore(cfg.memory_db_path)
+    tool_executor = ToolExecutor(cfg.workspace_root, memory)
     chat_history: list[dict[str, str]] = []
     autonomous_mode = (
         cfg.autonomous_mode
@@ -218,6 +234,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.state.tts = tts
     app.state.stt = stt
     app.state.motion = motion
+    app.state.memory = memory
+    app.state.tools = tool_executor
 
     @app.get("/health")
     async def health() -> dict:
@@ -240,6 +258,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             "lswt_available": shutil.which("lswt") is not None,
             "chat_enable_thinking": cfg.chat_enable_thinking,
             "chat_max_tokens": cfg.chat_max_tokens,
+            "chat_temperature": cfg.chat_temperature,
+            "chat_enable_tools": cfg.chat_enable_tools,
+            **{f"memory_{k}": v for k, v in memory.stats().items()},
         }
 
     @app.get("/windows")
@@ -416,36 +437,124 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         clear_history: bool = False,
         enable_thinking: bool | None = None,
         max_tokens: int | None = None,
+        enable_tools: bool | None = None,
     ) -> dict:
         if clear_history:
             chat_history.clear()
+        if memory.is_natural_correction(message):
+            memory.record_correction(correction=message, lesson=message)
+
         use_thinking = cfg.chat_enable_thinking if enable_thinking is None else enable_thinking
+        use_tools = cfg.chat_enable_tools if enable_tools is None else enable_tools
         max_tok = max_tokens or cfg.chat_max_tokens
-        sys_prompt = system_prompt or "你是桌面数字人酒寄彩叶，请用简洁自然的中文回复用户。"
-        messages = [{"role": "system", "content": sys_prompt}, *chat_history[-12:], {"role": "user", "content": message}]
-        payload = {
-            "model": cfg.llama_model,
-            "temperature": 0.4,
-            "max_tokens": max_tok,
-            "chat_template_kwargs": {"enable_thinking": use_thinking},
-            "messages": messages,
-        }
+        base_prompt = system_prompt or "你是桌面数字人酒寄彩叶，请用简洁自然的中文回复用户。"
+        dyn_sys_prompt = build_dynamic_system_prompt(
+            base_prompt=base_prompt,
+            memory=memory,
+            user_msg=message,
+            workspace_busy=watcher.last_busy,
+            enable_tools=use_tools,
+        )
+        messages: list[dict] = [
+            {"role": "system", "content": dyn_sys_prompt},
+            *chat_history[-24:],
+            {"role": "user", "content": message},
+        ]
+
+        tools_used: list[str] = []
+        had_tool_error = False
+        first_failed_reasoning = ""
+        first_failed_reply = ""
+        reply_text = ""
+        reasoning_text = ""
+        max_steps = cfg.chat_max_tool_steps if use_tools else 1
+
         try:
             async with httpx.AsyncClient(timeout=cfg.chat_timeout_sec) as client:
-                resp = await client.post(
-                    f"{cfg.llama_base_url.rstrip('/')}/chat/completions",
-                    json=payload,
-                )
-                resp.raise_for_status()
-                msg_obj = resp.json()["choices"][0]["message"]
-                reply_text, reasoning_text = _extract_reply_and_reasoning(msg_obj)
+                for _step in range(max_steps):
+                    payload: dict = {
+                        "model": cfg.llama_model,
+                        "temperature": cfg.chat_temperature,
+                        "top_k": 50,
+                        "repeat_penalty": 1.1,
+                        "max_tokens": max_tok,
+                        "chat_template_kwargs": {"enable_thinking": use_thinking},
+                        "messages": messages,
+                    }
+                    if use_tools and _step < max_steps - 1:
+                        payload["tools"] = tool_executor.schemas
+
+                    resp = await client.post(
+                        f"{cfg.llama_base_url.rstrip('/')}/chat/completions",
+                        json=payload,
+                    )
+                    resp.raise_for_status()
+                    msg_obj = resp.json()["choices"][0]["message"]
+                    step_reply, step_reasoning = _extract_reply_and_reasoning(msg_obj)
+                    if step_reasoning:
+                        reasoning_text = (reasoning_text + "\n" + step_reasoning).strip()
+
+                    tool_calls = msg_obj.get("tool_calls") or []
+                    if not tool_calls or not use_tools or _step == max_steps - 1:
+                        reply_text = step_reply
+                        break
+
+                    messages.append(
+                        {
+                            "role": "assistant",
+                            "content": msg_obj.get("content") or "",
+                            "tool_calls": tool_calls,
+                        }
+                    )
+                    pending_images: list[str] = []
+                    for tc in tool_calls:
+                        fn = tc.get("function") or {}
+                        t_name = str(fn.get("name") or "")
+                        t_args = str(fn.get("arguments") or "{}")
+                        tools_used.append(t_name)
+                        t_res, t_ok, img_url = await tool_executor.execute(t_name, t_args)
+                        if not t_ok and not had_tool_error:
+                            had_tool_error = True
+                            first_failed_reasoning = step_reasoning
+                            first_failed_reply = f"{t_name}({t_args}) -> {t_res}"
+                        messages.append(
+                            {
+                                "role": "tool",
+                                "tool_call_id": str(tc.get("id") or f"call_{_step}"),
+                                "name": t_name,
+                                "content": t_res,
+                            }
+                        )
+                        if img_url:
+                            pending_images.append(img_url)
+                    if pending_images:
+                        img_parts: list[dict] = [{"type": "text", "text": "这是刚截取的当前桌面屏幕画面，请结合画面回答我的问题。"}]
+                        for u in pending_images:
+                            img_parts.append({"type": "image_url", "image_url": {"url": u}})
+                        messages.append({"role": "user", "content": img_parts})
         except Exception as exc:
             raise HTTPException(status_code=502, detail=f"LFM3 request failed: {exc}") from exc
 
         chat_history.append({"role": "user", "content": message})
         chat_history.append({"role": "assistant", "content": reply_text})
-        if len(chat_history) > 12:
-            del chat_history[:-12]
+        if len(chat_history) > 24:
+            del chat_history[:-24]
+
+        episode_id = memory.record_episode(
+            user_msg=message,
+            assistant_reply=reply_text,
+            reasoning=reasoning_text,
+            tools_used=tools_used,
+            outcome="ok",
+        )
+        if had_tool_error and reply_text:
+            memory.record_self_heal(
+                prompt=message,
+                chosen_reasoning=reasoning_text,
+                chosen_reply=reply_text,
+                rejected_reasoning=first_failed_reasoning,
+                rejected_reply=first_failed_reply,
+            )
 
         speech = None
         if speak and reply_text:
@@ -463,6 +572,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             "reply": reply_text,
             "reasoning": reasoning_text,
             "thinking_enabled": use_thinking,
+            "tools_used": tools_used,
+            "episode_id": episode_id,
             "speech": speech,
         }
 
@@ -477,7 +588,32 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             clear_history=req.clear_history,
             enable_thinking=req.enable_thinking,
             max_tokens=req.max_tokens,
+            enable_tools=req.enable_tools,
         )
+
+    @app.get("/memory")
+    async def get_memory(limit: int = 20) -> dict:
+        return {
+            "stats": memory.stats(),
+            "rules": memory.list_rules(limit=20),
+            "episodes": memory.recent_episodes(limit=max(1, min(limit, 50))),
+        }
+
+    @app.post("/memory/rule")
+    async def add_memory_rule(req: MemoryRuleRequest) -> dict:
+        rid = memory.add_rule(req.rule, req.category)
+        return {"ok": rid > 0, "rule_id": rid, "stats": memory.stats()}
+
+    @app.post("/feedback")
+    async def submit_feedback(req: FeedbackRequest) -> dict:
+        res = memory.record_correction(
+            correction=req.correction,
+            lesson=req.lesson,
+            episode_id=req.episode_id,
+        )
+        if res is None:
+            raise HTTPException(status_code=404, detail="Target episode not found")
+        return {"ok": True, **res, "stats": memory.stats()}
 
     @app.get("/voice/status")
     async def voice_status() -> dict:

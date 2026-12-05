@@ -26,9 +26,10 @@ fi
 
 PID_FILE="${LLAMA_PID_FILE:-/tmp/iroha-llama.pid}"
 LLAMA_PORT="${LLAMA_PORT:-8081}"
-LLAMA_CTX="${LLAMA_CTX:-32768}"
+LLAMA_CTX="${LLAMA_CTX:-131072}"
 LLAMA_PARALLEL="${LLAMA_PARALLEL:-2}"
 LLAMA_SLEEP_IDLE_SEC="${LLAMA_SLEEP_IDLE_SEC:-180}"
+LLAMA_DRY_MULTIPLIER="${LLAMA_DRY_MULTIPLIER:-0.8}"
 LLAMA_HF_REPO="${LLAMA_HF_REPO:-LiquidAI/LFM3-VL-2B-GGUF:Q4_0}"
 echo "$$" > "$PID_FILE"
 
@@ -38,6 +39,7 @@ exec "$LLAMA_SERVER" \
   --port "$LLAMA_PORT" \
   -c "$LLAMA_CTX" \
   --parallel "$LLAMA_PARALLEL" \
+  --kv-unified \
   --sleep-idle-seconds "$LLAMA_SLEEP_IDLE_SEC" \
   -ctk q8_0 \
   -ctv q8_0 \
@@ -47,4 +49,5 @@ exec "$LLAMA_SERVER" \
   --top-k 50 \
   --min-p 0.0 \
   --repeat-penalty 1.1 \
+  --dry-multiplier "$LLAMA_DRY_MULTIPLIER" \
   --no-reasoning-preserve

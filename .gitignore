@@ -19,8 +19,9 @@ avatar-godot/assets/models/*_terms.txt
 # Godot cache
 avatar-godot/.godot/
 
-# Daemon temporary synthesized audio & local Kokoro INT8 models
+# Daemon temporary synthesized audio, SQLite memory & local Kokoro INT8 models
 daemon/tmp_audio/
+daemon/data/
 daemon/models/
 *.wav
 *.mp3
