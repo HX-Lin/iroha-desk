@@ -15,7 +15,7 @@ if [[ "$BACKEND" == "rust" ]]; then
     cargo build --release --manifest-path "$RUST_DIR/Cargo.toml"
   fi
   MODELS_DIR="$ROOT_DIR/avatar-godot/assets/models"
-  VRM_PATH="${IROHA_VRM_PATH:-$MODELS_DIR/iroha_softcloth.vrm}"
+  MODEL_PATH="${IROHA_MODEL_PATH:-${IROHA_VRM_PATH:-$MODELS_DIR/iroha_pbr.glb}}"
   KEYTAR_PATH="${IROHA_KEYTAR_PATH:-$MODELS_DIR/iroha_keytar_forma.glb}"
   ACC_PATH="${IROHA_ACCESSORIES_PATH:-$MODELS_DIR/iroha_accessories_forma.glb}"
 
@@ -23,7 +23,7 @@ if [[ "$BACKEND" == "rust" ]]; then
     --mode desktop \
     --width "$AVATAR_WIDTH" \
     --height "$AVATAR_HEIGHT" \
-    --vrm "$VRM_PATH" \
+    --model "$MODEL_PATH" \
     --keytar "$KEYTAR_PATH" \
     --accessories "$ACC_PATH" \
     "$@"

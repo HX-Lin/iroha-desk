@@ -171,11 +171,17 @@ def _axis_angle_to_matrix(aa: np.ndarray) -> np.ndarray:
     return mats.reshape(*orig_shape, 3, 3)
 
 
-def beat2_smplx_to_272(poses: np.ndarray, trans: np.ndarray, mean_272: np.ndarray) -> np.ndarray:
+def beat2_smplx_to_272(
+    poses: np.ndarray,
+    trans: np.ndarray,
+    mean_272: np.ndarray,
+    skeleton_offsets: np.ndarray | None = None,
+    trans_scale: float = 1.0,
+) -> np.ndarray:
     """Convert BEAT2 SMPL-X poses [T, 165] + trans [T, 3] into 272-dim HumanML3D motion [T, 272]."""
     t_len = poses.shape[0]
     aa22 = np.asarray(poses[:, :66], dtype=np.float32).reshape(t_len, 22, 3)
-    tr = np.asarray(trans, dtype=np.float32)
+    tr = np.asarray(trans, dtype=np.float32) * float(trans_scale)
     mats = _axis_angle_to_matrix(aa22)  # [T, 22, 3, 3]
 
     # Extract root heading yaw & normalize joint 0 into +Z-facing heading frame
@@ -210,11 +216,14 @@ def beat2_smplx_to_272(poses: np.ndarray, trans: np.ndarray, mean_272: np.ndarra
     out[:, 4] = sd
     out[:, 6] = 1.0
 
-    # Forward kinematics using neutral SMPL-22 offsets from HumanML3D Mean.npy
-    pos_mean = np.asarray(mean_272[8:74], dtype=np.float32).reshape(22, 3)
-    offsets = np.zeros((22, 3), dtype=np.float32)
-    for j in range(1, 22):
-        offsets[j] = pos_mean[j] - pos_mean[SMPL22_PARENTS[j]]
+    # Forward kinematics using custom model skeleton offsets if provided, else HumanML3D Mean.npy
+    if skeleton_offsets is not None:
+        offsets = np.asarray(skeleton_offsets, dtype=np.float32).reshape(22, 3)
+    else:
+        pos_mean = np.asarray(mean_272[8:74], dtype=np.float32).reshape(22, 3)
+        offsets = np.zeros((22, 3), dtype=np.float32)
+        for j in range(1, 22):
+            offsets[j] = pos_mean[j] - pos_mean[SMPL22_PARENTS[j]]
 
     g_rot = np.zeros((t_len, 22, 3, 3), dtype=np.float32)
     pos = np.zeros((t_len, 22, 3), dtype=np.float32)

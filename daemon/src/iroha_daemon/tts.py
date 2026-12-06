@@ -186,6 +186,10 @@ class TTSEngine:
         self._lock = asyncio.Lock()
         self._last_used: float = 0.0
         self.active_voice_mode: str = "uninitialized"
+        self.active_pack_id: str | None = None
+        self.active_pack_backend: str | None = None
+        self.active_pack_params: dict[str, float] = {}
+        self.active_piper_override: tuple[Path, Path, str] | None = None
         self.tmp_dir.mkdir(parents=True, exist_ok=True)
 
     @property
@@ -200,6 +204,11 @@ class TTSEngine:
         return "piper-plus+kokoro-int8"
 
     def resolve_piper_plus_paths(self) -> tuple[Path, Path, str] | None:
+        if self.active_piper_override is not None:
+            o_onnx, o_cfg, o_mode = self.active_piper_override
+            if o_onnx.exists() and o_cfg.exists():
+                return o_onnx, o_cfg, o_mode
+
         custom_onnx = self.piper_plus_dir / "iroha_ja.onnx"
         custom_cfg = self.piper_plus_dir / "config.json"
         if not custom_cfg.exists():
@@ -263,13 +272,31 @@ class TTSEngine:
         self.active_voice_mode = mode
         return self._piper_voice
 
-    def _synthesize_piper_plus_sync(self, text: str, lang: str, emotion: str, out_path: Path) -> TTSOutput:
-        voice = self._ensure_piper_plus_sync()
+    def _synthesize_piper_plus_sync(
+        self,
+        text: str,
+        lang: str,
+        emotion: str,
+        out_path: Path,
+        params_override: dict[str, float] | None = None,
+        override_paths: tuple[Path, Path, str] | None = None,
+    ) -> TTSOutput:
+        if override_paths is not None:
+            from piper_plus import PiperVoice
+
+            o_onnx, o_cfg, o_mode = override_paths
+            voice = PiperVoice.load(o_onnx, config_path=o_cfg, use_cuda=False)
+            used_mode = o_mode
+        else:
+            voice = self._ensure_piper_plus_sync()
+            used_mode = self.active_voice_mode
+
+        p = {**self.active_pack_params, **(params_override or {})}
         base_ls = EMOTION_LENGTH_SCALE.get(emotion.strip().lower(), 1.18)
-        length_scale = base_ls * float(os.getenv("PIPER_LENGTH_SCALE", "1.0"))
-        noise_scale = float(os.getenv("PIPER_NOISE_SCALE", "0.22"))
-        noise_w = float(os.getenv("PIPER_NOISE_W", "0.35"))
-        volume = float(os.getenv("PIPER_VOLUME", "0.85"))
+        length_scale = base_ls * float(p.get("length_scale", os.getenv("PIPER_LENGTH_SCALE", "1.0")))
+        noise_scale = float(p.get("noise_scale", os.getenv("PIPER_NOISE_SCALE", "0.22")))
+        noise_w = float(p.get("noise_w", os.getenv("PIPER_NOISE_W", "0.35")))
+        volume = float(p.get("volume", os.getenv("PIPER_VOLUME", "0.85")))
         lang_id_map = getattr(voice.config, "language_id_map", None) or {}
         language_id = lang_id_map.get(lang, lang_id_map.get("ja"))
         with wave.open(str(out_path), "wb") as wav_file:
@@ -284,7 +311,69 @@ class TTSEngine:
             )
         polish_pcm16_wav(out_path)
         self._last_used = time.monotonic()
-        return TTSOutput(str(out_path), self.active_voice_mode, _wav_duration(out_path))
+        return TTSOutput(str(out_path), used_mode, _wav_duration(out_path))
+
+    def apply_character_pack(self, pack: dict[str, Any], workspace_root: Path) -> None:
+        self.active_pack_id = str(pack.get("pack_id") or "")
+        self.active_pack_backend = str(pack.get("backend") or "piper_plus")
+        self.active_pack_params = {
+            k: float(v) for k, v in (pack.get("params") or {}).items() if isinstance(v, (int, float))
+        }
+        if self.active_pack_backend == "piper_plus":
+            mp = Path(str(pack.get("model_path", "")))
+            cp = Path(str(pack.get("config_path", "")))
+            model_p = mp if mp.is_absolute() else (workspace_root / mp)
+            cfg_p = cp if cp.is_absolute() else (workspace_root / cp)
+            if not cfg_p.exists() and (model_p.parent / "config.json").exists():
+                cfg_p = model_p.parent / "config.json"
+            new_override = (model_p, cfg_p, f"{self.active_pack_id}-piper-onnx")
+            if new_override != self.active_piper_override:
+                self.active_piper_override = new_override
+                self._piper_voice = None
+        elif self.active_pack_backend == "kokoro":
+            vid = str(pack.get("voice_id") or "").strip()
+            if vid:
+                self.kokoro_voice_en = vid
+
+    async def preview_character_pack(
+        self,
+        pack: dict[str, Any],
+        workspace_root: Path,
+        text: str,
+        emotion: str = "neutral",
+        params_override: dict[str, float] | None = None,
+    ) -> TTSOutput:
+        async with self._lock:
+            self.cleanup_old_files()
+            out_path = self.tmp_dir / f"preview_{uuid.uuid4().hex[:10]}.wav"
+            backend = str(pack.get("backend") or "piper_plus")
+            lang = str(pack.get("language") or "ja")
+            if backend == "piper_plus":
+                mp = Path(str(pack.get("model_path", "")))
+                cp = Path(str(pack.get("config_path", "")))
+                model_p = mp if mp.is_absolute() else (workspace_root / mp)
+                cfg_p = cp if cp.is_absolute() else (workspace_root / cp)
+                if not cfg_p.exists() and (model_p.parent / "config.json").exists():
+                    cfg_p = model_p.parent / "config.json"
+                if not (model_p.exists() and cfg_p.exists()):
+                    raise FileNotFoundError(f"角色包模型文件不存在: {model_p}")
+                cur_resolved = self.resolve_piper_plus_paths()
+                override = None if (cur_resolved and cur_resolved[0].resolve() == model_p.resolve()) else (model_p, cfg_p, f"{pack['pack_id']}-preview")
+                return await asyncio.to_thread(
+                    self._synthesize_piper_plus_sync,
+                    text,
+                    lang,
+                    emotion,
+                    out_path,
+                    params_override,
+                    override,
+                )
+            if backend == "kokoro":
+                speed = EMOTION_SPEED.get(emotion.strip().lower(), 1.0)
+                return await asyncio.to_thread(self._synthesize_kokoro_sync, text, lang, speed, out_path)
+            if self.genie_tts_url:
+                return await asyncio.to_thread(self._synthesize_genie_sync, text, lang, emotion, out_path)
+            raise RuntimeError("当前角色包为 v2ProPlus 参考包，需配置 GENIE_TTS_URL 后方可在线试听")
 
     def _ensure_kokoro_sync(self):
         if self._kokoro is not None:

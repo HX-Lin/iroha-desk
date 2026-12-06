@@ -183,6 +183,7 @@ MOBILE_CONSOLE_HTML = """<!DOCTYPE html>
       <span>彩叶远程台</span>
     </div>
     <div class="hdr-actions">
+      <a href="/studio" style="padding:7px 11px;border-radius:10px;border:1px solid var(--border);background:var(--panel);color:var(--text);text-decoration:none;font-size:13px;">训练面板</a>
       <button id="btn-screen" type="button">看屏幕</button>
       <button id="btn-token" type="button">口令</button>
       <button id="btn-abort" class="danger" type="button">紧急停止</button>

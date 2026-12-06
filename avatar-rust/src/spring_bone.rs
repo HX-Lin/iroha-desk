@@ -106,13 +106,10 @@ impl SpringBoneSim {
             })
         };
         for spec in [
-            ("Hips", Vec3::new(0.0, 0.02, 0.0), 0.145),
-            ("Spine", Vec3::new(0.0, 0.05, 0.0), 0.140),
-            ("Spine", Vec3::new(0.0, 0.03, -0.10), 0.135),
-            ("Chest", Vec3::new(0.0, 0.04, 0.0), 0.145),
-            ("Chest", Vec3::new(0.0, 0.01, -0.11), 0.140),
-            ("UpperChest", Vec3::new(0.0, 0.03, 0.0), 0.135),
-            ("Head", Vec3::new(0.0, 0.07, -0.01), 0.135),
+            ("Hips", Vec3::new(0.0, 0.01, 0.005), 0.108),
+            ("Spine", Vec3::new(0.0, 0.04, -0.010), 0.104),
+            ("Chest", Vec3::new(0.0, 0.04, -0.015), 0.104),
+            ("UpperChest", Vec3::new(0.0, 0.03, -0.005), 0.096),
         ] {
             if let Some(c) = make_col(spec.0, spec.1, spec.2, false, Vec3::ZERO) {
                 torso_shield.push(c);
@@ -121,6 +118,43 @@ impl SpringBoneSim {
         let torso_idx = if !torso_shield.is_empty() {
             let idx = collider_groups.len();
             collider_groups.push(torso_shield);
+            Some(idx)
+        } else {
+            None
+        };
+
+        // Dedicated rear skirt/pelvis shield for FoxTail so tail drapes cleanly behind skirt
+        let mut tail_skirt_shield = Vec::new();
+        for spec in [
+            ("Hips", Vec3::new(0.0, -0.12, 0.03), 0.118),
+            ("Hips", Vec3::new(0.0, -0.24, 0.03), 0.125),
+            ("Spine", Vec3::new(0.0, 0.03, 0.01), 0.106),
+        ] {
+            if let Some(c) = make_col(spec.0, spec.1, spec.2, false, Vec3::ZERO) {
+                tail_skirt_shield.push(c);
+            }
+        }
+        let tail_skirt_idx = if !tail_skirt_shield.is_empty() {
+            let idx = collider_groups.len();
+            collider_groups.push(tail_skirt_shield);
+            Some(idx)
+        } else {
+            None
+        };
+
+        // Snug neck/collar shield for Hair & HoodString without any oversized Head sphere
+        let mut neck_collar_shield = Vec::new();
+        for spec in [
+            ("Neck", Vec3::new(0.0, 0.015, 0.005), 0.052),
+            ("UpperChest", Vec3::new(0.0, 0.07, -0.01), 0.088),
+        ] {
+            if let Some(c) = make_col(spec.0, spec.1, spec.2, false, Vec3::ZERO) {
+                neck_collar_shield.push(c);
+            }
+        }
+        let neck_collar_idx = if !neck_collar_shield.is_empty() {
+            let idx = collider_groups.len();
+            collider_groups.push(neck_collar_shield);
             Some(idx)
         } else {
             None
@@ -226,15 +260,17 @@ impl SpringBoneSim {
                     .and_then(|v| v.as_f64())
                     .unwrap_or(0.6) as f32;
                 let mut drag_force = bg.get("dragForce").and_then(|v| v.as_f64()).unwrap_or(0.4) as f32;
-                let gravity_power = bg.get("gravityPower").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
+                let mut gravity_power = bg.get("gravityPower").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
                 let mut gravity_dir = parse_vec3_obj(bg.get("gravityDir"), Vec3::NEG_Y).normalize_or(Vec3::NEG_Y);
-                let hit_radius = bg.get("hitRadius").and_then(|v| v.as_f64()).unwrap_or(0.02) as f32;
+                let mut hit_radius = bg.get("hitRadius").and_then(|v| v.as_f64()).unwrap_or(0.02) as f32;
 
                 let mut max_angle_rad = None;
                 if tag.contains("tail") {
                     stiffness = stiffness.max(1.8);
-                    drag_force = drag_force.max(1.5).min(1.0);
-                    gravity_dir = Vec3::new(0.0, -0.7, 0.7).normalize();
+                    drag_force = drag_force.max(0.75).min(0.95);
+                    gravity_power = gravity_power.max(0.18);
+                    gravity_dir = Vec3::new(0.0, -0.22, 0.975).normalize();
+                    hit_radius = hit_radius.max(0.045);
                 } else if tag.contains("widesleeve") {
                     // Soft kimono drape: preserve JSON stiffness/gravityPower so sleeves hang naturally
                     drag_force = drag_force.clamp(0.35, 0.70);
@@ -255,12 +291,26 @@ impl SpringBoneSim {
                     })
                     .unwrap_or_default();
 
-                if let Some(ti) = torso_idx {
-                    if !cg_indices.contains(&ti) {
-                        cg_indices.push(ti);
+                if tag.contains("hair") || tag.contains("hoodstring") {
+                    if let Some(ni) = neck_collar_idx {
+                        if !cg_indices.contains(&ni) {
+                            cg_indices.push(ni);
+                        }
+                    }
+                } else if tag.contains("tail") {
+                    if let Some(tsi) = tail_skirt_idx {
+                        if !cg_indices.contains(&tsi) {
+                            cg_indices.push(tsi);
+                        }
+                    }
+                } else if !tag.contains("ear") && !tag.contains("hood") {
+                    if let Some(ti) = torso_idx {
+                        if !cg_indices.contains(&ti) {
+                            cg_indices.push(ti);
+                        }
                     }
                 }
-                if !tag.contains("hood") {
+                if !tag.contains("hood") && !tag.contains("ear") && !tag.contains("hair") {
                     if let Some(ki) = keytar_group_idx {
                         if !cg_indices.contains(&ki) {
                             cg_indices.push(ki);
@@ -278,7 +328,6 @@ impl SpringBoneSim {
                 if tag.contains("widesleeve")
                     || tag.contains("hair")
                     || tag.contains("tail")
-                    || tag.contains("hood")
                     || tag.contains("upperarm")
                     || tag.contains("coat")
                 {
@@ -403,7 +452,7 @@ impl SpringBoneSim {
                         };
                         c.radius = *r;
                     }
-                    KeytarMode::Hidden => {
+                    KeytarMode::Stand | KeytarMode::Hidden => {
                         c.offset = Vec3::new(0.0, -5.0, 0.0);
                         c.radius = 0.001;
                     }
@@ -467,7 +516,8 @@ impl SpringBoneSim {
                             .map(|ki| g.collider_group_indices.contains(&ki))
                             .unwrap_or(false));
 
-                for ch in &mut g.chains {
+                let is_tail = tag_l.contains("tail");
+                for (ci, ch) in g.chains.iter_mut().enumerate() {
                     let parent_mat = if let Some(pi) = avatar.node_parent[ch.bone_node] {
                         avatar.global_pose[pi]
                     } else {
@@ -485,18 +535,20 @@ impl SpringBoneSim {
                     let dir = (next_tail - head_pos).normalize_or(rest_dir);
                     next_tail = head_pos + dir * ch.bone_len;
 
-                    // Collider pushout
-                    for &cgi in &g.collider_group_indices {
-                        if let Some(cols) = world_cols.get(cgi) {
-                            for &(ca, cb, crad, is_cap) in cols {
-                                let r_sum = crad + g.hit_radius;
-                                let c_pt = if is_cap { closest_point_on_segment(next_tail, ca, cb) } else { ca };
-                                let diff = next_tail - c_pt;
-                                let d2 = diff.length_squared();
-                                if d2 < r_sum * r_sum {
-                                    let push_dir = if d2 > 1e-10 { diff / d2.sqrt() } else { Vec3::Y };
-                                    next_tail = c_pt + push_dir * r_sum;
-                                    next_tail = head_pos + (next_tail - head_pos).normalize_or(rest_dir) * ch.bone_len;
+                    // Collider pushout (skip tail root inside Hips so child segments drape cleanly behind skirt)
+                    if !(is_tail && ci == 0) {
+                        for &cgi in &g.collider_group_indices {
+                            if let Some(cols) = world_cols.get(cgi) {
+                                for &(ca, cb, crad, is_cap) in cols {
+                                    let r_sum = crad + g.hit_radius;
+                                    let c_pt = if is_cap { closest_point_on_segment(next_tail, ca, cb) } else { ca };
+                                    let diff = next_tail - c_pt;
+                                    let d2 = diff.length_squared();
+                                    if d2 < r_sum * r_sum {
+                                        let push_dir = if d2 > 1e-10 { diff / d2.sqrt() } else { Vec3::Y };
+                                        next_tail = c_pt + push_dir * r_sum;
+                                        next_tail = head_pos + (next_tail - head_pos).normalize_or(rest_dir) * ch.bone_len;
+                                    }
                                 }
                             }
                         }

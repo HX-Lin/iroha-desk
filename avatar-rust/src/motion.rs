@@ -58,10 +58,63 @@ pub struct MotionClip {
     pub frames: Vec<MotionFrame>,
     #[serde(default)]
     pub closed_loop: bool,
+    #[serde(default = "default_layer_mask")]
+    pub layer_mask: String,
+    #[serde(default = "default_unit_weight")]
+    pub upper_weight: f32,
+    #[serde(default = "default_unit_weight")]
+    pub lower_weight: f32,
+    #[serde(default = "default_transition_sec")]
+    pub transition_sec: f32,
+    #[serde(default = "default_unit_weight")]
+    pub speed: f32,
+    #[serde(default = "default_true")]
+    pub foot_lock: bool,
 }
 
 fn default_fps() -> f32 {
     24.0
+}
+
+fn default_layer_mask() -> String {
+    "full".to_string()
+}
+
+fn default_unit_weight() -> f32 {
+    1.0
+}
+
+fn default_transition_sec() -> f32 {
+    0.48
+}
+
+fn default_true() -> bool {
+    true
+}
+
+/// Returns the effective blend weight for `bone_name` under the requested body-layer mask.
+pub fn bone_layer_weight(bone_name: &str, layer_mask: &str, upper_w: f32, lower_w: f32) -> f32 {
+    let uw = upper_w.clamp(0.0, 1.0);
+    let lw = lower_w.clamp(0.0, 1.0);
+    let is_lower = matches!(
+        bone_name,
+        "Hips"
+            | "LeftUpperLeg"
+            | "RightUpperLeg"
+            | "LeftLowerLeg"
+            | "RightLowerLeg"
+            | "LeftFoot"
+            | "RightFoot"
+            | "LeftToes"
+            | "RightToes"
+    );
+    let is_head = matches!(bone_name, "Neck" | "Head" | "LeftEye" | "RightEye");
+    match layer_mask {
+        "upper" => if is_lower { 0.0 } else { uw },
+        "lower" => if is_lower { lw } else { 0.0 },
+        "head" => if is_head { uw } else { 0.0 },
+        _ => if is_lower { lw } else { uw },
+    }
 }
 
 impl MotionClip {
@@ -91,6 +144,8 @@ pub struct MotionPlayer {
     xfade_gaze: [f32; 2],
     xfade_t: f32,
     xfade_dur: f32,
+    blend_in_dur: f32,
+    blend_out_dur: f32,
 }
 
 impl Default for MotionPlayer {
@@ -100,9 +155,9 @@ impl Default for MotionPlayer {
 }
 
 #[inline]
-fn smoothstep01(t: f32) -> f32 {
-    let c = t.clamp(0.0, 1.0);
-    c * c * (3.0 - 2.0 * c)
+fn quintic01(t: f32) -> f32 {
+    let u = t.clamp(0.0, 1.0);
+    u * u * u * (u * (u * 6.0 - 15.0) + 10.0)
 }
 
 #[inline]
@@ -151,6 +206,8 @@ impl MotionPlayer {
             xfade_gaze: [0.0, 0.0],
             xfade_t: 0.55,
             xfade_dur: 0.55,
+            blend_in_dur: 0.48,
+            blend_out_dur: 0.65,
         }
     }
 
@@ -168,10 +225,18 @@ impl MotionPlayer {
     }
 
     pub fn start_clip(&mut self, mut clip: MotionClip) {
+        if clip.intent == "__return_idle__" {
+            self.blend_out_dur = clip.transition_sec.clamp(0.15, 1.50);
+            self.active = false;
+            return;
+        }
         if clip.frames.is_empty() {
             return;
         }
         clip.fps = clip.fps.max(1.0);
+        let trans = clip.transition_sec.clamp(0.08, 1.50);
+        self.blend_in_dur = trans;
+        self.blend_out_dur = (trans * 1.25).clamp(0.25, 1.50);
         if self.is_active() && !self.smooth_bones.is_empty() {
             self.xfade_bones = self.smooth_bones.clone();
             self.xfade_pos = self.root_pos;
@@ -179,10 +244,11 @@ impl MotionPlayer {
             self.xfade_face = self.last_face.clone();
             self.xfade_gaze = self.last_gaze;
             self.xfade_t = 0.0;
-            self.xfade_dur = 0.55;
+            self.xfade_dur = trans;
         } else {
             self.xfade_bones.clear();
             self.xfade_face.clear();
+            self.xfade_dur = trans;
             self.xfade_t = self.xfade_dur;
             self.blend = 0.0;
         }
@@ -254,27 +320,32 @@ impl MotionPlayer {
         let dt = dt.clamp(0.0005, 0.05);
         let dur = (clip.frames.len() as f32) / clip.fps.max(1.0);
         if self.active {
-            let play_speed = if clip.intent.starts_with("sling_keytar") { 0.43 } else { 0.85 };
+            let base_speed = if clip.intent.starts_with("sling_keytar") { 0.43 } else { 0.85 };
+            let play_speed = base_speed * clip.speed.clamp(0.35, 2.0);
             self.time += dt * play_speed;
-            self.blend = (self.blend + dt / 0.65).min(1.0);
+            self.blend = (self.blend + dt / self.blend_in_dur.max(0.08)).min(1.0);
             if self.time >= dur {
                 self.active = false;
             }
         } else {
-            self.blend = (self.blend - dt / 0.90).max(0.0);
+            self.blend = (self.blend - dt / self.blend_out_dur.max(0.10)).max(0.0);
             if self.blend <= 0.001 {
                 self.stop(avatar);
                 return false;
             }
         }
 
-        let smooth_w = smoothstep01(self.blend);
+        let smooth_w = quintic01(self.blend);
         let in_xfade = !self.xfade_bones.is_empty() && self.xfade_t < self.xfade_dur;
         let xf = if in_xfade {
             self.xfade_t = (self.xfade_t + dt).min(self.xfade_dur);
-            smoothstep01(self.xfade_t / self.xfade_dur)
+            quintic01(self.xfade_t / self.xfade_dur)
         } else {
             1.0
+        };
+        let lower_eff = match clip.layer_mask.as_str() {
+            "upper" | "head" => 0.0,
+            _ => clip.lower_weight.clamp(0.0, 1.0),
         };
 
         let clamped_t = self.time.clamp(0.0, (dur - 0.001).max(0.0));
@@ -306,10 +377,10 @@ impl MotionPlayer {
             self.root_pos = self.root_pos.lerp(target_pos, damp);
             self.root_yaw = lerp_angle(self.root_yaw, target_yaw, damp);
         }
-        avatar.root_pos.x = self.root_pos.x * smooth_w;
-        avatar.root_pos.y = self.root_pos.y * smooth_w;
-        avatar.root_pos.z = self.root_pos.z * smooth_w;
-        avatar.root_yaw = lerp_angle(std::f32::consts::PI, self.root_yaw, smooth_w);
+        avatar.root_pos.x = self.root_pos.x * smooth_w * lower_eff;
+        avatar.root_pos.y = self.root_pos.y * smooth_w * lower_eff;
+        avatar.root_pos.z = self.root_pos.z * smooth_w * lower_eff;
+        avatar.root_yaw = lerp_angle(std::f32::consts::PI, self.root_yaw, smooth_w * lower_eff);
 
         if let (Some(b0), false) = (&kf0.b, clip.bone_names.is_empty()) {
             let b1 = kf1.b.as_ref().unwrap_or(b0);
@@ -328,7 +399,10 @@ impl MotionPlayer {
                 let prev = *self.smooth_bones.get(bname).unwrap_or(&target_q);
                 let sm = step_quat_capped(prev, target_q, damp, max_ang_rate_rad(bname) * dt);
                 self.smooth_bones.insert(bname.clone(), sm);
-                avatar.blend_bone_skel_rotation(bname, sm, smooth_w);
+                let bw = smooth_w * bone_layer_weight(bname, &clip.layer_mask, clip.upper_weight, clip.lower_weight);
+                if bw > 0.001 {
+                    avatar.blend_bone_skel_rotation(bname, sm, bw);
+                }
             }
         } else if let Some(bones0) = &kf0.bones {
             let bones1 = kf1.bones.as_ref().unwrap_or(bones0);
@@ -345,12 +419,17 @@ impl MotionPlayer {
                 let prev = *self.smooth_bones.get(bname).unwrap_or(&target_q);
                 let sm = step_quat_capped(prev, target_q, damp, max_ang_rate_rad(bname) * dt);
                 self.smooth_bones.insert(bname.clone(), sm);
-                avatar.blend_bone_skel_rotation(bname, sm, smooth_w);
+                let bw = smooth_w * bone_layer_weight(bname, &clip.layer_mask, clip.upper_weight, clip.lower_weight);
+                if bw > 0.001 {
+                    avatar.blend_bone_skel_rotation(bname, sm, bw);
+                }
             }
         }
 
         avatar.update_global_poses();
-        avatar.ground_feet_to_floor_weighted(smooth_w);
+        if clip.foot_lock {
+            avatar.ground_feet_to_floor_weighted(smooth_w);
+        }
 
         if let (Some(f0_arr), false) = (&kf0.f, clip.face_names.is_empty()) {
             let f1_arr = kf1.f.as_ref().unwrap_or(f0_arr);
@@ -485,6 +564,7 @@ mod tests {
                 ..Default::default()
             }],
             closed_loop: false,
+            ..Default::default()
         };
         player.start_clip(clip);
         assert_eq!(player.xfade_t, 0.0);
@@ -508,11 +588,57 @@ mod tests {
                 ..Default::default()
             }],
             closed_loop: true,
+            ..Default::default()
         };
         player.push_closed_loop_chunk(clip);
         assert_eq!(player.xfade_t, 0.0);
         assert!((player.xfade_dur - 0.05).abs() < 1e-6);
         assert!(player.blend >= 0.95);
         assert!(player.active);
+    }
+
+    #[test]
+    fn layered_body_mask_isolates_upper_lower_and_head_bones() {
+        assert!((bone_layer_weight("RightUpperArm", "upper", 0.85, 0.5) - 0.85).abs() < 1e-6);
+        assert_eq!(bone_layer_weight("LeftUpperLeg", "upper", 0.85, 0.5), 0.0);
+        assert_eq!(bone_layer_weight("Hips", "upper", 0.85, 0.5), 0.0);
+
+        assert!((bone_layer_weight("LeftUpperLeg", "lower", 0.85, 0.6) - 0.6).abs() < 1e-6);
+        assert_eq!(bone_layer_weight("RightUpperArm", "lower", 0.85, 0.6), 0.0);
+
+        assert!((bone_layer_weight("Head", "head", 0.9, 1.0) - 0.9).abs() < 1e-6);
+        assert_eq!(bone_layer_weight("RightUpperArm", "head", 0.9, 1.0), 0.0);
+    }
+
+    #[test]
+    fn custom_planner_fields_parse_and_return_idle_fades_smoothly() {
+        let j = serde_json::json!({
+            "intent": "gentle_greet",
+            "fps": 24.0,
+            "layer_mask": "upper",
+            "upper_weight": 0.9,
+            "lower_weight": 0.0,
+            "transition_sec": 0.35,
+            "speed": 1.25,
+            "foot_lock": false,
+            "frames": [{"bones": {"RightUpperArm": [0.0, 0.0, 0.0, 1.0]}}]
+        });
+        let clip = MotionClip::from_json_value(&j).expect("planner clip");
+        assert_eq!(clip.layer_mask, "upper");
+        assert!((clip.transition_sec - 0.35).abs() < 1e-6);
+        assert!((clip.speed - 1.25).abs() < 1e-6);
+        assert!(!clip.foot_lock);
+
+        let mut player = MotionPlayer::new();
+        player.start_clip(clip);
+        assert!(player.active);
+        let stop_clip = MotionClip {
+            intent: "__return_idle__".to_string(),
+            transition_sec: 0.40,
+            ..Default::default()
+        };
+        player.start_clip(stop_clip);
+        assert!(!player.active);
+        assert!((player.blend_out_dur - 0.40).abs() < 1e-6);
     }
 }

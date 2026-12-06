@@ -11,6 +11,7 @@ use crate::obs_stream::{
     write_obs_packet, OBS_BONE_QUATS_DIM, OBS_IMG_SIZE, OBS_RGB_BYTES, OBS_SHM_PATH,
     OBS_TACTILE_DIM,
 };
+use crate::physics::{DebugVertex, StageUniform, MAX_DEBUG_VERTICES};
 use crate::vrm::{GpuVertex, KeytarMode, MaterialDef, TextureData, VrmAvatar};
 
 #[repr(C)]
@@ -44,6 +45,18 @@ struct GpuMesh {
     outline_width: f32,
 }
 
+struct StudioStageResources {
+    stage_buf: wgpu::Buffer,
+    stage_bg: wgpu::BindGroup,
+    cam_model_buf: wgpu::Buffer,
+    cam_model_bg: wgpu::BindGroup,
+    pipe_floor: wgpu::RenderPipeline,
+    pipe_debug_depth: wgpu::RenderPipeline,
+    pipe_debug_xray: wgpu::RenderPipeline,
+    debug_depth_buf: wgpu::Buffer,
+    debug_xray_buf: wgpu::Buffer,
+}
+
 struct CoreResources {
     cam_bgl: wgpu::BindGroupLayout,
     cam_buf: wgpu::Buffer,
@@ -59,6 +72,7 @@ struct CoreResources {
     keytar_meshes: Vec<(GpuMesh, bool)>,
     acc_meshes: Vec<GpuMesh>,
     premultiply_alpha: bool,
+    studio_stage: StudioStageResources,
 }
 
 struct OffscreenTargets {
@@ -648,6 +662,8 @@ impl WgpuRenderer {
             })
             .collect();
 
+        let studio_stage = Self::init_studio_stage(device, &cam_bgl, color_format);
+
         CoreResources {
             cam_bgl,
             cam_buf,
@@ -663,6 +679,203 @@ impl WgpuRenderer {
             keytar_meshes,
             acc_meshes,
             premultiply_alpha,
+            studio_stage,
+        }
+    }
+
+    fn init_studio_stage(
+        device: &wgpu::Device,
+        cam_bgl: &wgpu::BindGroupLayout,
+        color_format: wgpu::TextureFormat,
+    ) -> StudioStageResources {
+        let stage_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("StudioStageShader"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("shaders/studio_stage.wgsl").into()),
+        });
+
+        let stage_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("StageBGL"),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            }],
+        });
+
+        let stage_init = StageUniform::default();
+        let stage_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("StageUniformBuf"),
+            contents: bytemuck::bytes_of(&stage_init),
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        });
+        let stage_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("StageBG"),
+            layout: &stage_bgl,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: stage_buf.as_entire_binding(),
+            }],
+        });
+
+        let floor_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("FloorPipeLayout"),
+            bind_group_layouts: &[cam_bgl, &stage_bgl],
+            push_constant_ranges: &[],
+        });
+        let pipe_floor = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("PipeStudioFloor"),
+            layout: Some(&floor_layout),
+            vertex: wgpu::VertexState {
+                module: &stage_shader,
+                entry_point: Some("vs_floor"),
+                buffers: &[],
+                compilation_options: Default::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &stage_shader,
+                entry_point: Some("fs_floor"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: color_format,
+                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: Default::default(),
+            }),
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                cull_mode: None,
+                ..Default::default()
+            },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: wgpu::TextureFormat::Depth24Plus,
+                depth_write_enabled: true,
+                depth_compare: wgpu::CompareFunction::LessEqual,
+                stencil: wgpu::StencilState::default(),
+                bias: wgpu::DepthBiasState::default(),
+            }),
+            multisample: wgpu::MultisampleState {
+                count: 4,
+                mask: !0,
+                alpha_to_coverage_enabled: false,
+            },
+            multiview: None,
+            cache: None,
+        });
+
+        let debug_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("DebugLineLayout"),
+            bind_group_layouts: &[cam_bgl],
+            push_constant_ranges: &[],
+        });
+        let debug_vbuf_layout = wgpu::VertexBufferLayout {
+            array_stride: std::mem::size_of::<DebugVertex>() as u64,
+            step_mode: wgpu::VertexStepMode::Vertex,
+            attributes: &[
+                wgpu::VertexAttribute {
+                    offset: 0,
+                    shader_location: 0,
+                    format: wgpu::VertexFormat::Float32x3,
+                },
+                wgpu::VertexAttribute {
+                    offset: 12,
+                    shader_location: 1,
+                    format: wgpu::VertexFormat::Float32x4,
+                },
+            ],
+        };
+        let make_debug_pipe = |label: &str, depth_compare: wgpu::CompareFunction| {
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some(label),
+                layout: Some(&debug_layout),
+                vertex: wgpu::VertexState {
+                    module: &stage_shader,
+                    entry_point: Some("vs_debug"),
+                    buffers: std::slice::from_ref(&debug_vbuf_layout),
+                    compilation_options: Default::default(),
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &stage_shader,
+                    entry_point: Some("fs_debug"),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: color_format,
+                        blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                    compilation_options: Default::default(),
+                }),
+                primitive: wgpu::PrimitiveState {
+                    topology: wgpu::PrimitiveTopology::LineList,
+                    cull_mode: None,
+                    ..Default::default()
+                },
+                depth_stencil: Some(wgpu::DepthStencilState {
+                    format: wgpu::TextureFormat::Depth24Plus,
+                    depth_write_enabled: false,
+                    depth_compare,
+                    stencil: wgpu::StencilState::default(),
+                    bias: wgpu::DepthBiasState::default(),
+                }),
+                multisample: wgpu::MultisampleState {
+                    count: 4,
+                    mask: !0,
+                    alpha_to_coverage_enabled: false,
+                },
+                multiview: None,
+                cache: None,
+            })
+        };
+        let pipe_debug_depth = make_debug_pipe("PipeDebugDepth", wgpu::CompareFunction::LessEqual);
+        let pipe_debug_xray = make_debug_pipe("PipeDebugXray", wgpu::CompareFunction::Always);
+
+        let vbuf_bytes = (MAX_DEBUG_VERTICES * std::mem::size_of::<DebugVertex>()) as u64;
+        let debug_depth_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("DebugDepthVB"),
+            size: vbuf_bytes,
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let debug_xray_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("DebugXrayVB"),
+            size: vbuf_bytes,
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+
+        let cam_model_init = CameraUniform {
+            view_proj: Mat4::IDENTITY.to_cols_array_2d(),
+            cam_pos: [0.0, 0.91, 2.96, 1.0],
+            key_light_dir: [0.42, 0.56, 0.71, 0.0],
+            rim_light_dir: [-0.42, 0.45, -0.78, 0.0],
+        };
+        let cam_model_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("CamModelBuf"),
+            contents: bytemuck::bytes_of(&cam_model_init),
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        });
+        let cam_model_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("CamModelBG"),
+            layout: cam_bgl,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: cam_model_buf.as_entire_binding(),
+            }],
+        });
+
+        StudioStageResources {
+            stage_buf,
+            stage_bg,
+            cam_model_buf,
+            cam_model_bg,
+            pipe_floor,
+            pipe_debug_depth,
+            pipe_debug_xray,
+            debug_depth_buf,
+            debug_xray_buf,
         }
     }
 
@@ -882,6 +1095,34 @@ impl WgpuRenderer {
             rim_light_dir: [-0.42, 0.45, -0.78, 0.0],
         };
         self.queue.write_buffer(&self.core.cam_buf, 0, bytemuck::bytes_of(&u));
+    }
+
+    pub fn set_camera_zup(&self, cam_pos: Vec3, target: Vec3, fov_y_deg: f32) {
+        let aspect = self.width as f32 / self.height.max(1) as f32;
+        let proj = Mat4::perspective_rh(fov_y_deg.to_radians(), aspect, 0.20, 12.0);
+        let view = Mat4::look_at_rh(cam_pos, target, Vec3::Z);
+        let vp_zup = proj * view;
+
+        let alpha_flag = if self.core.premultiply_alpha { 2.0 } else { 1.0 };
+        let u_world = CameraUniform {
+            view_proj: vp_zup.to_cols_array_2d(),
+            cam_pos: [cam_pos.x, cam_pos.y, cam_pos.z, alpha_flag],
+            key_light_dir: [0.42, -0.71, 0.56, 0.0],
+            rim_light_dir: [-0.42, 0.78, 0.45, 0.0],
+        };
+        self.queue.write_buffer(&self.core.cam_buf, 0, bytemuck::bytes_of(&u_world));
+
+        // Mount Y-up VRM mesh into Z-up world via Rx(+PI/2)
+        let mount_mat = Mat4::from_rotation_x(std::f32::consts::FRAC_PI_2);
+        let inv_mount = glam::Quat::from_rotation_x(-std::f32::consts::FRAC_PI_2);
+        let cam_pos_yup = inv_mount * cam_pos;
+        let u_model = CameraUniform {
+            view_proj: (vp_zup * mount_mat).to_cols_array_2d(),
+            cam_pos: [cam_pos_yup.x, cam_pos_yup.y, cam_pos_yup.z, alpha_flag],
+            key_light_dir: [0.42, 0.56, 0.71, 0.0],
+            rim_light_dir: [-0.42, 0.45, -0.78, 0.0],
+        };
+        self.queue.write_buffer(&self.core.studio_stage.cam_model_buf, 0, bytemuck::bytes_of(&u_model));
     }
 
     fn upload_gpu_frame(&self, avatar: &mut VrmAvatar) {
@@ -1203,6 +1444,15 @@ impl WgpuRenderer {
             occlusion_query_set: None,
         });
 
+        Self::draw_avatar_meshes(core, cam_bg, &mut rpass, avatar);
+    }
+
+    fn draw_avatar_meshes(
+        core: &CoreResources,
+        cam_bg: &wgpu::BindGroup,
+        rpass: &mut wgpu::RenderPass<'_>,
+        avatar: &VrmAvatar,
+    ) {
         rpass.set_pipeline(&core.pipe_opaque);
         rpass.set_bind_group(0, cam_bg, &[]);
         rpass.set_bind_group(2, &core.skin_bg, &[]);
@@ -1215,7 +1465,11 @@ impl WgpuRenderer {
             }
         }
         if avatar.keytar_mode != KeytarMode::Hidden {
-            for (gm, _is_strap) in &core.keytar_meshes {
+            let show_strap = avatar.is_keytar_worn_active();
+            for (gm, is_strap) in &core.keytar_meshes {
+                if *is_strap && !show_strap {
+                    continue;
+                }
                 if gm.alpha_mode != 2 {
                     rpass.set_bind_group(1, &core.mat_bgs[gm.mat_idx], &[]);
                     rpass.set_vertex_buffer(0, gm.vb.slice(..));
@@ -1246,7 +1500,11 @@ impl WgpuRenderer {
             }
         }
         if avatar.keytar_mode != KeytarMode::Hidden {
-            for (gm, _is_strap) in &core.keytar_meshes {
+            let show_strap = avatar.is_keytar_worn_active();
+            for (gm, is_strap) in &core.keytar_meshes {
+                if *is_strap && !show_strap {
+                    continue;
+                }
                 if gm.alpha_mode < 2 && gm.outline_width > 0.0 {
                     rpass.set_bind_group(1, &core.mat_bgs[gm.mat_idx], &[]);
                     rpass.set_vertex_buffer(0, gm.vb.slice(..));
@@ -1275,6 +1533,129 @@ impl WgpuRenderer {
                 rpass.draw_indexed(0..gm.index_count, 0, 0..1);
             }
         }
+    }
+
+    pub fn render_rgba8_studio(
+        &self,
+        avatar: &mut VrmAvatar,
+        bg: Vec4,
+        stage: &StageUniform,
+        depth_lines: &[DebugVertex],
+        xray_lines: &[DebugVertex],
+    ) -> Vec<u8> {
+        let off = self.offscreen.as_ref().expect("offscreen targets required");
+        self.upload_gpu_frame(avatar);
+
+        let st = &self.core.studio_stage;
+        self.queue.write_buffer(&st.stage_buf, 0, bytemuck::bytes_of(stage));
+        let depth_count = depth_lines.len().min(MAX_DEBUG_VERTICES);
+        if depth_count > 0 {
+            self.queue.write_buffer(&st.debug_depth_buf, 0, bytemuck::cast_slice(&depth_lines[..depth_count]));
+        }
+        let xray_count = xray_lines.len().min(MAX_DEBUG_VERTICES);
+        if xray_count > 0 {
+            self.queue.write_buffer(&st.debug_xray_buf, 0, bytemuck::cast_slice(&xray_lines[..xray_count]));
+        }
+
+        let msaa_view = self.msaa_tex.create_view(&Default::default());
+        let resolve_view = off.resolve_tex.create_view(&Default::default());
+        let depth_view = self.depth_tex.create_view(&Default::default());
+
+        let mut enc = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("StudioRenderEnc"),
+        });
+        {
+            let mut rpass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("StudioMainPass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &msaa_view,
+                    resolve_target: Some(&resolve_view),
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color {
+                            r: bg.x as f64,
+                            g: bg.y as f64,
+                            b: bg.z as f64,
+                            a: bg.w as f64,
+                        }),
+                        store: wgpu::StoreOp::Discard,
+                    },
+                })],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &depth_view,
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(1.0),
+                        store: wgpu::StoreOp::Discard,
+                    }),
+                    stencil_ops: None,
+                }),
+                timestamp_writes: None,
+                occlusion_query_set: None,
+            });
+
+            if stage.stage_params[0] > 0.5 {
+                rpass.set_pipeline(&st.pipe_floor);
+                rpass.set_bind_group(0, &self.core.cam_bg, &[]);
+                rpass.set_bind_group(1, &st.stage_bg, &[]);
+                rpass.draw(0..6, 0..1);
+            }
+
+            Self::draw_avatar_meshes(&self.core, &st.cam_model_bg, &mut rpass, avatar);
+
+            if depth_count > 0 {
+                rpass.set_pipeline(&st.pipe_debug_depth);
+                rpass.set_bind_group(0, &self.core.cam_bg, &[]);
+                rpass.set_vertex_buffer(0, st.debug_depth_buf.slice(..));
+                rpass.draw(0..depth_count as u32, 0..1);
+            }
+            if xray_count > 0 {
+                rpass.set_pipeline(&st.pipe_debug_xray);
+                rpass.set_bind_group(0, &self.core.cam_bg, &[]);
+                rpass.set_vertex_buffer(0, st.debug_xray_buf.slice(..));
+                rpass.draw(0..xray_count as u32, 0..1);
+            }
+        }
+
+        enc.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo {
+                texture: &off.resolve_tex,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyBufferInfo {
+                buffer: &off.readback_buf,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(off.padded_bpr),
+                    rows_per_image: Some(self.height),
+                },
+            },
+            wgpu::Extent3d {
+                width: self.width,
+                height: self.height,
+                depth_or_array_layers: 1,
+            },
+        );
+
+        self.queue.submit(std::iter::once(enc.finish()));
+        let slice = off.readback_buf.slice(..);
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |res| {
+            let _ = tx.send(res);
+        });
+        self.device.poll(wgpu::Maintain::Wait);
+        let _ = rx.recv();
+
+        let data = slice.get_mapped_range();
+        let row_bytes = (self.width * 4) as usize;
+        let mut out = Vec::with_capacity(row_bytes * self.height as usize);
+        for y in 0..self.height as usize {
+            let start = y * off.padded_bpr as usize;
+            out.extend_from_slice(&data[start..start + row_bytes]);
+        }
+        drop(data);
+        off.readback_buf.unmap();
+        out
     }
 
     pub fn render_rgba8(&self, avatar: &mut VrmAvatar, bg: Vec4) -> Vec<u8> {
@@ -1441,6 +1822,7 @@ impl WgpuRenderer {
                     KeytarMode::Front => 0,
                     KeytarMode::Back => 1,
                     KeytarMode::Hidden => 2,
+                    KeytarMode::Stand => 3,
                 };
                 slot.tactile = avatar.extract_tactile_obs_16();
                 slot.bone_quats = avatar.extract_vrm_bone_quats_22();

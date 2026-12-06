@@ -221,6 +221,27 @@ fn geometry_schlick(ndv: f32, k: f32) -> f32 {
     return ndv / max(ndv * (1.0 - k) + k, 1e-5);
 }
 
+fn cotangent_frame(n: vec3<f32>, p: vec3<f32>, uv: vec2<f32>) -> mat3x3<f32> {
+    let dp1 = dpdx(p);
+    let dp2 = dpdy(p);
+    let duv1 = dpdx(uv);
+    let duv2 = dpdy(uv);
+    let dp2perp = cross(dp2, n);
+    let dp1perp = cross(n, dp1);
+    let t = dp2perp * duv1.x + dp1perp * duv2.x;
+    let b = dp2perp * duv1.y + dp1perp * duv2.y;
+    let invmax = inverseSqrt(max(max(dot(t, t), dot(b, b)), 1e-8));
+    return mat3x3<f32>(t * invmax, b * invmax, n);
+}
+
+fn charlie_sheen(roughness: f32, ndh: f32) -> f32 {
+    let r = clamp(roughness, 0.08, 1.0);
+    let inv_r = 1.0 / r;
+    let cos2h = ndh * ndh;
+    let sin2h = max(1.0 - cos2h, 0.004);
+    return (2.0 + inv_r) * pow(sin2h, inv_r * 0.5) / 6.2831853;
+}
+
 @fragment
 fn fs_main(in: VertexOut, @builtin(front_facing) front_facing: bool) -> @location(0) vec4<f32> {
     let main_sample = textureSample(main_tex, mat_sampler, in.uv);
@@ -270,6 +291,71 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front_facing: bool) -> @locatio
             let eye_fac = smoothstep(-0.35, 0.25, ndl);
             let base_eye = mix(mix(shd_col, lit_col, 0.55), lit_col, eye_fac) * 1.04;
             color = base_eye + mat.emissive_color.rgb;
+        } else if mat_kind == 5u {
+            // Physically-based Woven Kimono Silk/Twill Fabric (micro-weave normal + wrap + fold cavity + Charlie Sheen)
+            let uv_fw = max(length(fwidth(in.uv)), 1e-5);
+            let weave_fade = 1.0 - smoothstep(0.002, 0.014, uv_fw);
+            let wu = in.uv.x * 420.0;
+            let wv = in.uv.y * 420.0;
+            let twill = sin(wu + wv * 0.5);
+            let weft = cos(wv - wu * 0.5);
+            let tbn = cotangent_frame(n, in.world_pos, in.uv);
+            let n_weave = normalize(tbn * vec3<f32>(twill * 0.095 * weave_fade, weft * 0.095 * weave_fade, 1.0));
+            let ndl_w = dot(n_weave, l_key);
+
+            let wrap = clamp((ndl_w + 0.42) / 1.42, 0.0, 1.0);
+            let wrap_soft = smoothstep(0.0, 1.0, wrap);
+            let back_fill = clamp((dot(n_weave, l_rim) + 0.30) / 1.30, 0.0, 1.0);
+            // Fold cavity / crevice grounding on downward/inward normals
+            let cavity = mix(0.68, 1.03, 0.5 + 0.5 * n_weave.y);
+            let weave_albedo = lit_col * (0.97 + 0.03 * twill * weave_fade);
+            let deep_fold = mix(shd_col * 0.72, weave_albedo * vec3<f32>(0.54, 0.56, 0.68), 0.35);
+
+            var cloth_diff = mix(deep_fold, weave_albedo, wrap_soft) * cavity;
+            cloth_diff += weave_albedo * vec3<f32>(0.16, 0.19, 0.24) * back_fill;
+
+            let h_k = normalize(l_key + v);
+            let ndh_w = max(dot(n_weave, h_k), 0.0);
+            let sheen_d = charlie_sheen(0.56, ndh_w);
+            let sheen_fres = pow(clamp(1.0 - max(dot(n_weave, v), 0.0), 0.0, 1.0), 2.4);
+            let sheen_col = mix(vec3<f32>(0.76, 0.84, 0.92), weave_albedo * 1.35 + vec3<f32>(0.25), 0.45);
+            let sheen_spec = sheen_col * (sheen_d * 0.055 * max(ndl_w + 0.25, 0.0) + sheen_fres * 0.14);
+
+            let rim_cloth = pow(clamp(1.0 - ndv, 0.0, 1.0), 3.2) * (0.28 + 0.72 * back_rim) * mat.params2.z * 0.24;
+            color = cloth_diff + sheen_spec + vec3<f32>(0.78, 0.88, 0.96) * rim_cloth + mat.emissive_color.rgb;
+        } else if mat_kind == 6u {
+            // Leather Obi Belt, Harness Straps & Boots (pebble grain + GGX clearcoat + Studio IBL)
+            let uv_fw = max(length(fwidth(in.uv)), 1e-5);
+            let grain_fade = 1.0 - smoothstep(0.002, 0.015, uv_fw);
+            let gu = sin(in.uv.x * 260.0) * cos(in.uv.y * 230.0);
+            let gv = cos(in.uv.x * 210.0 + in.uv.y * 270.0);
+            let tbn = cotangent_frame(n, in.world_pos, in.uv);
+            let n_lth = normalize(tbn * vec3<f32>(gu * 0.08 * grain_fade, gv * 0.08 * grain_fade, 1.0));
+
+            let ndl_l = max(dot(n_lth, l_key), 0.0);
+            let ndv_l = max(dot(n_lth, v), 1e-4);
+            let h_k = normalize(l_key + v);
+            let ndh_l = max(dot(n_lth, h_k), 0.0);
+            let vdh_l = max(dot(v, h_k), 0.0);
+
+            let rough = 0.34;
+            let d_l = distribution_ggx(ndh_l, rough * rough);
+            let k_l = ((rough + 1.0) * (rough + 1.0)) / 8.0;
+            let g_l = geometry_schlick(ndv_l, k_l) * geometry_schlick(max(ndl_l, 1e-4), k_l);
+            let f_l = 0.045 + (1.0 - 0.045) * pow(1.0 - vdh_l, 5.0);
+            let spec_l = (d_l * g_l * f_l) / max(4.0 * ndv_l * max(ndl_l, 1e-4), 1e-4);
+
+            let refl_l = reflect(-v, n_lth);
+            let ibl_l = studio_ibl(refl_l, rough) * (0.045 + 0.32 * pow(1.0 - ndv_l, 4.0));
+            let diff_l = mix(shd_col * 0.85, lit_col, smoothstep(-0.25, 0.55, dot(n_lth, l_key)))
+                * (0.78 + 0.25 * (0.5 + 0.5 * n_lth.y));
+            color = diff_l + vec3<f32>(spec_l * ndl_l * 0.65) + ibl_l * 0.45 + mat.emissive_color.rgb;
+        } else if mat_kind == 7u {
+            // Soft Fur (Fox Tail / Cat Ears): wrap diffuse + velvet rim
+            let wrap_f = smoothstep(-0.45, 0.85, ndl);
+            let base_f = mix(shd_col * 0.90, lit_col, wrap_f) * (0.88 + 0.16 * n.y);
+            let rim_f = pow(clamp(1.0 - ndv, 0.0, 1.0), 2.4) * (0.35 + 0.65 * back_rim) * 0.28;
+            color = base_f + lit_col * vec3<f32>(1.15, 1.05, 0.95) * rim_f + mat.emissive_color.rgb;
         } else {
             // Cloth (mat_kind == 0) & Anime Hair (mat_kind == 2)
             let shift = mat.params0.x;

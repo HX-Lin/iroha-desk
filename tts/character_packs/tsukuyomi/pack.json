@@ -1,0 +1,35 @@
+{
+  "pack_id": "tsukuyomi",
+  "display_name": "Tsukuyomi-chan (つくよみちゃん)",
+  "subtitle": "6 语种通用基础底模 (FP16)",
+  "backend": "piper_plus",
+  "language": "ja",
+  "voice_id": "tsukuyomi-6lang-fp16",
+  "model_path": "daemon/models/piper_plus_fallback/tsukuyomi-chan-6lang-fp16.onnx",
+  "config_path": "daemon/models/piper_plus_fallback/config.json",
+  "dataset_dir": "tts/piper_iroha/dataset",
+  "sample_text": "こんにちは、つくよみちゃんです。よろしくね。",
+  "emotions": [
+    "neutral",
+    "happy",
+    "sad"
+  ],
+  "tags": [
+    "6-Lang",
+    "Piper-Plus",
+    "FP16",
+    "Base"
+  ],
+  "params": {
+    "length_scale": 1.05,
+    "noise_scale": 0.28,
+    "noise_w": 0.4,
+    "volume": 0.85
+  },
+  "train_defaults": {
+    "epochs": 30,
+    "batch_size": 16,
+    "base_ckpt": "tsukuyomi_6lang"
+  },
+  "builtin": true
+}

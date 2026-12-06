@@ -230,9 +230,10 @@ pub fn run_desktop(cfg: DesktopConfig) -> Result<()> {
                 }
                 WindowEvent::ToggleKeytar => {
                     let next = match avatar.keytar_mode {
+                        KeytarMode::Stand => KeytarMode::Front,
                         KeytarMode::Front => KeytarMode::Back,
                         KeytarMode::Back => KeytarMode::Hidden,
-                        KeytarMode::Hidden => KeytarMode::Front,
+                        KeytarMode::Hidden => KeytarMode::Stand,
                     };
                     avatar.set_keytar_mode(next);
                     eprintln!("[iroha-avatar] Keytar mode -> {:?}", next);
@@ -343,6 +344,7 @@ pub fn run_desktop(cfg: DesktopConfig) -> Result<()> {
                 DaemonEvent::KeytarMode(mode) => {
                     avatar.set_keytar_mode(mode);
                 }
+                DaemonEvent::StudioCamera { .. } => {}
                 DaemonEvent::Motion(clip) => {
                     if state != AvatarState::Sleep {
                         if clip.closed_loop {
@@ -365,6 +367,7 @@ pub fn run_desktop(cfg: DesktopConfig) -> Result<()> {
                         ui.is_recording = active;
                     }
                 }
+                DaemonEvent::StudioPhysics(_) | DaemonEvent::StudioImpulse { .. } => {}
             }
         }
 

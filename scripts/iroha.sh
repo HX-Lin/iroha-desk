@@ -77,8 +77,13 @@ start_cmd() {
     echo "[9090] daemon+TTS already listening."
   else
     echo "[9090] Starting steward daemon + Piper-Plus ONNX TTS (lang=$IROHA_LANG)..."
-    nohup nice -n 10 uv --directory "$ROOT_DIR/daemon" run uvicorn iroha_daemon.main:app \
-      --host 127.0.0.1 --port 9090 >"$RUN_DIR/daemon.log" 2>&1 &
+    if [[ -x "$ROOT_DIR/daemon/.venv/bin/uvicorn" ]]; then
+      nohup nice -n 10 "$ROOT_DIR/daemon/.venv/bin/uvicorn" iroha_daemon.main:app \
+        --app-dir "$ROOT_DIR/daemon/src" --host 127.0.0.1 --port 9090 >"$RUN_DIR/daemon.log" 2>&1 &
+    else
+      nohup nice -n 10 uv --directory "$ROOT_DIR/daemon" run uvicorn iroha_daemon.main:app \
+        --host 127.0.0.1 --port 9090 >"$RUN_DIR/daemon.log" 2>&1 &
+    fi
     echo "$!" > "$RUN_DIR/daemon.pid"
     wait_http "http://127.0.0.1:9090/health" 40 || {
       echo "ERROR: daemon failed to start. Check $RUN_DIR/daemon.log" >&2
@@ -253,6 +258,20 @@ case "${1:-}" in
     ;;
   tools)
     curl -sf http://127.0.0.1:9090/tools | python3 -m json.tool
+    ;;
+  studio|workbench)
+    if ! port_open 9090; then
+      start_cmd --no-llama --no-avatar
+    fi
+    pkill -f "workbench/run_workbench\.py" >/dev/null 2>&1 || true
+    if pgrep -f "workbench/run_aetherlab\.py" >/dev/null 2>&1; then
+      echo "AetherLab Native Desktop Workbench is already running."
+    else
+      echo "Launching AetherLab Native Desktop Workbench (GTK4 + WebKitGTK 6.0)..."
+      nohup python3 "$ROOT_DIR/workbench/run_aetherlab.py" >"$RUN_DIR/aetherlab.log" 2>&1 &
+      echo "$!" > "$RUN_DIR/aetherlab.pid"
+    fi
+    echo "Endpoint: http://127.0.0.1:9090/studio"
     ;;
   build)
     cargo build --release --manifest-path "$ROOT_DIR/avatar-rust/Cargo.toml" --bins

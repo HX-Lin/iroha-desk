@@ -4,9 +4,12 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT_DIR="$(cd "$SCRIPT_DIR/../.." && pwd)"
 
+PACK_ID="iroha"
+LANGUAGE="ja"
 DATASET_DIR="$SCRIPT_DIR/dataset"
 WORK_DIR="$SCRIPT_DIR/work"
 OUT_DIR="$SCRIPT_DIR/output"
+OUT_NAME="iroha_ja.onnx"
 PIPER_REPO="$ROOT_DIR/third_party/piper-plus"
 DAEMON_MODEL_DIR="$ROOT_DIR/daemon/models/iroha_piper"
 EPOCHS="${EPOCHS:-200}"
@@ -17,7 +20,13 @@ DRY_RUN=false
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
+    --pack-id) shift; PACK_ID="${1:-$PACK_ID}" ;;
+    --language) shift; LANGUAGE="${1:-$LANGUAGE}" ;;
     --dataset-dir) shift; DATASET_DIR="${1:-$DATASET_DIR}" ;;
+    --work-dir) shift; WORK_DIR="${1:-$WORK_DIR}" ;;
+    --out-dir) shift; OUT_DIR="${1:-$OUT_DIR}" ;;
+    --out-name) shift; OUT_NAME="${1:-$OUT_NAME}" ;;
+    --install-dir) shift; DAEMON_MODEL_DIR="${1:-$DAEMON_MODEL_DIR}" ;;
     --epochs) shift; EPOCHS="${1:-200}" ;;
     --batch-size) shift; BATCH_SIZE="${1:-16}" ;;
     --base-lr) shift; BASE_LR="${1:-1e-4}" ;;
@@ -33,11 +42,13 @@ if [[ ! -f "$DATASET_DIR/metadata.csv" ]]; then
   exit 1
 fi
 
-echo "=== Iroha piper-plus Fine-Tuning & ONNX Export ==="
+echo "=== piper-plus Fine-Tuning & ONNX Export ($PACK_ID) ==="
+echo "  Pack ID:    $PACK_ID"
+echo "  Language:   $LANGUAGE"
 echo "  Dataset:    $DATASET_DIR"
 echo "  Epochs:     $EPOCHS"
 echo "  Batch size: $BATCH_SIZE"
-echo "  Target:     $DAEMON_MODEL_DIR/iroha_ja.onnx"
+echo "  Target:     $DAEMON_MODEL_DIR/$OUT_NAME"
 
 if $DRY_RUN; then
   echo "[dry-run] Would preprocess, align, fine-tune, export ONNX, and reload 9090."
@@ -63,7 +74,7 @@ rm -rf "$WORK_DIR/prepared" "$WORK_DIR/aligned" "$WORK_DIR/train_logs"
 mkdir -p "$WORK_DIR/prepared"
 
 uv --directory "$PIPER_REPO" run python -m piper_train.preprocess \
-  --language ja \
+  --language "$LANGUAGE" \
   --input-dir "$DATASET_DIR" \
   --output-dir "$WORK_DIR/prepared" \
   --sample-rate 22050 \
@@ -129,12 +140,13 @@ fi
 CUDA_VISIBLE_DEVICES="" uv --directory "$PIPER_REPO" run python -m piper_train.export_onnx \
   --no-fp16 \
   "$BEST_CKPT" \
-  "$OUT_DIR/iroha_ja.onnx"
+  "$OUT_DIR/$OUT_NAME"
 
-cp "$OUT_DIR/iroha_ja.onnx" "$DAEMON_MODEL_DIR/iroha_ja.onnx"
+cp "$OUT_DIR/$OUT_NAME" "$DAEMON_MODEL_DIR/$OUT_NAME"
 cp "$WORK_DIR/aligned/config.json" "$DAEMON_MODEL_DIR/config.json"
+cp "$WORK_DIR/aligned/config.json" "$DAEMON_MODEL_DIR/${OUT_NAME}.json"
 rm -f "$DAEMON_MODEL_DIR"/*.opt.onnx*
 
-echo "Installed Iroha ONNX model -> $DAEMON_MODEL_DIR/iroha_ja.onnx"
+echo "Installed ONNX model ($PACK_ID) -> $DAEMON_MODEL_DIR/$OUT_NAME"
 curl -sf -X POST http://127.0.0.1:9090/tts/reload || true
 echo ""

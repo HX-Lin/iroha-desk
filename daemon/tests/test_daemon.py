@@ -281,11 +281,15 @@ async def test_motion_endpoints_and_rewriter_motion_field(tmp_path: Path, monkey
         st = client.get("/motion/status")
         assert st.status_code == 200
         assert st.json()["available"] is False
-        assert st.json()["autonomous_mode"] == "idle_gentle"
+        assert st.json()["autonomous_mode"] == "dialogue_only"
 
-        m_res = client.post("/motion/mode", json={"mode": "dialogue_only"})
+        m_res = client.post("/motion/mode", json={"mode": "idle_gentle"})
         assert m_res.status_code == 200
-        assert m_res.json()["autonomous_mode"] == "dialogue_only"
+        assert m_res.json()["autonomous_mode"] == "idle_gentle"
+
+        m_res2 = client.post("/motion/mode", json={"mode": "dialogue_only"})
+        assert m_res2.status_code == 200
+        assert m_res2.json()["autonomous_mode"] == "dialogue_only"
 
         p_res = client.post("/motion/play", json={"intent": "wave", "frames": 64})
         assert p_res.status_code == 503
@@ -942,6 +946,8 @@ def test_dance_triggers_keytar_sling_back(tmp_path: Path, monkeypatch) -> None:
 
     async def _run() -> None:
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app2), base_url="http://test") as client:
+            await client.post("/keytar", json={"mode": "front"})
+            events.clear()
             resp = await client.post("/motion/play", json={"intent": "dance_groove", "frames": 48})
             assert resp.status_code == 200
             assert resp.json()["intent"] == "dance_groove"
@@ -1009,6 +1015,100 @@ def test_read_live_obs_binary_packet_and_closed_loop_zref(tmp_path: Path) -> Non
         assert len(payload["frames"]) == 16
         assert abs(float(meta["obs_s"]) - 0.62) < 1e-5
         assert meta["aux_geo_s"] is not None
+
+
+def test_motion_planner_templates_and_sequence_endpoints(tmp_path: Path, monkeypatch) -> None:
+    import math
+    from iroha_daemon.motion_planner import TEMPLATES, build_template_clip
+
+    monkeypatch.delenv("WAYLAND_DISPLAY", raising=False)
+    for tpl in TEMPLATES:
+        clip = build_template_clip(tpl["id"], layer_mask="upper", transition_sec=0.42, speed=1.1, foot_lock=True)
+        assert clip["intent"] == tpl["id"]
+        assert clip["layer_mask"] == "upper"
+        assert len(clip["frames"]) >= 16
+        for fr in clip["frames"]:
+            for q in fr["bones"].values():
+                norm = math.sqrt(sum(c * c for c in q))
+                assert abs(norm - 1.0) < 1e-4
+
+    app = create_app(
+        Settings(
+            audio_tmp_dir=tmp_path / "audio",
+            memory_db_path=tmp_path / "mem_planner.db",
+            tts_backend="espeak-ng",
+        )
+    )
+    with TestClient(app) as client:
+        r_tpl = client.get("/api/studio/planner/templates")
+        assert r_tpl.status_code == 200
+        body = r_tpl.json()
+        assert len(body["templates"]) == 8
+        assert len(body["presets"]) == 3
+
+        r_prev = client.post(
+            "/api/studio/planner/preview",
+            json={"source": "template", "id": "gentle_greet", "layer_mask": "upper", "transition_sec": 0.45},
+        )
+        assert r_prev.status_code == 200
+        assert r_prev.json()["ok"] is True
+
+        r_seq = client.post(
+            "/api/studio/planner/sequence/play",
+            json={
+                "steps": [
+                    {"source": "template", "id": "curious_tilt", "layer_mask": "upper"},
+                    {"source": "template", "id": "warm_nod", "layer_mask": "head"},
+                ],
+                "loop": False,
+            },
+        )
+        assert r_seq.status_code == 200
+        assert r_seq.json()["playing"] is True
+
+        r_stop = client.post("/api/studio/planner/stop")
+        assert r_stop.status_code == 200
+        assert r_stop.json()["playing"] is False
+
+
+def test_hymotion_dataset_panel_helpers_and_endpoints(tmp_path: Path, monkeypatch) -> None:
+    from iroha_daemon.studio import TrainingJobManager, translate_zh_motion_prompt
+
+    monkeypatch.delenv("WAYLAND_DISPLAY", raising=False)
+    en_wave = translate_zh_motion_prompt("微笑着轻轻向镜头挥挥右手，微微歪头")
+    assert "young woman" in en_wave.lower() and "wave" in en_wave.lower()
+    assert translate_zh_motion_prompt("A young woman nods warmly.") == "A young woman nods warmly."
+
+    jm = TrainingJobManager(Path("/home/lin/data/workspace/Monorepo"))
+    title, cmd, cwd = jm._build_command(
+        "hymotion_gen",
+        {"prompts_json": "scripts/hymotion_prompts.json", "only_ids": "custom_1", "num_seeds": 2, "cfg_scale": 5.0},
+        pack_mgr=None,  # type: ignore[arg-type]
+    )
+    assert "HY-Motion" in title
+    assert "--only-ids" in cmd and "custom_1" in cmd
+    assert cwd.name == "motion-jepa"
+
+    app = create_app(
+        Settings(
+            audio_tmp_dir=tmp_path / "audio",
+            memory_db_path=tmp_path / "mem_ds.db",
+            tts_backend="espeak-ng",
+        )
+    )
+    with TestClient(app) as client:
+        st_r = client.get("/api/studio/jepa/dataset/status")
+        assert st_r.status_code == 200
+        st_body = st_r.json()
+        assert st_body["ready"] is True
+        assert st_body["total"] >= 6
+
+        first_id = st_body["samples"][0]["id"]
+        prev_r = client.post("/api/studio/jepa/dataset/preview", json={"clip_id": first_id})
+        assert prev_r.status_code == 200
+        assert prev_r.json()["ok"] is True
+
+
 
 
 

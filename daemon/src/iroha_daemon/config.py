@@ -81,7 +81,7 @@ class Settings:
         )
     )
     motion_obs_shm_path: str = os.getenv("IROHA_MOTION_OBS_SHM", "/dev/shm/iroha_v5_obs.bin")
-    autonomous_mode: str = os.getenv("IROHA_AUTONOMOUS_MODE", "idle_gentle")
+    autonomous_mode: str = os.getenv("IROHA_AUTONOMOUS_MODE", "dialogue_only")
     remote_api_token: str = os.getenv("IROHA_REMOTE_TOKEN", "").strip()
     chat_max_history_images: int = int(os.getenv("IROHA_CHAT_MAX_IMAGES", "2"))
     keenable_api_key: str = os.getenv("KEENABLE_API_KEY", "").strip()

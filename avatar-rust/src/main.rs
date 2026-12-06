@@ -2,8 +2,10 @@ mod app;
 mod audio;
 mod cloth;
 mod daemon_client;
+mod micro_dyn;
 mod motion;
 mod obs_stream;
+mod physics;
 mod renderer;
 mod spring_bone;
 mod ui;
@@ -24,13 +26,13 @@ use vrm::{Keyframe, KeytarMode, VrmAvatar};
 #[derive(Parser, Debug)]
 #[command(name = "iroha-avatar", about = "Standalone pure-Rust wgpu VRM + Soft XPBD renderer")]
 struct Args {
-    #[arg(long, default_value = "../avatar-godot/assets/models/iroha_softcloth.vrm")]
-    vrm: PathBuf,
+    #[arg(long, alias = "vrm", default_value = "../avatar-godot/assets/models/iroha_pbr.glb")]
+    model: PathBuf,
     #[arg(long, default_value = "../avatar-godot/assets/models/iroha_keytar_forma.glb")]
     keytar: PathBuf,
     #[arg(long, default_value = "../avatar-godot/assets/models/iroha_accessories_forma.glb")]
     accessories: PathBuf,
-    #[arg(long, default_value = "front")]
+    #[arg(long, default_value = "stand")]
     keytar_mode: String,
     #[arg(long, default_value = "desktop")]
     mode: String,
@@ -78,9 +80,13 @@ fn main() -> Result<()> {
     let args = Args::parse();
     let kt_mode = KeytarMode::from_str(&args.keytar_mode);
 
+    if args.mode == "studio-stream" {
+        return run_studio_stream(&args, kt_mode);
+    }
+
     if args.mode == "desktop" {
         return app::run_desktop(app::DesktopConfig {
-            vrm_path: args.vrm,
+            vrm_path: args.model,
             keytar_path: if args.keytar.as_os_str().is_empty() { None } else { Some(args.keytar) },
             acc_path: if args.accessories.as_os_str().is_empty() { None } else { Some(args.accessories) },
             keytar_mode: kt_mode,
@@ -95,7 +101,7 @@ fn main() -> Result<()> {
     }
 
     let mut avatar = VrmAvatar::load(
-        &args.vrm,
+        &args.model,
         Some(args.keytar.as_path()),
         Some(args.accessories.as_path()),
         kt_mode,
@@ -854,6 +860,7 @@ fn main() -> Result<()> {
                 KeytarMode::Front => 0,
                 KeytarMode::Back => 1,
                 KeytarMode::Hidden => 2,
+                KeytarMode::Stand => 3,
             };
             obs_stream::write_obs_packet(
                 std::path::Path::new(obs_stream::OBS_SHM_PATH),
@@ -1219,4 +1226,239 @@ fn main() -> Result<()> {
     );
     println!("Saved -> {} ({}x{})", args.out.display(), sheet.width(), sheet.height());
     Ok(())
+}
+
+fn run_studio_stream(args: &Args, kt_mode: KeytarMode) -> Result<()> {
+    let mut avatar = VrmAvatar::load(
+        &args.model,
+        if args.keytar.as_os_str().is_empty() { None } else { Some(&args.keytar) },
+        if args.accessories.as_os_str().is_empty() { None } else { Some(&args.accessories) },
+        kt_mode,
+    )?;
+    let w = if args.width >= 320 { args.width } else { 1280 };
+    let h = if args.height >= 240 { args.height } else { 860 };
+    let renderer = WgpuRenderer::new(&avatar, w, h)?;
+    let mut spring_bones = spring_bone::SpringBoneSim::from_vrm(&avatar);
+    let mut motion_player = motion::MotionPlayer::new();
+    let mut phys_params = physics::PhysicsParams::default();
+    let mut body_sim = physics::ArticulatedBodySim::new(&avatar);
+    let daemon = daemon_client::DaemonClient::connect(args.ws_url.clone(), args.api_base_url.clone());
+
+    let frame_path = PathBuf::from("/dev/shm/iroha_studio_frame.jpg");
+    let frame_tmp = PathBuf::from("/dev/shm/iroha_studio_frame.jpg.tmp");
+    let state_path = PathBuf::from("/dev/shm/iroha_studio_state.json");
+    let state_tmp = PathBuf::from("/dev/shm/iroha_studio_state.json.tmp");
+    let obs_path = PathBuf::from(obs_stream::OBS_SHM_PATH);
+
+    let bg = Vec4::new(0.941, 0.961, 0.949, 1.0); // #F0F5F2 AetherLab stage
+    let target = Vec3::new(0.0, 0.0, 0.84);
+    let mut cam_yaw: f32 = 0.0;
+    let mut cam_pitch: f32 = 0.14;
+    let mut cam_dist: f32 = 2.75;
+    let mut breath_time: f32 = 0.0;
+    let mut last_frame = Instant::now();
+    let mut obs_seq: u64 = 0;
+    let mut frame_idx: u64 = 0;
+    let mut last_intent = String::from("idle");
+    let mut is_blinking = false;
+    let mut blink_progress: f32 = 0.0;
+    let mut blink_cooldown: f32 = 2.6;
+    let mut blink_count: u32 = 0;
+
+    avatar.root_yaw = std::f32::consts::PI;
+    avatar.set_emotion("neutral");
+    avatar.apply_natural_pose(0.0, false, 0.0, 0.0);
+    avatar.update_global_poses();
+    spring_bones.reset(&avatar);
+    avatar.step_cloth(1.0 / 60.0, true);
+
+    loop {
+        let now = Instant::now();
+        let dt = (now - last_frame).as_secs_f32().clamp(0.004, 0.08);
+        last_frame = now;
+        breath_time += dt;
+
+        let mut cam_dirty = false;
+        while let Some(ev) = daemon.try_recv() {
+            match ev {
+                daemon_client::DaemonEvent::KeytarMode(mode) => {
+                    avatar.set_keytar_mode(mode);
+                }
+                daemon_client::DaemonEvent::StudioCamera { yaw, pitch, dist } => {
+                    cam_yaw = yaw;
+                    cam_pitch = pitch.clamp(-0.65, 0.85);
+                    cam_dist = dist.clamp(1.1, 4.0);
+                    cam_dirty = true;
+                }
+                daemon_client::DaemonEvent::StudioPhysics(p) => {
+                    phys_params = p.sanitized();
+                    cam_dirty = true;
+                }
+                daemon_client::DaemonEvent::StudioImpulse { kind, magnitude } => {
+                    match kind.as_str() {
+                        "drop" => body_sim.apply_drop_test(0.35 * magnitude.clamp(0.3, 2.0)),
+                        "push_x" => body_sim.apply_push_impulse(Vec3::new(38.0 * magnitude.clamp(-2.0, 2.0), 0.0, 0.0)),
+                        "push_y" | "push_z" => body_sim.apply_push_impulse(Vec3::new(0.0, 38.0 * magnitude.clamp(-2.0, 2.0), 0.0)),
+                        "reset" => body_sim.reset(&avatar),
+                        _ => {}
+                    }
+                    cam_dirty = true;
+                }
+                daemon_client::DaemonEvent::Motion(clip) => {
+                    last_intent = clip.intent.clone();
+                    if clip.closed_loop {
+                        motion_player.push_closed_loop_chunk(clip);
+                    } else {
+                        motion_player.start_clip(clip);
+                    }
+                }
+                daemon_client::DaemonEvent::Speak { emotion, .. } => {
+                    avatar.set_emotion(&emotion);
+                }
+                _ => {}
+            }
+        }
+
+        let cam_pos = target
+            + Vec3::new(
+                cam_dist * cam_yaw.sin() * cam_pitch.cos(),
+                -cam_dist * cam_yaw.cos() * cam_pitch.cos(),
+                cam_dist * cam_pitch.sin(),
+            );
+        renderer.set_camera_zup(cam_pos, target, 34.0);
+
+        avatar.root_pos = Vec3::ZERO;
+        avatar.root_yaw = std::f32::consts::PI;
+        avatar.apply_natural_pose(breath_time, false, 0.0, 0.0);
+        if is_blinking {
+            blink_progress += dt * 9.5;
+            let bw = blink_progress.min(std::f32::consts::PI).sin();
+            avatar.set_blink(bw);
+            if blink_progress >= std::f32::consts::PI {
+                is_blinking = false;
+                avatar.set_blink(0.0);
+                blink_count = blink_count.wrapping_add(1);
+                blink_cooldown = if blink_count % 4 == 0 {
+                    0.22
+                } else {
+                    2.5 + (breath_time * 7.3).sin().abs() * 2.8
+                };
+            }
+        } else {
+            blink_cooldown -= dt;
+            if blink_cooldown <= 0.0 {
+                is_blinking = true;
+                blink_progress = 0.0;
+            }
+        }
+        let motion_running = motion_player.update(&mut avatar, dt, false, false);
+        body_sim.step(&mut avatar, dt, &phys_params);
+        avatar.step_keytar_strap_physics_with_params(dt, phys_params.gravity, phys_params.keytar_mass);
+        avatar.resolve_arm_keytar_collisions();
+        avatar.smooth_arm_post_solve(dt);
+        avatar.enforce_post_smooth_strap_grip();
+        avatar.resolve_arm_keytar_post_smooth();
+        avatar.refresh_strap_pinch_points();
+        let kt_m = avatar.keytar_mode;
+        spring_bones.step(&mut avatar, dt, kt_m);
+        let active = motion_running || avatar.is_keytar_slinging() || cam_dirty || body_sim.is_active();
+        avatar.step_cloth_with_substeps(dt, false, if active { Some(6) } else { Some(4) });
+        if !phys_params.enabled {
+            avatar.ground_feet_to_floor();
+        }
+        avatar.evaluate_world_vertices();
+
+        let (stage_u, depth_lines, xray_lines) = body_sim.build_stage_and_overlays(&avatar, &phys_params, bg);
+        let rgba = renderer.render_rgba8_studio(&mut avatar, bg, &stage_u, &depth_lines, &xray_lines);
+        let mut rgb = Vec::with_capacity((w * h * 3) as usize);
+        for px in rgba.chunks_exact(4) {
+            rgb.extend_from_slice(&px[..3]);
+        }
+        let mut jpg_buf = Vec::with_capacity(256 * 1024);
+        {
+            let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpg_buf, 95);
+            enc.encode(&rgb, w, h, image::ExtendedColorType::Rgb8)?;
+        }
+        std::fs::write(&frame_tmp, &jpg_buf)?;
+        std::fs::rename(&frame_tmp, &frame_path)?;
+
+        let tac = avatar.extract_tactile_obs_16();
+        if frame_idx % 3 == 0 || active {
+            let (front_rgb, side_rgb) = renderer.render_dual_view_rgb128(&mut avatar);
+            let bone_quats = [0.0_f32; obs_stream::OBS_BONE_QUATS_DIM];
+            let mode_u32 = match avatar.keytar_mode {
+                KeytarMode::Front => 0,
+                KeytarMode::Back => 1,
+                KeytarMode::Hidden => 2,
+                KeytarMode::Stand => 3,
+            };
+            obs_seq = obs_seq.wrapping_add(1);
+            let _ = obs_stream::write_obs_packet(&obs_path, obs_seq, mode_u32, &tac, &bone_quats, &front_rgb, &side_rgb);
+        }
+
+        let target_fps = if active { 24.0_f64 } else { 15.0_f64 };
+        let tel = body_sim.telemetry;
+        let round3 = |x: f32| (x * 1000.0).round() / 1000.0;
+        let round1 = |x: f32| (x * 10.0).round() / 10.0;
+        let physics_json = serde_json::json!({
+            "engine": "Iroha MicroDyn Z-Up (RNEA+CRBA+IMPLICITFAST+PGS)",
+            "enabled": phys_params.enabled,
+            "hz": round1(tel.physics_hz),
+            "total_mass_kg": round1(tel.total_mass_kg),
+            "step_us": round1(tel.step_us),
+            "memory_kb": round1(tel.memory_kb),
+            "pgs_iters": tel.pgs_iters,
+            "pgs_residual": round3(tel.pgs_residual),
+            "active_contacts": tel.active_contacts,
+            "sliding_contacts": tel.sliding_contacts,
+            "com": [round3(tel.com.x), round3(tel.com.y), round3(tel.com.z)],
+            "grf_left_n": [round1(tel.grf_left.x), round1(tel.grf_left.y), round1(tel.grf_left.z)],
+            "grf_right_n": [round1(tel.grf_right.x), round1(tel.grf_right.y), round1(tel.grf_right.z)],
+            "grf_left_mag": round1(tel.grf_left.length()),
+            "grf_right_mag": round1(tel.grf_right.length()),
+            "foot_contact_l": tel.foot_contact_l,
+            "foot_contact_r": tel.foot_contact_r,
+            "kinetic_energy_j": round3(tel.kinetic_energy_j),
+            "peak_torque_nm": round1(tel.peak_torque_nm),
+            "com_support_offset_m": round3(tel.com_support_offset_m),
+            "kp": phys_params.kp,
+            "kd": phys_params.kd,
+            "torque_limit": phys_params.torque_limit,
+            "gravity": phys_params.gravity,
+            "body_mass": phys_params.body_mass,
+            "keytar_mass": phys_params.keytar_mass,
+            "floor_friction": phys_params.floor_friction,
+            "solref_tc": phys_params.solref_tc,
+            "show_floor": phys_params.show_floor,
+            "show_com": phys_params.show_com,
+            "show_forces": phys_params.show_forces,
+            "show_skeleton": phys_params.show_skeleton,
+            "show_colliders": phys_params.show_colliders,
+        });
+        let state_json = serde_json::json!({
+            "running": true,
+            "intent": last_intent,
+            "motion_active": motion_running,
+            "keytar_mode": avatar.keytar_mode.as_str(),
+            "s_param": round3(tac[1]),
+            "clearance_l": round3(tac[11]),
+            "clearance_r": round3(tac[12]),
+            "tension": round3(tac[3]),
+            "fps": target_fps,
+            "yaw": cam_yaw,
+            "pitch": cam_pitch,
+            "dist": cam_dist,
+            "obs_seq": obs_seq,
+            "physics": physics_json,
+        });
+        std::fs::write(&state_tmp, state_json.to_string())?;
+        std::fs::rename(&state_tmp, &state_path)?;
+
+        frame_idx = frame_idx.wrapping_add(1);
+        let budget = std::time::Duration::from_secs_f64(1.0 / target_fps);
+        let elapsed = now.elapsed();
+        if elapsed < budget {
+            std::thread::sleep(budget - elapsed);
+        }
+    }
 }

@@ -40,12 +40,14 @@ node_modules/
 # Third-party reference clones
 third_party/*
 !third_party/README.md
+motion-jepa/third_party/
 
 # Runtime agent state & SQLite artifacts
 *.db
 *.db-wal
 *.db-shm
 .agent-state.db*
+run/
 
 # TTS runtime data, weights, and personal voice clips
 tts/data/

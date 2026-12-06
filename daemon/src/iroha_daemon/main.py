@@ -14,17 +14,35 @@ from typing import Literal
 
 import httpx
 from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
-from fastapi.responses import HTMLResponse, JSONResponse
-from pydantic import BaseModel
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response, StreamingResponse
+from pydantic import BaseModel, Field
 
 from .config import Settings
 from .memory import MemoryStore
 from .mobile_ui import MOBILE_CONSOLE_HTML
 from .motion import MotionEngine
+from .motion_planner import PRESET_SEQUENCES, TEMPLATES, MotionPlannerManager
 from .rewriter import PersonaRewriter
+from .studio import (
+    STUDIO_FRAME_SHM,
+    LiveRendererManager,
+    TrainingJobManager,
+    collect_hardware_stats,
+    collect_hymotion_dataset_status,
+    collect_jepa_overview,
+    delete_hymotion_sample,
+    get_v5_obs_episode_info,
+    load_hymotion_clip_as_ws_motion,
+    load_latent_probe,
+    render_live_obs_png,
+    render_v5_obs_frame_png,
+    translate_zh_motion_prompt,
+)
+from .studio_ui import STUDIO_HTML
 from .stt import STTEngine
 from .tools import ToolExecutor, build_dynamic_system_prompt
 from .tts import TTSEngine
+from .voice_packs import CharacterPackManager
 from .workspace_watcher import WorkspaceWatcher
 
 
@@ -118,7 +136,100 @@ class MotionPlayRequest(BaseModel):
 
 
 class KeytarRequest(BaseModel):
-    mode: Literal["front", "back", "hidden"]
+    mode: Literal["stand", "front", "back", "hidden"]
+
+
+class StudioPreviewRequest(BaseModel):
+    text: str
+    emotion: str = "neutral"
+    params: dict[str, float] | None = None
+
+
+class StudioJobStartRequest(BaseModel):
+    job_type: str
+    params: dict = Field(default_factory=dict)
+
+
+class StudioInferRequest(BaseModel):
+    intent: str = "wave"
+    frames: int = 64
+    keytar_mode: Literal["stand", "front", "back", "hidden"] | None = None
+
+
+class StudioCameraRequest(BaseModel):
+    yaw: float = 0.0
+    pitch: float = 0.14
+    dist: float = 2.75
+
+
+class StudioPhysicsRequest(BaseModel):
+    enabled: bool = True
+    kp: float = 140.0
+    kd: float = 18.0
+    torque_limit: float = 65.0
+    gravity: float = 9.81
+    body_mass: float = 52.0
+    keytar_mass: float = 3.4
+    floor_friction: float = 0.85
+    solref_tc: float = 0.020
+    show_floor: bool = True
+    show_com: bool = True
+    show_forces: bool = True
+    show_skeleton: bool = False
+    show_colliders: bool = False
+
+
+class StudioImpulseRequest(BaseModel):
+    kind: Literal["drop", "push_x", "push_z", "reset"] = "drop"
+    magnitude: float = 1.0
+
+
+class PlannerPreviewRequest(BaseModel):
+    source: Literal["template", "jepa"] = "template"
+    id: str = "gentle_greet"
+    layer_mask: Literal["full", "upper", "lower", "head"] = "full"
+    upper_weight: float = 1.0
+    lower_weight: float = 1.0
+    transition_sec: float = 0.48
+    speed: float = 1.0
+    foot_lock: bool = True
+
+
+class PlannerStepSpec(BaseModel):
+    source: Literal["template", "jepa"] = "template"
+    id: str = "gentle_greet"
+    layer_mask: Literal["full", "upper", "lower", "head"] = "full"
+    upper_weight: float = 1.0
+    lower_weight: float = 1.0
+    transition_sec: float = 0.48
+    speed: float = 1.0
+    foot_lock: bool = True
+    frames: int = 64
+
+
+class PlannerSequenceRequest(BaseModel):
+    steps: list[PlannerStepSpec] = Field(default_factory=list)
+    loop: bool = False
+
+
+class DatasetGenerateRequest(BaseModel):
+    prompt: str
+    intent: str = "wave"
+    emotion_id: int = 0
+    duration_sec: float = 3.2
+    num_seeds: int = 1
+    cfg_scale: float = 5.0
+    auto_translate: bool = True
+
+
+class DatasetBatchRequest(BaseModel):
+    max_prompts: int = 36
+    num_seeds: int = 1
+    cfg_scale: float = 5.0
+
+
+class DatasetPreviewRequest(BaseModel):
+    clip_id: str
 
 
 class WebSocketHub:
@@ -191,10 +302,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     autonomous_mode = (
         cfg.autonomous_mode
         if cfg.autonomous_mode in ("dialogue_only", "idle_gentle", "active")
-        else "idle_gentle"
+        else "dialogue_only"
     )
     current_avatar_state = "FULL"
-    current_keytar_mode = "front"
+    current_keytar_mode = "stand"
     keytar_return_task: asyncio.Task[None] | None = None
     last_interaction_ts = 0.0
     dance_intents = frozenset({"dance_groove", "dance_salsa", "dance_music", "dance_swing", "twirl", "clap_sway"})
@@ -347,8 +458,29 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             await idle_task
             await auto_task
             await watcher.stop()
+            await live_renderer.stop()
 
     app = FastAPI(title="Iroha Desk Steward Daemon", version="0.2.0", lifespan=lifespan)
+    pack_mgr = CharacterPackManager(cfg.workspace_root)
+    job_mgr = TrainingJobManager(cfg.workspace_root)
+    live_renderer = LiveRendererManager(cfg.workspace_root)
+
+    async def _set_keytar_from_planner(mode: str) -> None:
+        nonlocal current_keytar_mode
+        current_keytar_mode = mode
+        await hub.broadcast({"type": "keytar_mode", "mode": mode})
+
+    planner = MotionPlannerManager(
+        hub=hub,
+        motion_engine=motion,
+        live_renderer=live_renderer,
+        set_keytar_cb=_set_keytar_from_planner,
+    )
+    try:
+        tts.apply_character_pack(pack_mgr.get_pack(pack_mgr.get_active_pack_id()), cfg.workspace_root)
+    except Exception:
+        pass
+
     app.state.hub = hub
     app.state.watcher = watcher
     app.state.settings = cfg
@@ -357,11 +489,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.state.motion = motion
     app.state.memory = memory
     app.state.tools = tool_executor
+    app.state.pack_mgr = pack_mgr
+    app.state.job_mgr = job_mgr
+    app.state.live_renderer = live_renderer
 
     @app.middleware("http")
     async def remote_token_guard(request: Request, call_next):
         token = cfg.remote_api_token
-        if token and request.url.path not in ("/", "/mobile", "/health"):
+        if token and request.url.path not in ("/", "/mobile", "/studio", "/health"):
             client_host = request.client.host if request.client else ""
             is_forwarded = bool(
                 request.headers.get("x-forwarded-for") or request.headers.get("tailscale-user-login")
@@ -993,6 +1128,519 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             except Exception:
                 pass
         return {"status": "hibernated", "tts_unloaded": tts_unloaded, "llama_stopped": llama_stopped}
+
+    @app.get("/studio", response_class=HTMLResponse)
+    async def studio_console() -> HTMLResponse:
+        return HTMLResponse(STUDIO_HTML)
+
+    @app.get("/api/studio/overview")
+    async def studio_overview() -> dict:
+        return {
+            "hardware": collect_hardware_stats(cfg.workspace_root),
+            "active_pack_id": pack_mgr.get_active_pack_id(),
+            "tts_backend": tts.detect_backend(),
+            "tts_voice_mode": tts.active_voice_mode,
+            "motion_version": motion.model_version,
+            "jobs": job_mgr.list_jobs(),
+        }
+
+    @app.get("/api/studio/tts/packs")
+    async def studio_list_packs() -> dict:
+        return {
+            "packs": pack_mgr.list_packs(),
+            "active_pack_id": pack_mgr.get_active_pack_id(),
+        }
+
+    @app.post("/api/studio/tts/packs")
+    async def studio_create_pack(payload: dict) -> dict:
+        try:
+            pack = pack_mgr.create_pack(payload)
+            return {"pack": pack}
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except FileExistsError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+    @app.put("/api/studio/tts/packs/{pack_id}")
+    async def studio_update_pack(pack_id: str, payload: dict) -> dict:
+        try:
+            pack = pack_mgr.update_pack(pack_id, payload)
+            if pack.get("active"):
+                tts.apply_character_pack(pack, cfg.workspace_root)
+            return {"pack": pack}
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @app.delete("/api/studio/tts/packs/{pack_id}")
+    async def studio_delete_pack(pack_id: str) -> dict:
+        try:
+            pack_mgr.delete_pack(pack_id)
+            return {"deleted": pack_id}
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @app.post("/api/studio/tts/packs/{pack_id}/activate")
+    async def studio_activate_pack(pack_id: str) -> dict:
+        try:
+            pack = pack_mgr.set_active_pack(pack_id)
+            tts.apply_character_pack(pack, cfg.workspace_root)
+            return {"pack": pack, "active_pack_id": pack_id}
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @app.get("/api/studio/tts/packs/{pack_id}/dataset")
+    async def studio_pack_dataset(pack_id: str) -> dict:
+        try:
+            return pack_mgr.inspect_dataset(pack_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @app.get("/api/studio/tts/packs/{pack_id}/dataset/wav/{filename}")
+    async def studio_pack_dataset_wav(pack_id: str, filename: str):
+        try:
+            pack = pack_mgr.get_pack(pack_id)
+            ds_raw = str(pack.get("dataset_dir") or "")
+            if not ds_raw:
+                raise FileNotFoundError("Dataset dir not configured")
+            ds_dir = Path(ds_raw) if Path(ds_raw).is_absolute() else (cfg.workspace_root / ds_raw)
+            safe_name = Path(filename).name
+            if not safe_name.lower().endswith(".wav"):
+                safe_name = f"{safe_name}.wav"
+            wav_p = (ds_dir / "wavs" / safe_name).resolve()
+            if not wav_p.is_file():
+                wav_p = (ds_dir / safe_name).resolve()
+            if not wav_p.is_file() or ds_dir.resolve() not in wav_p.parents:
+                raise FileNotFoundError(f"WAV not found: {safe_name}")
+            return FileResponse(wav_p, media_type="audio/wav", filename=safe_name)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @app.post("/api/studio/tts/packs/{pack_id}/preview")
+    async def studio_preview_pack(pack_id: str, req: StudioPreviewRequest):
+        try:
+            pack = pack_mgr.get_pack(pack_id)
+            out = await tts.preview_character_pack(
+                pack=pack,
+                workspace_root=cfg.workspace_root,
+                text=req.text,
+                emotion=req.emotion,
+                params_override=req.params,
+            )
+            return FileResponse(out.audio_path, media_type="audio/wav", filename=f"{pack_id}_preview.wav")
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.get("/api/studio/jepa/overview")
+    async def studio_jepa_overview() -> dict:
+        return collect_jepa_overview(cfg.workspace_root)
+
+    @app.get("/api/studio/jepa/obs-meta")
+    async def studio_jepa_obs_meta() -> dict:
+        try:
+            return get_v5_obs_episode_info(cfg.workspace_root)
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @app.get("/api/studio/jepa/obs-frame")
+    async def studio_jepa_obs_frame(frame: int = 0):
+        try:
+            png_bytes, _ = render_v5_obs_frame_png(cfg.workspace_root, frame_idx=frame)
+            return Response(content=png_bytes, media_type="image/png")
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @app.get("/api/studio/jepa/live-state")
+    async def studio_jepa_live_state() -> dict:
+        st = live_renderer.get_state()
+        st.update(
+            {
+                "ws_clients": hub.client_count,
+                "obs_stream_live": motion.read_live_obs() is not None,
+                "model_version": motion.model_version,
+                "motion_available": motion.is_available,
+                "autonomous_mode": autonomous_mode,
+            }
+        )
+        return st
+
+    @app.post("/api/studio/jepa/live/start")
+    async def studio_jepa_live_start() -> dict:
+        try:
+            return await live_renderer.start()
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @app.post("/api/studio/jepa/live/stop")
+    async def studio_jepa_live_stop() -> dict:
+        return await live_renderer.stop()
+
+    @app.get("/api/studio/jepa/live-obs-img")
+    async def studio_jepa_live_obs_img():
+        try:
+            return Response(content=render_live_obs_png(cfg.workspace_root), media_type="image/png")
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @app.get("/api/studio/jepa/live-frame")
+    async def studio_jepa_live_frame():
+        if not live_renderer.is_running():
+            try:
+                await live_renderer.start()
+            except Exception:
+                pass
+        if STUDIO_FRAME_SHM.is_file():
+            try:
+                data = STUDIO_FRAME_SHM.read_bytes()
+                if len(data) > 100 and data[:2] == b"\xff\xd8" and data[-2:] == b"\xff\xd9":
+                    return Response(
+                        content=data,
+                        media_type="image/jpeg",
+                        headers={"Cache-Control": "no-store, no-cache, must-revalidate, max-age=0"},
+                    )
+            except Exception:
+                pass
+        raise HTTPException(status_code=503, detail="Live frame not ready")
+
+    @app.get("/api/studio/jepa/live-stream")
+    async def studio_jepa_live_stream(request: Request):
+        if not live_renderer.is_running():
+            try:
+                await live_renderer.start()
+            except Exception:
+                pass
+
+        async def _gen():
+            last_ns = -1
+            while not await request.is_disconnected():
+                if STUDIO_FRAME_SHM.is_file():
+                    try:
+                        st = STUDIO_FRAME_SHM.stat()
+                        if st.st_mtime_ns != last_ns:
+                            data = STUDIO_FRAME_SHM.read_bytes()
+                            if len(data) > 100 and data[:2] == b"\xff\xd8" and data[-2:] == b"\xff\xd9":
+                                last_ns = st.st_mtime_ns
+                                yield (
+                                    b"--frame\r\nContent-Type: image/jpeg\r\nContent-Length: "
+                                    + str(len(data)).encode()
+                                    + b"\r\n\r\n"
+                                    + data
+                                    + b"\r\n"
+                                )
+                                continue
+                    except Exception:
+                        pass
+                await asyncio.sleep(0.04)
+
+        return StreamingResponse(
+            _gen(),
+            media_type="multipart/x-mixed-replace; boundary=frame",
+            headers={
+                "Cache-Control": "no-store, no-cache, must-revalidate, max-age=0",
+                "Pragma": "no-cache",
+                "Expires": "0",
+                "X-Accel-Buffering": "no",
+            },
+        )
+
+    @app.post("/api/studio/jepa/live/infer")
+    async def studio_jepa_live_infer(req: StudioInferRequest) -> dict:
+        if not motion.is_available:
+            raise HTTPException(status_code=503, detail="Motion ONNX runtime bundle not found.")
+        if not live_renderer.is_running():
+            try:
+                await live_renderer.start()
+            except Exception:
+                pass
+        if req.keytar_mode is not None:
+            current_keytar_mode = req.keytar_mode
+            await hub.broadcast({"type": "keytar_mode", "mode": req.keytar_mode})
+            await asyncio.sleep(0.05)
+
+        t0 = time.monotonic()
+        n_frames = max(16, min(req.frames, 128))
+        m_payload = await _broadcast_motion_with_keytar(req.intent, n_frames=n_frames, source="studio_live")
+        latency_ms = round((time.monotonic() - t0) * 1000.0, 1)
+        if m_payload is None:
+            raise HTTPException(status_code=500, detail="Motion generation failed.")
+        return {
+            "status": "ok",
+            "intent": m_payload["intent"],
+            "frames": len(m_payload["frames"]),
+            "latency_ms": latency_ms,
+            "obs_stream_live": motion.read_live_obs() is not None,
+            "model_version": motion.model_version,
+            "ws_clients": hub.client_count,
+        }
+
+    @app.post("/api/studio/jepa/live/camera")
+    async def studio_jepa_live_camera(req: StudioCameraRequest) -> dict:
+        await hub.broadcast({"type": "studio_camera", "yaw": req.yaw, "pitch": req.pitch, "dist": req.dist})
+        return {"status": "ok", "yaw": req.yaw, "pitch": req.pitch, "dist": req.dist}
+
+    @app.post("/api/studio/jepa/live/physics")
+    async def studio_jepa_live_physics(req: StudioPhysicsRequest) -> dict:
+        payload = {
+            "enabled": bool(req.enabled),
+            "kp": max(10.0, min(400.0, float(req.kp))),
+            "kd": max(1.0, min(80.0, float(req.kd))),
+            "torque_limit": max(5.0, min(200.0, float(req.torque_limit))),
+            "gravity": max(0.0, min(25.0, float(req.gravity))),
+            "body_mass": max(25.0, min(110.0, float(req.body_mass))),
+            "keytar_mass": max(0.2, min(15.0, float(req.keytar_mass))),
+            "floor_friction": max(0.05, min(2.0, float(req.floor_friction))),
+            "solref_tc": max(0.006, min(0.10, float(req.solref_tc))),
+            "show_floor": bool(req.show_floor),
+            "show_com": bool(req.show_com),
+            "show_forces": bool(req.show_forces),
+            "show_skeleton": bool(req.show_skeleton),
+            "show_colliders": bool(req.show_colliders),
+        }
+        await hub.broadcast({"type": "studio_physics", **payload})
+        return {"ok": True, "physics": payload}
+
+    @app.post("/api/studio/jepa/live/physics/impulse")
+    async def studio_jepa_live_physics_impulse(req: StudioImpulseRequest) -> dict:
+        mag = max(-2.0, min(2.0, float(req.magnitude)))
+        await hub.broadcast({"type": "studio_impulse", "kind": req.kind, "magnitude": mag})
+        return {"ok": True, "kind": req.kind, "magnitude": mag}
+
+    @app.get("/api/studio/planner/templates")
+    async def studio_planner_templates() -> dict:
+        return {
+            "templates": TEMPLATES,
+            "presets": PRESET_SEQUENCES,
+            "jepa_intents": motion.available_intents,
+        }
+
+    @app.get("/api/studio/planner/status")
+    async def studio_planner_status() -> dict:
+        return planner.get_status()
+
+    @app.post("/api/studio/planner/preview")
+    async def studio_planner_preview(req: PlannerPreviewRequest) -> dict:
+        try:
+            return await planner.preview(
+                source=req.source,
+                item_id=req.id,
+                layer_mask=req.layer_mask,
+                upper_weight=req.upper_weight,
+                lower_weight=req.lower_weight,
+                transition_sec=req.transition_sec,
+                speed=req.speed,
+                foot_lock=req.foot_lock,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except RuntimeError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+    @app.post("/api/studio/planner/sequence/play")
+    async def studio_planner_sequence_play(req: PlannerSequenceRequest) -> dict:
+        if not req.steps:
+            raise HTTPException(status_code=400, detail="Sequence steps cannot be empty.")
+        try:
+            steps = [s.model_dump() for s in req.steps]
+            return await planner.play_sequence(steps, loop=req.loop)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/studio/planner/stop")
+    async def studio_planner_stop() -> dict:
+        return await planner.stop(return_idle=True)
+
+    @app.get("/api/studio/jepa/dataset/status")
+    async def studio_jepa_dataset_status() -> dict:
+        return collect_hymotion_dataset_status(cfg.workspace_root)
+
+    @app.post("/api/studio/jepa/dataset/generate")
+    async def studio_jepa_dataset_generate(req: DatasetGenerateRequest) -> dict:
+        raw_prompt = req.prompt.strip()
+        if not raw_prompt:
+            raise HTTPException(status_code=400, detail="Prompt cannot be empty.")
+
+        en_prompt = raw_prompt
+        if req.auto_translate and any("\u4e00" <= ch <= "\u9fff" for ch in raw_prompt):
+            en_prompt = translate_zh_motion_prompt(raw_prompt)
+            try:
+                async with httpx.AsyncClient(timeout=2.5) as hc:
+                    r_llm = await hc.post(
+                        f"{cfg.llama_base_url.rstrip('/')}/chat/completions",
+                        json={
+                            "model": cfg.llama_model,
+                            "messages": [
+                                {
+                                    "role": "system",
+                                    "content": "Translate the Chinese human action description into one concise <25-word English sentence starting with 'A young woman'. Output ONLY the sentence.",
+                                },
+                                {"role": "user", "content": raw_prompt},
+                            ],
+                            "temperature": 0.2,
+                            "max_tokens": 64,
+                        },
+                    )
+                    if r_llm.status_code == 200:
+                        cand = r_llm.json()["choices"][0]["message"]["content"].strip().strip('"')
+                        if cand and all(ord(c) < 128 for c in cand) and len(cand.split()) <= 30:
+                            en_prompt = cand
+            except Exception:
+                pass
+
+        jepa_dir = cfg.workspace_root / "motion-jepa"
+        hy_dir = jepa_dir / "data" / "hymotion_1b"
+        hy_dir.mkdir(parents=True, exist_ok=True)
+        all_prompts_path = hy_dir / "all_prompts.json"
+        if all_prompts_path.is_file():
+            existing = json.loads(all_prompts_path.read_text(encoding="utf-8"))
+        else:
+            default_p = jepa_dir / "scripts" / "hymotion_prompts.json"
+            existing = json.loads(default_p.read_text(encoding="utf-8")) if default_p.is_file() else []
+
+        prompt_id = f"custom_{int(time.time())}"
+        existing.append(
+            {
+                "id": prompt_id,
+                "intent": req.intent.strip() or "wave",
+                "emotion_id": max(0, min(3, int(req.emotion_id))),
+                "duration_sec": max(1.8, min(5.0, float(req.duration_sec))),
+                "prompt": en_prompt,
+                "zh_prompt": raw_prompt,
+            }
+        )
+        all_prompts_path.write_text(json.dumps(existing, ensure_ascii=False, indent=2), encoding="utf-8")
+
+        try:
+            job = await job_mgr.start_job(
+                "hymotion_gen",
+                {
+                    "prompts_json": str(all_prompts_path),
+                    "only_ids": prompt_id,
+                    "num_seeds": max(1, min(4, int(req.num_seeds))),
+                    "cfg_scale": max(1.0, min(10.0, float(req.cfg_scale))),
+                    "label": f"文本生成 3D 动作 ({prompt_id})",
+                },
+                pack_mgr,
+            )
+        except RuntimeError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        return {
+            "ok": True,
+            "job": job,
+            "prompt_id": prompt_id,
+            "original_prompt": raw_prompt,
+            "en_prompt": en_prompt,
+        }
+
+    @app.post("/api/studio/jepa/dataset/batch")
+    async def studio_jepa_dataset_batch(req: DatasetBatchRequest) -> dict:
+        try:
+            job = await job_mgr.start_job(
+                "hymotion_gen",
+                {
+                    "prompts_json": "scripts/hymotion_prompts.json",
+                    "max_prompts": max(1, min(36, int(req.max_prompts))),
+                    "num_seeds": max(1, min(4, int(req.num_seeds))),
+                    "cfg_scale": max(1.0, min(10.0, float(req.cfg_scale))),
+                    "label": f"批量生成预设动作 ({req.max_prompts}×{req.num_seeds})",
+                },
+                pack_mgr,
+            )
+        except RuntimeError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        return {"ok": True, "job": job}
+
+    @app.post("/api/studio/jepa/dataset/merge")
+    async def studio_jepa_dataset_merge() -> dict:
+        all_p = cfg.workspace_root / "motion-jepa" / "data" / "hymotion_1b" / "all_prompts.json"
+        p_arg = str(all_p) if all_p.is_file() else "scripts/hymotion_prompts.json"
+        try:
+            job = await job_mgr.start_job(
+                "hymotion_gen",
+                {
+                    "prompts_json": p_arg,
+                    "skip_gen": True,
+                    "merge_into_v4": True,
+                    "label": "合入 Motion-JEPA V4/V5 训练集",
+                },
+                pack_mgr,
+            )
+        except RuntimeError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        return {"ok": True, "job": job}
+
+    @app.post("/api/studio/jepa/dataset/preview")
+    async def studio_jepa_dataset_preview(req: DatasetPreviewRequest) -> dict:
+        if not live_renderer.is_running():
+            try:
+                await live_renderer.start()
+            except Exception:
+                pass
+        try:
+            payload = load_hymotion_clip_as_ws_motion(cfg.workspace_root, req.clip_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        await hub.broadcast(payload)
+        return {"ok": True, "clip_id": req.clip_id, "frames": len(payload["frames"]), "ws_clients": hub.client_count}
+
+    @app.delete("/api/studio/jepa/dataset/sample/{clip_id}")
+    async def studio_jepa_dataset_delete(clip_id: str) -> dict:
+        try:
+            removed = delete_hymotion_sample(cfg.workspace_root, clip_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        if not removed:
+            raise HTTPException(status_code=404, detail="Sample not found")
+        return {"ok": True, "clip_id": clip_id}
+
+    @app.get("/api/studio/jepa/probe")
+    async def studio_jepa_probe(version: str = "v5") -> dict:
+        try:
+            return load_latent_probe(cfg.workspace_root, version=version)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @app.get("/api/studio/jobs")
+    async def studio_list_jobs() -> dict:
+        return {"jobs": job_mgr.list_jobs()}
+
+    @app.post("/api/studio/jobs/start")
+    async def studio_start_job(req: StudioJobStartRequest) -> dict:
+        try:
+            job = await job_mgr.start_job(req.job_type, req.params, pack_mgr)
+            return {"job": job}
+        except RuntimeError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except (ValueError, FileNotFoundError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.get("/api/studio/jobs/{job_id}")
+    async def studio_get_job(job_id: str) -> dict:
+        try:
+            return job_mgr.get_job(job_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @app.post("/api/studio/jobs/{job_id}/stop")
+    async def studio_stop_job(job_id: str) -> dict:
+        try:
+            return await job_mgr.stop_job(job_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
 
     return app
 

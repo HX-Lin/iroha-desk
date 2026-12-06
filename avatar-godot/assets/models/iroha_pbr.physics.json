@@ -1,0 +1,782 @@
+{
+  "schema": "iroha.character.physics.v1",
+  "model_file": "iroha_pbr.glb",
+  "coordinate_system": "glTF_Y_up_mounted_Z_up_in_MicroDyn",
+  "body_mass_kg": 52.0,
+  "humanoid": {
+    "Hips": 1,
+    "Spine": 2,
+    "Chest": 3,
+    "UpperChest": 4,
+    "Neck": 13,
+    "Head": 14,
+    "LeftEye": 15,
+    "RightEye": 16,
+    "LeftUpperLeg": 73,
+    "LeftLowerLeg": 74,
+    "LeftFoot": 110,
+    "LeftToes": 111,
+    "RightUpperLeg": 112,
+    "RightLowerLeg": 113,
+    "RightFoot": 149,
+    "RightToes": 150,
+    "LeftShoulder": 35,
+    "LeftUpperArm": 36,
+    "LeftLowerArm": 37,
+    "LeftHand": 38,
+    "RightShoulder": 54,
+    "RightUpperArm": 55,
+    "RightLowerArm": 56,
+    "RightHand": 57,
+    "LeftThumbProximal": 51,
+    "LeftThumbIntermediate": 52,
+    "LeftThumbDistal": 53,
+    "LeftIndexProximal": 39,
+    "LeftIndexIntermediate": 40,
+    "LeftIndexDistal": 41,
+    "LeftMiddleProximal": 45,
+    "LeftMiddleIntermediate": 46,
+    "LeftMiddleDistal": 47,
+    "LeftRingProximal": 48,
+    "LeftRingIntermediate": 49,
+    "LeftRingDistal": 50,
+    "LeftLittleProximal": 42,
+    "LeftLittleIntermediate": 43,
+    "LeftLittleDistal": 44,
+    "RightThumbProximal": 70,
+    "RightThumbIntermediate": 71,
+    "RightThumbDistal": 72,
+    "RightIndexProximal": 58,
+    "RightIndexIntermediate": 59,
+    "RightIndexDistal": 60,
+    "RightMiddleProximal": 64,
+    "RightMiddleIntermediate": 65,
+    "RightMiddleDistal": 66,
+    "RightRingProximal": 67,
+    "RightRingIntermediate": 68,
+    "RightRingDistal": 69,
+    "RightLittleProximal": 61,
+    "RightLittleIntermediate": 62,
+    "RightLittleDistal": 63
+  },
+  "blendshapes": [
+    {
+      "name": "Neutral",
+      "binds": [
+        {
+          "index": 0,
+          "mesh": 1,
+          "weight": 100
+        }
+      ]
+    },
+    {
+      "name": "A",
+      "binds": [
+        {
+          "index": 39,
+          "mesh": 1,
+          "weight": 100
+        }
+      ]
+    },
+    {
+      "name": "I",
+      "binds": [
+        {
+          "index": 40,
+          "mesh": 1,
+          "weight": 100
+        }
+      ]
+    },
+    {
+      "name": "U",
+      "binds": [
+        {
+          "index": 41,
+          "mesh": 1,
+          "weight": 100
+        }
+      ]
+    },
+    {
+      "name": "E",
+      "binds": [
+        {
+          "index": 42,
+          "mesh": 1,
+          "weight": 100
+        }
+      ]
+    },
+    {
+      "name": "O",
+      "binds": [
+        {
+          "index": 43,
+          "mesh": 1,
+          "weight": 100
+        }
+      ]
+    },
+    {
+      "name": "Blink",
+      "binds": [
+        {
+          "index": 13,
+          "mesh": 1,
+          "weight": 100
+        }
+      ]
+    },
+    {
+      "name": "Blink_L",
+      "binds": [
+        {
+          "index": 15,
+          "mesh": 1,
+          "weight": 100
+        }
+      ]
+    },
+    {
+      "name": "Blink_R",
+      "binds": [
+        {
+          "index": 14,
+          "mesh": 1,
+          "weight": 100
+        }
+      ]
+    },
+    {
+      "name": "Angry",
+      "binds": [
+        {
+          "index": 1,
+          "mesh": 1,
+          "weight": 100
+        }
+      ]
+    },
+    {
+      "name": "Fun",
+      "binds": [
+        {
+          "index": 2,
+          "mesh": 1,
+          "weight": 100
+        }
+      ]
+    },
+    {
+      "name": "Joy",
+      "binds": [
+        {
+          "index": 3,
+          "mesh": 1,
+          "weight": 100
+        }
+      ]
+    },
+    {
+      "name": "Sorrow",
+      "binds": [
+        {
+          "index": 4,
+          "mesh": 1,
+          "weight": 100
+        }
+      ]
+    },
+    {
+      "name": "Surprised",
+      "binds": [
+        {
+          "index": 5,
+          "mesh": 1,
+          "weight": 100
+        }
+      ]
+    }
+  ],
+  "cloth_zones": {
+    "sleeves": {
+      "mesh": "IrohaWideSleeves",
+      "topology": "20x32_parametric_kimono_marumi",
+      "outer_tris": 2432,
+      "inner_tris": 2304,
+      "solver": "xpbd_silky_single_shell",
+      "substeps_active": 6
+    },
+    "skirt": {
+      "mesh": "IrohaSoftSkirt",
+      "solver": "xpbd_woven",
+      "substeps_active": 6
+    }
+  },
+  "secondaryAnimation": {
+    "boneGroups": [
+      {
+        "bones": [],
+        "center": 0,
+        "colliderGroups": [],
+        "comment": "Bust",
+        "dragForce": 0.05,
+        "gravityDir": {
+          "x": 0,
+          "y": -1,
+          "z": 0
+        },
+        "gravityPower": 0,
+        "hitRadius": 0.0004289751,
+        "stiffiness": 0.75
+      },
+      {
+        "bones": [
+          75,
+          77,
+          79,
+          114,
+          116,
+          118
+        ],
+        "center": 0,
+        "colliderGroups": [],
+        "comment": "TopsUpperArm",
+        "dragForce": 0,
+        "gravityDir": {
+          "x": 0,
+          "y": -1,
+          "z": 0
+        },
+        "gravityPower": 0,
+        "hitRadius": 0.0176937636,
+        "stiffiness": 0.75
+      },
+      {
+        "bones": [
+          18,
+          21
+        ],
+        "center": 0,
+        "colliderGroups": [],
+        "comment": "CatEar",
+        "dragForce": 0.05,
+        "gravityDir": {
+          "x": 0,
+          "y": -1,
+          "z": 0
+        },
+        "gravityPower": 0,
+        "hitRadius": 0.005811343,
+        "stiffiness": 1.5
+      },
+      {
+        "bones": [
+          151
+        ],
+        "center": 0,
+        "colliderGroups": [],
+        "comment": "FoxTail",
+        "dragForce": 0.5,
+        "gravityDir": {
+          "x": 0,
+          "y": -1,
+          "z": 0
+        },
+        "gravityPower": 0,
+        "hitRadius": 0.007250242,
+        "stiffiness": 0.8
+      },
+      {
+        "bones": [
+          82,
+          84,
+          86,
+          121,
+          123,
+          125
+        ],
+        "center": 0,
+        "colliderGroups": [],
+        "comment": "TopsUpperArm",
+        "dragForce": 0,
+        "gravityDir": {
+          "x": 0,
+          "y": -1,
+          "z": 0
+        },
+        "gravityPower": 0,
+        "hitRadius": 0.0176937636,
+        "stiffiness": 0.75
+      },
+      {
+        "bones": [
+          89,
+          91,
+          93,
+          128,
+          130,
+          132
+        ],
+        "center": 0,
+        "colliderGroups": [],
+        "comment": "TopsUpperArm",
+        "dragForce": 0,
+        "gravityDir": {
+          "x": 0,
+          "y": -1,
+          "z": 0
+        },
+        "gravityPower": 0,
+        "hitRadius": 0.0176937636,
+        "stiffiness": 0.75
+      },
+      {
+        "bones": [
+          96,
+          98,
+          100,
+          135,
+          137,
+          139
+        ],
+        "center": 0,
+        "colliderGroups": [],
+        "comment": "TopsUpperArm",
+        "dragForce": 0,
+        "gravityDir": {
+          "x": 0,
+          "y": -1,
+          "z": 0
+        },
+        "gravityPower": 0,
+        "hitRadius": 0.0176937636,
+        "stiffiness": 0.75
+      },
+      {
+        "bones": [
+          8,
+          11
+        ],
+        "center": 0,
+        "colliderGroups": [],
+        "comment": "HoodString",
+        "dragForce": 0,
+        "gravityDir": {
+          "x": 0,
+          "y": -1,
+          "z": 0
+        },
+        "gravityPower": 0.25,
+        "hitRadius": 0.007250488,
+        "stiffiness": 0.26
+      },
+      {
+        "bones": [
+          5
+        ],
+        "center": 0,
+        "colliderGroups": [],
+        "comment": "Hood",
+        "dragForce": 0.05,
+        "gravityDir": {
+          "x": 0,
+          "y": -1,
+          "z": 0
+        },
+        "gravityPower": 0,
+        "hitRadius": 0.007250559,
+        "stiffiness": 0.75
+      },
+      {
+        "bones": [
+          103,
+          105,
+          107,
+          142,
+          144,
+          146
+        ],
+        "center": 0,
+        "colliderGroups": [],
+        "comment": "TopsUpperArm",
+        "dragForce": 0,
+        "gravityDir": {
+          "x": 0,
+          "y": -1,
+          "z": 0
+        },
+        "gravityPower": 0,
+        "hitRadius": 0.0176937636,
+        "stiffiness": 0.75
+      },
+      {
+        "bones": [
+          23
+        ],
+        "center": 0,
+        "colliderGroups": [
+          3,
+          4,
+          7,
+          5,
+          8,
+          6,
+          9,
+          1,
+          0,
+          2
+        ],
+        "comment": "Hair",
+        "dragForce": 0.4,
+        "gravityDir": {
+          "x": 0,
+          "y": -1,
+          "z": 0
+        },
+        "gravityPower": 0,
+        "hitRadius": 0.00452079624,
+        "stiffiness": 0.4768862
+      },
+      {
+        "bones": [
+          26
+        ],
+        "center": 0,
+        "colliderGroups": [
+          3,
+          4,
+          7,
+          5,
+          8,
+          6,
+          9,
+          1,
+          0,
+          2
+        ],
+        "comment": "Hair",
+        "dragForce": 0.4,
+        "gravityDir": {
+          "x": 0,
+          "y": -1,
+          "z": 0
+        },
+        "gravityPower": 0,
+        "hitRadius": 0.004520792,
+        "stiffiness": 0.720833361
+      },
+      {
+        "bones": [
+          29
+        ],
+        "center": 0,
+        "colliderGroups": [
+          3,
+          4,
+          7,
+          5,
+          8,
+          6,
+          9,
+          1,
+          0,
+          2
+        ],
+        "comment": "Hair",
+        "dragForce": 0.4,
+        "gravityDir": {
+          "x": 0,
+          "y": -1,
+          "z": 0
+        },
+        "gravityPower": 0,
+        "hitRadius": 0.0045207995,
+        "stiffiness": 0.75
+      },
+      {
+        "bones": [
+          32
+        ],
+        "center": 0,
+        "colliderGroups": [
+          3,
+          4,
+          7,
+          5,
+          8,
+          6,
+          9,
+          1,
+          0,
+          2
+        ],
+        "comment": "Hair",
+        "dragForce": 0.4,
+        "gravityDir": {
+          "x": 0,
+          "y": -1,
+          "z": 0
+        },
+        "gravityPower": 0,
+        "hitRadius": 0.00452079345,
+        "stiffiness": 0.732164
+      },
+      {
+        "comment": "SoftSkirt",
+        "stiffiness": 0.55,
+        "gravityPower": 0.35,
+        "gravityDir": {
+          "x": 0.0,
+          "y": -1.0,
+          "z": 0.0
+        },
+        "dragForce": 0.42,
+        "center": -1,
+        "hitRadius": 0.032,
+        "bones": [
+          162,
+          165,
+          168,
+          171,
+          174,
+          177,
+          180,
+          183
+        ],
+        "colliderGroups": []
+      }
+    ],
+    "colliderGroups": [
+      {
+        "colliders": [
+          {
+            "offset": {
+              "x": -3.719247e-15,
+              "y": 0,
+              "z": 0
+            },
+            "radius": 0.10243383
+          }
+        ],
+        "node": 2
+      },
+      {
+        "colliders": [
+          {
+            "offset": {
+              "x": 1.27675648e-15,
+              "y": 1.1920929e-07,
+              "z": 0.008536204
+            },
+            "radius": 0.08536154
+          },
+          {
+            "offset": {
+              "x": -0.04268077,
+              "y": 0.05548489,
+              "z": -0.008536107
+            },
+            "radius": 0.0597530752
+          },
+          {
+            "offset": {
+              "x": 0.04268077,
+              "y": 0.05548489,
+              "z": -0.008536107
+            },
+            "radius": 0.0597530752
+          }
+        ],
+        "node": 4
+      },
+      {
+        "colliders": [
+          {
+            "offset": {
+              "x": -1.21569421e-14,
+              "y": 0.02560854,
+              "z": 0.0110970112
+            },
+            "radius": 0.04268077
+          }
+        ],
+        "node": 13
+      },
+      {
+        "colliders": [
+          {
+            "offset": {
+              "x": 0,
+              "y": 0.0885465145,
+              "z": -0.0127506964
+            },
+            "radius": 0.08854651
+          }
+        ],
+        "node": 14
+      },
+      {
+        "colliders": [
+          {
+            "offset": {
+              "x": -1.49011612e-08,
+              "y": -0.0085361,
+              "z": -1.86264515e-09
+            },
+            "radius": 0.0426807776
+          },
+          {
+            "offset": {
+              "x": -0.0640212,
+              "y": -0.0085361,
+              "z": 0
+            },
+            "radius": 0.0426807776
+          },
+          {
+            "offset": {
+              "x": -0.128042355,
+              "y": -0.0085361,
+              "z": -1.86264515e-09
+            },
+            "radius": 0.0426807776
+          }
+        ],
+        "node": 36
+      },
+      {
+        "colliders": [
+          {
+            "offset": {
+              "x": 0,
+              "y": -1.1920929e-07,
+              "z": 0
+            },
+            "radius": 0.0256084669
+          },
+          {
+            "offset": {
+              "x": -0.04268077,
+              "y": -1.1920929e-07,
+              "z": 1.86264515e-09
+            },
+            "radius": 0.0298765451
+          },
+          {
+            "offset": {
+              "x": -0.08536157,
+              "y": -1.1920929e-07,
+              "z": 1.86264515e-09
+            },
+            "radius": 0.0256084669
+          },
+          {
+            "offset": {
+              "x": -0.12804234,
+              "y": -1.1920929e-07,
+              "z": 1.86264515e-09
+            },
+            "radius": 0.0256084669
+          }
+        ],
+        "node": 37
+      },
+      {
+        "colliders": [
+          {
+            "offset": {
+              "x": -0.0169718266,
+              "y": 0,
+              "z": 5.58793545e-09
+            },
+            "radius": 0.0254578814
+          }
+        ],
+        "node": 38
+      },
+      {
+        "colliders": [
+          {
+            "offset": {
+              "x": 1.49011612e-08,
+              "y": -0.008536339,
+              "z": -1.86264515e-09
+            },
+            "radius": 0.0426807776
+          },
+          {
+            "offset": {
+              "x": 0.0640212,
+              "y": -0.008536339,
+              "z": -3.7252903e-09
+            },
+            "radius": 0.0426807776
+          },
+          {
+            "offset": {
+              "x": 0.128042355,
+              "y": -0.008536339,
+              "z": -3.7252903e-09
+            },
+            "radius": 0.0426807776
+          }
+        ],
+        "node": 55
+      },
+      {
+        "colliders": [
+          {
+            "offset": {
+              "x": 0,
+              "y": -2.38418579e-07,
+              "z": 0
+            },
+            "radius": 0.0256084651
+          },
+          {
+            "offset": {
+              "x": 0.0426808,
+              "y": -2.38418579e-07,
+              "z": -1.86264515e-09
+            },
+            "radius": 0.0298765432
+          },
+          {
+            "offset": {
+              "x": 0.08536154,
+              "y": -2.38418579e-07,
+              "z": 0
+            },
+            "radius": 0.0256084651
+          },
+          {
+            "offset": {
+              "x": 0.12804234,
+              "y": -2.38418579e-07,
+              "z": 0
+            },
+            "radius": 0.0256084651
+          }
+        ],
+        "node": 56
+      },
+      {
+        "colliders": [
+          {
+            "offset": {
+              "x": 0.0169720054,
+              "y": 0,
+              "z": -5.58793545e-09
+            },
+            "radius": 0.0254578814
+          }
+        ],
+        "node": 57
+      }
+    ]
+  }
+}

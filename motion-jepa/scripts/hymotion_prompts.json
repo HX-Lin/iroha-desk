@@ -1,0 +1,254 @@
+[
+  {
+    "id": "idle_weight_shift_01",
+    "intent": "idle",
+    "emotion_id": 0,
+    "duration_sec": 3.8,
+    "prompt": "A young woman stands calmly, gently shifts her weight from her right leg to her left leg, and relaxes her shoulders."
+  },
+  {
+    "id": "wave_warm_01",
+    "intent": "wave",
+    "emotion_id": 1,
+    "duration_sec": 3.0,
+    "prompt": "A young woman stands gracefully, raises her right hand, and waves warmly to greet someone."
+  },
+  {
+    "id": "thinking_chin_01",
+    "intent": "thinking",
+    "emotion_id": 3,
+    "duration_sec": 3.6,
+    "prompt": "A young woman brings one hand up near her chin in deep thought and tilts her head slightly."
+  },
+  {
+    "id": "happy_bounce_01",
+    "intent": "happy",
+    "emotion_id": 1,
+    "duration_sec": 3.2,
+    "prompt": "A young woman expresses joy with a light cheerful bounce and open welcoming hands."
+  },
+  {
+    "id": "nod_agree_01",
+    "intent": "nod",
+    "emotion_id": 0,
+    "duration_sec": 2.6,
+    "prompt": "A young woman stands attentively and nods her head twice in warm agreement."
+  },
+  {
+    "id": "dance_groove_01",
+    "intent": "dance_groove",
+    "emotion_id": 1,
+    "duration_sec": 4.0,
+    "prompt": "A young woman grooves smoothly to a gentle beat, bending her knees softly and swaying her hips."
+  },
+  {
+    "id": "idle_breathe_look_02",
+    "intent": "idle",
+    "emotion_id": 0,
+    "duration_sec": 3.6,
+    "prompt": "A young woman stands naturally with relaxed arms, slowly looks slightly to the side, and returns her gaze forward."
+  },
+  {
+    "id": "idle_sway_03",
+    "intent": "idle",
+    "emotion_id": 0,
+    "duration_sec": 4.0,
+    "prompt": "A young woman stands comfortably in place, swaying very gently with natural breathing and soft hand posture."
+  },
+  {
+    "id": "wave_cheerful_02",
+    "intent": "wave",
+    "emotion_id": 1,
+    "duration_sec": 3.2,
+    "prompt": "A young woman smiles, lifts her right arm to shoulder height, and gives a friendly gentle wave."
+  },
+  {
+    "id": "wave_twohand_03",
+    "intent": "wave",
+    "emotion_id": 1,
+    "duration_sec": 3.4,
+    "prompt": "A young woman happily waves both hands near chest level and then lowers her arms smoothly."
+  },
+  {
+    "id": "nod_polite_02",
+    "intent": "nod",
+    "emotion_id": 1,
+    "duration_sec": 2.8,
+    "prompt": "A young woman gives a gentle polite nod with a slight relaxing motion of her shoulders."
+  },
+  {
+    "id": "nod_listen_03",
+    "intent": "nod",
+    "emotion_id": 3,
+    "duration_sec": 3.0,
+    "prompt": "A young woman listens carefully, tilts her head slightly, and nods slowly."
+  },
+  {
+    "id": "happy_clap_02",
+    "intent": "happy",
+    "emotion_id": 1,
+    "duration_sec": 3.2,
+    "prompt": "A young woman claps her hands softly in front of her chest with happy body movement."
+  },
+  {
+    "id": "happy_sway_03",
+    "intent": "happy",
+    "emotion_id": 1,
+    "duration_sec": 3.5,
+    "prompt": "A young woman sways happily from side to side with relaxed lifted forearms."
+  },
+  {
+    "id": "thinking_cross_02",
+    "intent": "thinking",
+    "emotion_id": 3,
+    "duration_sec": 3.8,
+    "prompt": "A young woman lightly folds one arm across her waist, touches her cheek with the other hand, and ponders."
+  },
+  {
+    "id": "thinking_tilt_03",
+    "intent": "thinking",
+    "emotion_id": 3,
+    "duration_sec": 3.2,
+    "prompt": "A young woman tilts her head curiously while shifting her weight back thoughtfully."
+  },
+  {
+    "id": "talk_explain_01",
+    "intent": "happy",
+    "emotion_id": 0,
+    "duration_sec": 3.6,
+    "prompt": "A young woman speaks naturally while gesturing smoothly with both hands at waist height."
+  },
+  {
+    "id": "talk_point_02",
+    "intent": "happy",
+    "emotion_id": 0,
+    "duration_sec": 3.2,
+    "prompt": "A young woman explains something calmly using alternating gentle hand gestures."
+  },
+  {
+    "id": "talk_open_03",
+    "intent": "happy",
+    "emotion_id": 1,
+    "duration_sec": 3.4,
+    "prompt": "A young woman opens her hands outward warmly as if welcoming a friend during conversation."
+  },
+  {
+    "id": "alert_surprise_01",
+    "intent": "alert",
+    "emotion_id": 2,
+    "duration_sec": 2.8,
+    "prompt": "A young woman notices something sudden, straightens her posture, and turns her head attentively."
+  },
+  {
+    "id": "alert_lean_02",
+    "intent": "alert",
+    "emotion_id": 2,
+    "duration_sec": 3.0,
+    "prompt": "A young woman leans slightly forward in curiosity with raised attentive hands."
+  },
+  {
+    "id": "stroll_step_01",
+    "intent": "stroll",
+    "emotion_id": 0,
+    "duration_sec": 4.0,
+    "prompt": "A young woman takes two calm relaxed steps forward and comes to a graceful stop."
+  },
+  {
+    "id": "stroll_casual_02",
+    "intent": "stroll",
+    "emotion_id": 0,
+    "duration_sec": 4.2,
+    "prompt": "A young woman walks forward gently at an unhurried pace with natural arm swing."
+  },
+  {
+    "id": "turn_left_01",
+    "intent": "turn",
+    "emotion_id": 0,
+    "duration_sec": 3.0,
+    "prompt": "A young woman turns smoothly to her left, looks over, and turns back to face forward."
+  },
+  {
+    "id": "turn_right_02",
+    "intent": "turn",
+    "emotion_id": 0,
+    "duration_sec": 3.0,
+    "prompt": "A young woman pivots gracefully to her right and settles back into a balanced stance."
+  },
+  {
+    "id": "bow_polite_01",
+    "intent": "nod",
+    "emotion_id": 1,
+    "duration_sec": 3.2,
+    "prompt": "A young woman places her hands neatly at her sides and performs a polite gentle bow."
+  },
+  {
+    "id": "bow_stage_02",
+    "intent": "nod",
+    "emotion_id": 1,
+    "duration_sec": 3.4,
+    "prompt": "A young woman bows gracefully forward to thank an audience and rises smoothly."
+  },
+  {
+    "id": "dance_groove_02",
+    "intent": "dance_groove",
+    "emotion_id": 1,
+    "duration_sec": 4.2,
+    "prompt": "A young woman dances lightly in place with rhythmic shoulder and arm movements."
+  },
+  {
+    "id": "dance_swing_01",
+    "intent": "dance_swing",
+    "emotion_id": 1,
+    "duration_sec": 4.0,
+    "prompt": "A young woman swings her arms and torso gracefully to a soft melody."
+  },
+  {
+    "id": "dance_swing_02",
+    "intent": "dance_swing",
+    "emotion_id": 1,
+    "duration_sec": 4.0,
+    "prompt": "A young woman steps side to side smoothly in a relaxed cheerful dance."
+  },
+  {
+    "id": "clap_sway_01",
+    "intent": "clap_sway",
+    "emotion_id": 1,
+    "duration_sec": 3.8,
+    "prompt": "A young woman sways side to side while clapping gently to a slow rhythm."
+  },
+  {
+    "id": "clap_sway_02",
+    "intent": "clap_sway",
+    "emotion_id": 1,
+    "duration_sec": 3.8,
+    "prompt": "A young woman claps softly near chest height and shifts weight rhythmically."
+  },
+  {
+    "id": "twirl_grace_01",
+    "intent": "twirl",
+    "emotion_id": 1,
+    "duration_sec": 3.6,
+    "prompt": "A young woman performs a light graceful turn in place with flowing arm movement."
+  },
+  {
+    "id": "stretch_wave_01",
+    "intent": "stretch_wave",
+    "emotion_id": 0,
+    "duration_sec": 3.8,
+    "prompt": "A young woman gently stretches both arms upward, relaxes her shoulders, and lowers her arms."
+  },
+  {
+    "id": "squat_light_01",
+    "intent": "squat",
+    "emotion_id": 0,
+    "duration_sec": 3.4,
+    "prompt": "A young woman bends her knees into a gentle half crouch and rises smoothly back to standing."
+  },
+  {
+    "id": "music_play_01",
+    "intent": "dance_music",
+    "emotion_id": 1,
+    "duration_sec": 4.0,
+    "prompt": "A young woman moves rhythmically as if playing a strap-on keyboard guitar at chest height."
+  }
+]

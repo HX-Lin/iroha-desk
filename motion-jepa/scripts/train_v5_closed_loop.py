@@ -2,6 +2,7 @@
 """Train Closed-Loop Multimodal Motion-JEPA V5 (Dual-View RGB + Tactile, NO Depth) on RTX 4080 SUPER."""
 from __future__ import annotations
 
+import argparse
 from dataclasses import asdict
 import json
 import random
@@ -205,13 +206,21 @@ class V5ClosedLoopDataset(Dataset):
 
 
 def main() -> None:
+    parser = argparse.ArgumentParser(description="Train V5 Closed-Loop Motion-JEPA.")
+    parser.add_argument("--epochs", type=int, default=24)
+    parser.add_argument("--batch-size", type=int, default=64)
+    parser.add_argument("--lr", type=float, default=3.5e-4)
+    parser.add_argument("--out-dir", type=Path, default=None)
+    args = parser.parse_args()
+
     root = Path(__file__).resolve().parents[1]
     graceful_dir = root / "data" / "graceful_v3"
     mm_dir = root / "data" / "multimodal_v4"
     v5_dir = root / "data" / "v5_obs"
-    out_dir = root / "outputs" / "v5_closed_loop"
+    out_dir = args.out_dir or (root / "outputs" / "v5_closed_loop")
     ckpt_dir = out_dir / "checkpoints"
     ckpt_dir.mkdir(parents=True, exist_ok=True)
+    metrics_path = out_dir / "train_metrics.jsonl"
 
     mean = np.load(graceful_dir / "mean_std" / "Mean.npy").astype(np.float32)
     std = np.clip(np.load(graceful_dir / "mean_std" / "Std.npy").astype(np.float32), 1e-4, None)
@@ -229,8 +238,8 @@ def main() -> None:
     val_ds = V5ClosedLoopDataset(v5_dir, mm_dir, graceful_dir, mean, std, text_map, split="val")
     print(f"Datasets: train={len(train_ds)} (obs={len(train_ds.obs_samples)}), val={len(val_ds)} (obs={len(val_ds.obs_samples)})")
 
-    train_loader = DataLoader(train_ds, batch_size=64, shuffle=True, num_workers=4, pin_memory=True, drop_last=True)
-    val_loader = DataLoader(val_ds, batch_size=64, shuffle=False, num_workers=2, pin_memory=True)
+    train_loader = DataLoader(train_ds, batch_size=args.batch_size, shuffle=True, num_workers=4, pin_memory=True, drop_last=True)
+    val_loader = DataLoader(val_ds, batch_size=args.batch_size, shuffle=False, num_workers=2, pin_memory=True)
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     model = model.to(device)
@@ -257,15 +266,17 @@ def main() -> None:
 
     opt = torch.optim.AdamW(
         [
-            {"params": model.visual_encoder.parameters(), "lr": 3.5e-4},
-            {"params": model.tactile_encoder.parameters(), "lr": 3.5e-4},
-            {"params": obs_flow_params, "lr": 4e-4},
+            {"params": model.visual_encoder.parameters(), "lr": args.lr},
+            {"params": model.tactile_encoder.parameters(), "lr": args.lr},
+            {"params": obs_flow_params, "lr": args.lr * 1.15},
             {"params": base_flow_params, "lr": 2.0e-5},
         ],
         weight_decay=1e-4,
     )
-    epochs = 24
+    epochs = args.epochs
     sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=epochs, eta_min=1e-5)
+
+    metrics_path.write_text("", encoding="utf-8")
 
     best_score = 1e9
     t0 = time.monotonic()
@@ -344,6 +355,21 @@ def main() -> None:
             f"| val_flow={vf:.4f} val_aux_s_mae={s_mae:.4f} val_clear_mae={c_mae:.4f} ({time.monotonic()-t0:.1f}s)",
             flush=True,
         )
+        with open(metrics_path, "a", encoding="utf-8") as mf:
+            mf.write(
+                json.dumps(
+                    {
+                        "epoch": ep,
+                        "train_flow": round(tr_flow / max(1, steps), 5),
+                        "train_aux_geo": round(tr_aux / max(1, steps), 5),
+                        "val_flow": round(vf, 5),
+                        "val_aux_s_mae": round(s_mae, 5),
+                        "val_clear_mae": round(c_mae, 5),
+                        "elapsed_sec": round(time.monotonic() - t0, 2),
+                    }
+                )
+                + "\n"
+            )
         if score < best_score:
             best_score = score
             torch.save(

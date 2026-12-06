@@ -33,7 +33,8 @@ pub struct MaterialDef {
     pub alpha_mode: u32,
     pub main_tex: Option<usize>,
     pub shade_tex: Option<usize>,
-    /// 0 = cloth/body, 1 = face_skin, 2 = hair, 3 = eye/brow/lash/mouth, 4 = pbr_prop
+    /// 0 = body_skin, 1 = face_skin, 2 = hair, 3 = eye/brow/lash/mouth, 4 = pbr_prop,
+    /// 5 = woven_fabric, 6 = leather_obi_boots, 7 = soft_fur
     pub mat_kind: u32,
     pub outline_width: f32,
     pub rim_boost: f32,
@@ -48,8 +49,23 @@ fn classify_anime_material(name: &str, alpha_mode: u32, is_pbr: bool) -> (u32, f
     if n.contains("eye") || n.contains("brow") || n.contains("lash") || n.contains("eyeline") || n.contains("mouth") {
         return (3, 0.0, 0.0, 0.0);
     }
+    if n.contains("face") && n.contains("skin") {
+        return (1, 0.0012, 0.55, 0.0);
+    }
+    if n.contains("hair") {
+        return (2, 0.0018, 1.15, 0.85);
+    }
+    if n.contains("body") && n.contains("skin") {
+        return (0, 0.0011, 0.60, 0.0);
+    }
+    if n.contains("foxtail") || n.contains("catear") {
+        return (7, 0.0012, 0.75, 0.0);
+    }
+    if n.contains("shoes") || n.contains("cloth_02") {
+        return (6, 0.0011, 0.70, 0.0);
+    }
     if alpha_mode == 2 {
-        return (0, 0.0, 0.60, 0.0);
+        return (5, 0.0, 0.55, 0.0);
     }
     // Inner dark sleeve lining (CLOTH_04) and tight inner undersleeve (CLOTH without _01/_02/_03/_04/_05)
     if n.contains("tops_01_cloth_04")
@@ -59,18 +75,12 @@ fn classify_anime_material(name: &str, alpha_mode: u32, is_pbr: bool) -> (u32, f
             && !n.contains("cloth_03")
             && !n.contains("cloth_05"))
     {
-        return (0, 0.0, 0.40, 0.0);
+        return (5, 0.0, 0.35, 0.0);
     }
-    if n.contains("face") && n.contains("skin") {
-        return (1, 0.0014, 0.55, 0.0);
+    if n.contains("cloth") || n.contains("onepiece") || n.contains("tops") {
+        return (5, 0.0008, 0.75, 0.0);
     }
-    if n.contains("hair") {
-        return (2, 0.0020, 1.15, 0.85);
-    }
-    if n.contains("body") && n.contains("skin") {
-        return (0, 0.0014, 0.65, 0.0);
-    }
-    (0, 0.0021, 0.85, 0.0)
+    (0, 0.0016, 0.75, 0.0)
 }
 
 #[derive(Clone, Debug)]
@@ -166,6 +176,7 @@ pub struct Keyframe {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum KeytarMode {
+    Stand,
     Front,
     Back,
     Hidden,
@@ -174,18 +185,24 @@ pub enum KeytarMode {
 impl KeytarMode {
     pub fn from_str(s: &str) -> Self {
         match s.trim().to_lowercase().as_str() {
+            "stand" => Self::Stand,
             "back" => Self::Back,
             "hidden" => Self::Hidden,
-            _ => Self::Front,
+            "front" => Self::Front,
+            _ => Self::Stand,
         }
     }
     #[allow(dead_code)]
     pub fn as_str(&self) -> &'static str {
         match self {
+            Self::Stand => "stand",
             Self::Front => "front",
             Self::Back => "back",
             Self::Hidden => "hidden",
         }
+    }
+    pub fn is_worn(&self) -> bool {
+        matches!(self, Self::Front | Self::Back)
     }
 }
 
@@ -286,6 +303,8 @@ pub struct VrmAvatar {
     pub keytar_mode: KeytarMode,
     pub keytar_sling_t: f32,
     pub keytar_sling_target: f32,
+    pub keytar_pickup_t: f32,
+    pub keytar_pickup_target: f32,
     pub strap_phys: KeytarStrapPhysics,
     pub using_forma_keytar: bool,
     pub keytar_snug_z: f32,
@@ -311,6 +330,39 @@ fn normalize_human_bone_name(vrm_name: &str) -> String {
     match chars.next() {
         Some(c) => c.to_uppercase().collect::<String>() + chars.as_str(),
         None => String::new(),
+    }
+}
+
+fn infer_humanoid_bone_from_node_name(name: &str) -> Option<&'static str> {
+    let n = name.trim().to_lowercase();
+    let stripped = n
+        .strip_prefix("j_bip_")
+        .or_else(|| n.strip_prefix("mixamorig:"))
+        .unwrap_or(&n);
+    match stripped {
+        "c_hips" | "hips" | "pelvis" | "root_hips" => Some("Hips"),
+        "c_spine" | "spine" => Some("Spine"),
+        "c_chest" | "chest" | "spine1" => Some("Chest"),
+        "c_upperchest" | "upperchest" | "upper_chest" | "spine2" => Some("UpperChest"),
+        "c_neck" | "neck" => Some("Neck"),
+        "c_head" | "head" => Some("Head"),
+        "l_shoulder" | "leftshoulder" | "shoulder.l" | "clavicle.l" => Some("LeftShoulder"),
+        "l_upperarm" | "leftupperarm" | "leftarm" | "upper_arm.l" => Some("LeftUpperArm"),
+        "l_lowerarm" | "leftlowerarm" | "leftforearm" | "forearm.l" => Some("LeftLowerArm"),
+        "l_hand" | "lefthand" | "hand.l" => Some("LeftHand"),
+        "r_shoulder" | "rightshoulder" | "shoulder.r" | "clavicle.r" => Some("RightShoulder"),
+        "r_upperarm" | "rightupperarm" | "rightarm" | "upper_arm.r" => Some("RightUpperArm"),
+        "r_lowerarm" | "rightlowerarm" | "rightforearm" | "forearm.r" => Some("RightLowerArm"),
+        "r_hand" | "righthand" | "hand.r" => Some("RightHand"),
+        "l_upperleg" | "leftupperleg" | "leftupleg" | "thigh.l" => Some("LeftUpperLeg"),
+        "l_lowerleg" | "leftlowerleg" | "leftleg" | "shin.l" | "calf.l" => Some("LeftLowerLeg"),
+        "l_foot" | "leftfoot" | "foot.l" => Some("LeftFoot"),
+        "l_toebase" | "lefttoes" | "lefttoebase" | "toe.l" => Some("LeftToes"),
+        "r_upperleg" | "rightupperleg" | "rightupleg" | "thigh.r" => Some("RightUpperLeg"),
+        "r_lowerleg" | "rightlowerleg" | "rightleg" | "shin.r" | "calf.r" => Some("RightLowerLeg"),
+        "r_foot" | "rightfoot" | "foot.r" => Some("RightFoot"),
+        "r_toebase" | "righttoes" | "righttoebase" | "toe.r" => Some("RightToes"),
+        _ => None,
     }
 }
 
@@ -373,18 +425,48 @@ impl VrmAvatar {
         let mut textures: Vec<TextureData> = images.iter().map(gltf_image_to_rgba).collect();
         let tex_to_img: Vec<usize> = doc.textures().map(|t| t.source().index()).collect();
 
-        // Parse VRM extension JSON + mesh targetNames directly from GLB JSON chunk, then drop raw_bytes
-        let (vrm_json, mesh_target_names): (serde_json::Value, Vec<Vec<String>>) = {
+        // Parse root glTF JSON (extras, material extras, legacy VRM extension, mesh targetNames) + optional .physics.json
+        let (vrm_json, root_extras, mat_extras_list, mesh_target_names): (
+            serde_json::Value,
+            serde_json::Value,
+            Vec<serde_json::Value>,
+            Vec<Vec<String>>,
+        ) = {
             let raw_bytes = std::fs::read(vrm_path).with_context(|| format!("Failed to read {:?}", vrm_path))?;
-            if raw_bytes.len() >= 20 && &raw_bytes[0..4] == b"glTF" {
+            let root_opt: Option<serde_json::Value> = if raw_bytes.len() >= 20 && &raw_bytes[0..4] == b"glTF" {
                 let jlen = u32::from_le_bytes([raw_bytes[12], raw_bytes[13], raw_bytes[14], raw_bytes[15]]) as usize;
                 let end = (20 + jlen).min(raw_bytes.len());
-                let root_json: serde_json::Value = serde_json::from_slice(&raw_bytes[20..end])?;
+                Some(serde_json::from_slice(&raw_bytes[20..end])?)
+            } else if raw_bytes.first().map(|&b| b == b'{').unwrap_or(false) {
+                Some(serde_json::from_slice(&raw_bytes)?)
+            } else {
+                None
+            };
+            if let Some(root_json) = root_opt {
                 let vrm = root_json
                     .get("extensions")
                     .and_then(|e| e.get("VRM"))
                     .cloned()
                     .unwrap_or(serde_json::Value::Null);
+                let rex = root_json
+                    .get("extras")
+                    .cloned()
+                    .unwrap_or(serde_json::Value::Null);
+                let mex = root_json
+                    .get("materials")
+                    .and_then(|m| m.as_array())
+                    .map(|arr| {
+                        arr.iter()
+                            .map(|mat_obj| {
+                                mat_obj
+                                    .get("extras")
+                                    .and_then(|ex| ex.get("iroha_material"))
+                                    .cloned()
+                                    .unwrap_or(serde_json::Value::Null)
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
                 let tnames = root_json
                     .get("meshes")
                     .and_then(|m| m.as_array())
@@ -405,14 +487,28 @@ impl VrmAvatar {
                             .collect()
                     })
                     .unwrap_or_default();
-                (vrm, tnames)
+                (vrm, rex, mex, tnames)
             } else {
-                (serde_json::Value::Null, Vec::new())
+                (serde_json::Value::Null, serde_json::Value::Null, Vec::new(), Vec::new())
             }
         };
-        let secondary_anim_json = vrm_json
+
+        let phys_json_path = vrm_path.with_extension("physics.json");
+        let phys_json: serde_json::Value = if phys_json_path.is_file() {
+            std::fs::read_to_string(&phys_json_path)
+                .ok()
+                .and_then(|s| serde_json::from_str(&s).ok())
+                .unwrap_or(serde_json::Value::Null)
+        } else {
+            serde_json::Value::Null
+        };
+
+        let secondary_anim_json = phys_json
             .get("secondaryAnimation")
+            .filter(|v| !v.is_null())
             .cloned()
+            .or_else(|| root_extras.get("iroha_secondary").filter(|v| !v.is_null()).cloned())
+            .or_else(|| vrm_json.get("secondaryAnimation").cloned())
             .unwrap_or(serde_json::Value::Null);
 
         let mut materials = Vec::new();
@@ -507,6 +603,36 @@ impl VrmAvatar {
             m.outline_width = outline_width;
             m.rim_boost = rim_boost;
             m.hair_spec = hair_spec;
+
+            if let Some(im) = mat_extras_list.get(mi).filter(|v| !v.is_null()) {
+                m.shade_color = parse_vec4(im.get("shade_color"), m.shade_color);
+                m.rim_color = parse_vec4(im.get("rim_color"), m.rim_color);
+                m.emissive_color = parse_vec4(im.get("emissive_color"), m.emissive_color);
+                if let Some(f) = im.get("shade_shift").and_then(|v| v.as_f64()) {
+                    m.shade_shift = f as f32;
+                }
+                if let Some(f) = im.get("shade_toony").and_then(|v| v.as_f64()) {
+                    m.shade_toony = f as f32;
+                }
+                if let Some(f) = im.get("rim_power").and_then(|v| v.as_f64()) {
+                    m.rim_power = f as f32;
+                }
+                if let Some(ti) = im.get("shade_tex").and_then(|v| v.as_u64()) {
+                    m.shade_tex = tex_to_img.get(ti as usize).copied();
+                }
+                if let Some(k) = im.get("kind").and_then(|v| v.as_u64()) {
+                    m.mat_kind = k as u32;
+                }
+                if let Some(f) = im.get("outline_width").and_then(|v| v.as_f64()) {
+                    m.outline_width = f as f32;
+                }
+                if let Some(f) = im.get("rim_boost").and_then(|v| v.as_f64()) {
+                    m.rim_boost = f as f32;
+                }
+                if let Some(f) = im.get("hair_spec").and_then(|v| v.as_f64()) {
+                    m.hair_spec = f as f32;
+                }
+            }
             materials.push(m);
         }
 
@@ -550,6 +676,19 @@ impl VrmAvatar {
         }
 
         let mut bone_idx = HashMap::new();
+        for hm_obj in [
+            phys_json.get("humanoid").and_then(|v| v.as_object()),
+            root_extras.get("iroha_humanoid").and_then(|v| v.as_object()),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            for (bname, nval) in hm_obj {
+                if let Some(nidx) = nval.as_u64() {
+                    bone_idx.entry(normalize_human_bone_name(bname)).or_insert(nidx as usize);
+                }
+            }
+        }
         if let Some(hb) = vrm_json
             .get("humanoid")
             .and_then(|h| h.get("humanBones"))
@@ -560,8 +699,13 @@ impl VrmAvatar {
                     entry.get("bone").and_then(|v| v.as_str()),
                     entry.get("node").and_then(|v| v.as_u64()),
                 ) {
-                    bone_idx.insert(normalize_human_bone_name(bname), nidx as usize);
+                    bone_idx.entry(normalize_human_bone_name(bname)).or_insert(nidx as usize);
                 }
+            }
+        }
+        for (idx, nname) in node_names.iter().enumerate() {
+            if let Some(hname) = infer_humanoid_bone_from_node_name(nname) {
+                bone_idx.entry(hname.to_string()).or_insert(idx);
             }
         }
 
@@ -669,12 +813,18 @@ impl VrmAvatar {
             }
         }
 
-        // BlendShapes
+        // BlendShapes (glTF extras / .physics.json / legacy VRM blendShapeMaster)
         let mut blend_map: HashMap<String, Vec<(usize, usize, f32)>> = HashMap::new();
-        if let Some(groups) = vrm_json
-            .get("blendShapeMaster")
-            .and_then(|b| b.get("blendShapeGroups"))
+        if let Some(groups) = phys_json
+            .get("blendshapes")
             .and_then(|g| g.as_array())
+            .or_else(|| root_extras.get("iroha_blendshapes").and_then(|g| g.as_array()))
+            .or_else(|| {
+                vrm_json
+                    .get("blendShapeMaster")
+                    .and_then(|b| b.get("blendShapeGroups"))
+                    .and_then(|g| g.as_array())
+            })
         {
             for g in groups {
                 let gname = g.get("name").and_then(|v| v.as_str()).unwrap_or("").to_string();
@@ -821,6 +971,8 @@ impl VrmAvatar {
             keytar_mode,
             keytar_sling_t: if keytar_mode == KeytarMode::Back { 1.0 } else { 0.0 },
             keytar_sling_target: if keytar_mode == KeytarMode::Back { 1.0 } else { 0.0 },
+            keytar_pickup_t: if keytar_mode.is_worn() { 1.0 } else { 0.0 },
+            keytar_pickup_target: if keytar_mode.is_worn() { 1.0 } else { 0.0 },
             strap_phys: KeytarStrapPhysics {
                 s: if keytar_mode == KeytarMode::Back { 1.0 } else { 0.0 },
                 ..Default::default()
@@ -1038,7 +1190,7 @@ impl VrmAvatar {
         let joints_map = &self.skins_joints[skin_idx];
         let inv_binds = &self.skins_inv_bind[skin_idx];
 
-        let cell_sz = if zone == ClothZone::Sleeves { 0.0065_f32 } else { 0.0040_f32 };
+        let cell_sz = 0.0020_f32;
         let mut grid: HashMap<(i32, i32, i32), Vec<usize>> = HashMap::new();
         let mut p_list: Vec<Vec3> = Vec::new();
         let mut pb_global: Vec<[usize; 4]> = Vec::new();
@@ -1060,9 +1212,9 @@ impl VrmAvatar {
                     let gz = (pos_v.z / cell_sz).floor() as i32;
                     let mut best_p = 0usize;
                     let mut best_d2 = f32::MAX;
-                    for dx in -2..=2 {
-                        for dy in -2..=2 {
-                            for dz in -2..=2 {
+                    for dx in -5..=5 {
+                        for dy in -5..=5 {
+                            for dz in -5..=5 {
                                 if let Some(cands) = grid.get(&(gx + dx, gy + dy, gz + dz)) {
                                     for &cand in cands {
                                         let d2 = p_list[cand].distance_squared(pos_v);
@@ -1177,19 +1329,28 @@ impl VrmAvatar {
                 let rad = Vec2::new(dy, dz).length();
                 let pin_val;
                 let tether_val;
-                if ax < 0.145 {
+                if ax <= 0.145 {
                     pin_val = 1.0;
-                    tether_val = 0.012;
-                } else if dy > 0.018 && dz.abs() < 0.044 && rad < 0.088 {
-                    let tx = ((0.52 - ax) / 0.375).clamp(0.0, 1.0);
-                    let ty = ((dy - 0.018) / 0.042).clamp(0.0, 1.0);
-                    let tz = ((0.044 - dz.abs()) / 0.044).clamp(0.0, 1.0);
-                    let ridge_w = ty * tz;
-                    pin_val = ((0.18 + 0.34 * tx) * ridge_w).clamp(0.0, 0.52);
-                    tether_val = 0.045 + 0.075 * (1.0 - ridge_w);
+                    tether_val = 0.004;
                 } else {
-                    pin_val = 0.0;
-                    tether_val = 0.48;
+                    let tx = ((ax - 0.145) / 0.115).clamp(0.0, 1.0);
+                    let sx = tx * tx * (3.0 - 2.0 * tx);
+
+                    let norm_y = dy / (rad + 1e-4);
+                    let ty = ((norm_y + 0.30) / 0.75).clamp(0.0, 1.0);
+                    let s_top = ty * ty * (3.0 - 2.0 * ty);
+
+                    let u_cuff = ((ax - 0.430) / 0.060).clamp(0.0, 1.0);
+                    let s_cuff = u_cuff * u_cuff * (3.0 - 2.0 * u_cuff);
+
+                    let pin_bell = 0.025 + 0.005 * s_cuff;
+                    let pin_top = 0.50 + 0.14 * (1.0 - sx);
+                    let pin_free = pin_bell + (pin_top - pin_bell) * s_top;
+                    pin_val = 1.0 * (1.0 - sx) + pin_free * sx;
+
+                    let tether_bell = 0.24 - 0.04 * s_cuff;
+                    let tether_top = 0.055;
+                    tether_val = 0.004 * (1.0 - sx) + (tether_bell + (tether_top - tether_bell) * s_top) * sx;
                 }
                 pin[p] = pin_val;
                 max_tether[p] = tether_val;
@@ -1388,39 +1549,73 @@ impl VrmAvatar {
         let kt_mode_m = if self.using_forma_keytar {
             let arc = (u * std::f32::consts::PI).sin();
             let offset = Vec3::new(
-                0.21 * arc,
+                -0.21 * arc,
                 0.020 * (1.0 - u) + 0.210 * (u * u) - 0.03 * arc,
                 -0.022 * (1.0 - u) + 0.055 * u - 0.02 * arc,
             );
             Mat4::from_translation(offset)
-                * Mat4::from_rotation_y(-u * std::f32::consts::PI)
+                * Mat4::from_rotation_y(u * std::f32::consts::PI)
                 * Mat4::from_rotation_z((-22.0 * u).to_radians())
                 * Mat4::from_rotation_x(self.strap_phys.swing_pitch)
                 * Mat4::from_rotation_z(self.strap_phys.swing_roll)
         } else {
             let arc = (u * std::f32::consts::PI).sin();
-            let offset = Vec3::new(0.16 * arc, -0.06 * u + 0.05 * arc, 0.06 * u);
+            let offset = Vec3::new(-0.16 * arc, -0.06 * u + 0.05 * arc, 0.06 * u);
             Mat4::from_translation(offset)
-                * Mat4::from_rotation_y(-u * std::f32::consts::PI)
+                * Mat4::from_rotation_y(u * std::f32::consts::PI)
                 * Mat4::from_rotation_x(self.strap_phys.swing_pitch)
                 * Mat4::from_rotation_z(self.strap_phys.swing_roll)
         };
         sp_frame * kt_mode_m
     }
 
+    #[inline]
+    pub fn is_keytar_worn_active(&self) -> bool {
+        self.keytar_mode != KeytarMode::Hidden && self.keytar_pickup_t > 0.72
+    }
+
+    pub fn keytar_stand_world_mat(&self) -> Mat4 {
+        let c_local = Vec3::new(-0.1536, -0.0056, -0.1715);
+        let rot = Quat::from_rotation_y(std::f32::consts::PI - 0.34)
+            * Quat::from_rotation_x(-0.18)
+            * Quat::from_rotation_z(-std::f32::consts::FRAC_PI_2);
+        let world_pos = Vec3::new(0.62, 0.465, -0.22);
+        Mat4::from_translation(world_pos) * Mat4::from_quat(rot) * Mat4::from_translation(-c_local)
+    }
+
+    pub fn get_keytar_display_world_mat(&self, root_m: Mat4) -> Mat4 {
+        let kt_worn = root_m * self.get_keytar_current_frame_skel();
+        let t = self.keytar_pickup_t.clamp(0.0, 1.0);
+        if t >= 0.999 {
+            return kt_worn;
+        }
+        let kt_stand = self.keytar_stand_world_mat();
+        if t <= 0.001 {
+            return kt_stand;
+        }
+        let u = t * t * (3.0 - 2.0 * t);
+        let (_, r0, p0) = kt_stand.to_scale_rotation_translation();
+        let (_, r1, p1) = kt_worn.to_scale_rotation_translation();
+        let arc_y = 0.11 * (u * std::f32::consts::PI).sin();
+        let pos = p0.lerp(p1, u) + Vec3::new(0.0, arc_y, 0.0);
+        let rot = r0.slerp(r1, u);
+        Mat4::from_rotation_translation(rot, pos)
+    }
+
     pub fn keytar_tilted_frame_skel(&self) -> Option<Mat4> {
-        if self.keytar_mode == KeytarMode::Hidden || !self.bone_idx.contains_key("Spine") {
+        if !self.is_keytar_worn_active() || !self.bone_idx.contains_key("Spine") {
             return None;
         }
         Some(self.get_keytar_current_frame_skel() * Mat4::from_rotation_z(-11.0_f32.to_radians()))
     }
 
     pub fn is_keytar_slinging(&self) -> bool {
-        self.keytar_mode != KeytarMode::Hidden
-            && ((self.strap_phys.s > 0.02 && self.strap_phys.s < 0.98)
-                || self.strap_phys.s_vel.abs() > 0.05
-                || self.strap_phys.l_grip > 0.10
-                || self.strap_phys.r_grip > 0.10)
+        (self.keytar_pickup_t - self.keytar_pickup_target).abs() > 0.02
+            || (self.is_keytar_worn_active()
+                && ((self.strap_phys.s > 0.02 && self.strap_phys.s < 0.98)
+                    || self.strap_phys.s_vel.abs() > 0.05
+                    || self.strap_phys.l_grip > 0.10
+                    || self.strap_phys.r_grip > 0.10))
     }
 
     fn solve_two_bone_arm_ik(&mut self, side: &str, target_skel: Vec3, pole_dir: Vec3, weight: f32) {
@@ -1482,12 +1677,12 @@ impl VrmAvatar {
         let pin_l = kt_cur_local.transform_point3(Vec3::new(-0.220, 0.040, -0.148));
         let pin_r = kt_cur_local.transform_point3(Vec3::new(0.250, -0.050, -0.145));
 
-        let c_loop = Vec3::new(-0.018, 0.195, -0.004);
-        let e_up = Vec3::new(0.132, 0.162, 0.008);
-        let e_fwd = Vec3::new(0.012, -0.010, -0.162);
+        let c_loop = Vec3::new(-0.024, 0.219, -0.004);
+        let e_up = Vec3::new(0.146, 0.172, 0.008);
+        let e_fwd = Vec3::new(0.012, -0.010, -0.174);
 
-        let phi0 = 0.78 * std::f32::consts::PI - u * std::f32::consts::PI;
-        let phi1 = 2.22 * std::f32::consts::PI - u * std::f32::consts::PI;
+        let phi0 = 0.78 * std::f32::consts::PI + u * std::f32::consts::PI;
+        let phi1 = 2.22 * std::f32::consts::PI + u * std::f32::consts::PI;
         let phi = phi0 + f * (phi1 - phi0);
         let mut p = c_loop + phi.cos() * e_up + phi.sin() * e_fwd;
 
@@ -1522,8 +1717,8 @@ impl VrmAvatar {
                     p.z = -0.015 + dir.y * 0.134;
                 }
             }
-            if p.x > 0.04 && p.z.abs() < 0.08 && p.y > 0.26 {
-                p.y = p.y.max(0.352);
+            if p.x > 0.04 && p.z.abs() < 0.095 && p.y > 0.24 {
+                p.y = p.y.max(0.376);
             }
         }
         p
@@ -1656,7 +1851,7 @@ impl VrmAvatar {
     }
 
     pub fn refresh_strap_pinch_points(&mut self) {
-        if self.keytar_mode == KeytarMode::Hidden || !self.bone_idx.contains_key("Spine") {
+        if !self.is_keytar_worn_active() || !self.bone_idx.contains_key("Spine") {
             return;
         }
         let sp_inv = self.get_keytar_spine_frame().inverse();
@@ -1671,10 +1866,30 @@ impl VrmAvatar {
     }
 
     pub fn step_keytar_strap_physics(&mut self, dt: f32) -> bool {
+        self.step_keytar_strap_physics_with_params(dt, 9.81, 3.4)
+    }
+
+    pub fn step_keytar_strap_physics_with_params(&mut self, dt: f32, gravity: f32, keytar_mass: f32) -> bool {
         if self.keytar_mode == KeytarMode::Hidden || dt <= 0.0 || !self.bone_idx.contains_key("Spine") {
             return false;
         }
         let dt_c = dt.clamp(0.001, 0.05);
+        // Smooth pickup / putdown transition between Stand (0.0) and Worn (1.0)
+        if (self.keytar_pickup_t - self.keytar_pickup_target).abs() > 1e-4 {
+            let step = (self.keytar_pickup_target - self.keytar_pickup_t).clamp(-1.25 * dt_c, 1.25 * dt_c);
+            self.keytar_pickup_t = (self.keytar_pickup_t + step).clamp(0.0, 1.0);
+        }
+        if self.keytar_pickup_t > 0.02 && self.keytar_pickup_t < 0.98 {
+            let root_m = Mat4::from_translation(self.root_pos) * Mat4::from_rotation_y(self.root_yaw);
+            let kt_w = self.get_keytar_display_world_mat(root_m);
+            let grip_w = kt_w.transform_point3(Vec3::new(-0.08, 0.02, -0.15));
+            let grip_skel = root_m.inverse().transform_point3(grip_w);
+            let reach_w = (self.keytar_pickup_t * std::f32::consts::PI).sin().clamp(0.0, 1.0) * 0.85;
+            self.solve_two_bone_arm_ik("Left", grip_skel, Vec3::new(-0.3, -0.3, 0.8).normalize(), reach_w);
+        }
+        if !self.is_keytar_worn_active() {
+            return (self.keytar_pickup_t - self.keytar_pickup_target).abs() > 1e-4;
+        }
         self.strap_phys.release_lock_t = (self.strap_phys.release_lock_t - dt_c).max(0.0);
         let release_locked = self.strap_phys.release_lock_t > 0.0;
         let sp_frame = self.get_keytar_spine_frame();
@@ -1693,14 +1908,18 @@ impl VrmAvatar {
         };
         self.strap_phys.prev_spine_pos = Some(spine_pos);
 
-        let omega = 4.2_f32;
+        let omega = 4.2_f32
+            * ((gravity.max(0.5) / 9.81) * (3.4 / keytar_mass.max(0.4)))
+                .sqrt()
+                .clamp(0.45, 2.2);
+        let inertia_gain = (keytar_mass.max(0.4) / 3.4).sqrt().clamp(0.5, 2.0);
         let zeta = 0.55_f32;
         let acc_p = -omega * omega * self.strap_phys.swing_pitch
             - 2.0 * zeta * omega * self.strap_phys.swing_pitch_vel
-            + (spine_acc_sp.z * 0.14).clamp(-0.8, 0.8);
+            + (spine_acc_sp.z * 0.14 * inertia_gain).clamp(-0.95, 0.95);
         let acc_r = -omega * omega * self.strap_phys.swing_roll
             - 2.0 * zeta * omega * self.strap_phys.swing_roll_vel
-            + (-spine_acc_sp.x * 0.14).clamp(-0.8, 0.8);
+            + (-spine_acc_sp.x * 0.14 * inertia_gain).clamp(-0.95, 0.95);
         self.strap_phys.swing_pitch_vel += acc_p * dt_c;
         self.strap_phys.swing_roll_vel += acc_r * dt_c;
         let max_ang = 5.0_f32.to_radians();
@@ -1903,7 +2122,7 @@ impl VrmAvatar {
                 self.strap_phys.s_vel = 0.0;
             }
             let s_acc = (self.strap_phys.s_vel - s_vel_prev) / dt_c;
-            self.strap_phys.swing_roll_vel += (-s_acc * 0.08).clamp(-0.6, 0.6) * dt_c;
+            self.strap_phys.swing_roll_vel += (s_acc * 0.08).clamp(-0.6, 0.6) * dt_c;
         }
         if (s_prev < 0.96 && self.strap_phys.s >= 0.96) || (s_prev > 0.04 && self.strap_phys.s <= 0.04) {
             self.strap_phys.release_lock_t = 2.85;
@@ -2044,8 +2263,8 @@ impl VrmAvatar {
 
     pub fn clamp_arm_anatomical_limits(&mut self) {
         let max_twist = 55.0_f32.to_radians();
-        let max_swing = 112.0_f32.to_radians();
-        let max_wrist = 42.0_f32.to_radians();
+        let max_swing = 136.0_f32.to_radians();
+        let max_wrist = 68.0_f32.to_radians();
 
         for (side, sign) in [("Left", -1.0_f32), ("Right", 1.0_f32)] {
             if let Some(&u_idx) = self.bone_idx.get(&format!("{side}UpperArm")) {
@@ -2083,9 +2302,9 @@ impl VrmAvatar {
                 }
                 let (mut ey, mut ex, mut ez) = q_rel.to_euler(glam::EulerRot::YXZ);
                 if sign < 0.0 {
-                    ey = ey.clamp(-128.0_f32.to_radians(), 5.0_f32.to_radians());
+                    ey = ey.clamp(-145.0_f32.to_radians(), 5.0_f32.to_radians());
                 } else {
-                    ey = ey.clamp(-5.0_f32.to_radians(), 128.0_f32.to_radians());
+                    ey = ey.clamp(-5.0_f32.to_radians(), 145.0_f32.to_radians());
                 }
                 ex = ex.clamp(-55.0_f32.to_radians(), 55.0_f32.to_radians());
                 ez = ez.clamp(-12.0_f32.to_radians(), 12.0_f32.to_radians());
@@ -2162,11 +2381,6 @@ impl VrmAvatar {
         }
         self.update_global_poses();
         self.resolve_arm_arm_self_collision(4);
-        for (k, &bname) in ARM_BONES.iter().enumerate() {
-            if let Some(&idx) = self.bone_idx.get(bname) {
-                self.prev_arm_r[k] = self.node_r[idx].normalize();
-            }
-        }
     }
 
     fn push_point_out_of_keytar_obb(
@@ -2265,24 +2479,30 @@ impl VrmAvatar {
         let mut hit = false;
         let mut max_pen = 0.0_f32;
 
-        if cur_sp.y >= -0.22 && cur_sp.y <= 0.28 {
+        if cur_sp.y >= -0.22 && cur_sp.y <= 0.26 {
             let fade_lo = ((cur_sp.y + 0.22) / 0.08).clamp(0.0, 1.0);
-            let fade_hi = ((0.28 - cur_sp.y) / 0.04).clamp(0.0, 1.0);
+            let fade_hi = ((0.26 - cur_sp.y) / 0.11).clamp(0.0, 1.0);
             let f_raw = fade_lo.min(fade_hi);
             let fade = f_raw * f_raw * (3.0 - 2.0 * f_raw);
             let cz = -0.015_f32;
             let dx = cur_sp.x;
             let dz = cur_sp.z - cz;
             let dist_xz = (dx * dx + dz * dz).sqrt();
-            let r_torso = (0.096 + radius) * fade;
+            // Slim anime ribcage/waist (0.090) flaring gently to skirt/hips (0.122) below waist
+            let hip_t = ((-cur_sp.y) / 0.15).clamp(0.0, 1.0);
+            let torso_base_r = 0.090 + 0.032 * (hip_t * hip_t * (3.0 - 2.0 * hip_t));
+            let arm_flesh_r = (radius * 0.48).clamp(0.018, 0.028);
+            let r_torso = (torso_base_r + arm_flesh_r) * fade;
             if dist_xz < r_torso {
                 max_pen = max_pen.max(r_torso - dist_xz);
                 hit = true;
-                let out_x = if side == "Left" { -1.0_f32 } else { 1.0_f32 };
-                let side_x = dx * out_x;
-                let eff_x = out_x * side_x.max(0.055);
-                let eff_z = dz.min(0.030);
-                let dir_xz = Vec2::new(eff_x, eff_z).normalize();
+                let dist_xz = (dx * dx + dz * dz).sqrt();
+                let dir_xz = if dist_xz > 1e-4 {
+                    Vec2::new(dx / dist_xz, dz / dist_xz)
+                } else {
+                    let out_x = if side == "Left" { -1.0_f32 } else { 1.0_f32 };
+                    Vec2::new(out_x, 0.0)
+                };
                 cur_sp.x = dir_xz.x * r_torso;
                 cur_sp.z = cz + dir_xz.y * r_torso;
             }
@@ -2299,7 +2519,8 @@ impl VrmAvatar {
             let l2 = ab.length_squared();
             let t_seg = if l2 > 1e-8 { ((cur_sp - nk_sp).dot(ab) / l2).clamp(0.0, 1.0) } else { 0.0 };
             let cap_pt = nk_sp + ab * t_seg;
-            let r_cap = (0.062 + 0.044 * t_seg) + radius;
+            let arm_head_r = (radius * 0.30).clamp(0.014, 0.019);
+            let r_cap = (0.052 + 0.036 * t_seg) + arm_head_r;
             let dc = cur_sp - cap_pt;
             let dist_c = dc.length();
             if dist_c < r_cap {
@@ -2314,7 +2535,7 @@ impl VrmAvatar {
             }
         }
 
-        if self.keytar_mode != KeytarMode::Hidden {
+        if self.is_keytar_worn_active() {
             let kt_extra = 0.038_f32;
             let kt_rad = if self.using_forma_keytar { radius + kt_extra + 0.016 } else { radius };
             let [(b_c, b_h), (n_c, n_h)] = self.keytar_obb_defs();
@@ -2462,7 +2683,7 @@ impl VrmAvatar {
     }
 
     pub fn resolve_arm_keytar_post_smooth(&mut self) {
-        if self.keytar_mode == KeytarMode::Hidden || !self.bone_idx.contains_key("Spine") {
+        if !self.is_keytar_worn_active() || !self.bone_idx.contains_key("Spine") {
             return;
         }
         let sp_frame = self.get_keytar_spine_frame();
@@ -2863,16 +3084,26 @@ impl VrmAvatar {
             let r_ha = self.global_pose[rh].w_axis.truncate();
             let r_tip = r_ha + (r_ha - r_el).normalize_or_zero() * 0.105;
 
-            let l_caps = [(l_el, l_ha, 0.048_f32), (l_ha, l_tip, 0.044_f32)];
-            let r_caps = [(r_el, r_ha, 0.048_f32), (r_ha, r_tip, 0.044_f32)];
+            let l_caps = [
+                (l_sh.lerp(l_el, 0.25), l_el, 0.028_f32, false),
+                (l_el, l_ha, 0.026_f32, true),
+                (l_ha, l_tip, 0.020_f32, true),
+            ];
+            let r_caps = [
+                (r_sh.lerp(r_el, 0.25), r_el, 0.028_f32, false),
+                (r_el, r_ha, 0.026_f32, true),
+                (r_ha, r_tip, 0.020_f32, true),
+            ];
 
             let mut best_pen = 0.0_f32;
             let mut best_l = Vec3::ZERO;
             let mut best_r = Vec3::ZERO;
             let mut best_dir = Vec3::NEG_X;
+            let mut best_l_is_lower = true;
+            let mut best_r_is_lower = true;
 
-            for (la, lb, lr) in l_caps {
-                for (ra, rb, rr) in r_caps {
+            for (la, lb, lr, l_low) in l_caps {
+                for (ra, rb, rr, r_low) in r_caps {
                     let (pl, pr) = seg_seg_closest_v(la, lb, ra, rb);
                     let diff = pl - pr;
                     let dist = diff.length();
@@ -2883,7 +3114,13 @@ impl VrmAvatar {
                             best_pen = pen;
                             best_l = pl;
                             best_r = pr;
-                            best_dir = if dist > 1e-4 { diff / dist } else { Vec3::NEG_X };
+                            best_dir = if dist > 1e-4 {
+                                diff / dist
+                            } else {
+                                Vec3::new(0.0, 0.5, -0.866)
+                            };
+                            best_l_is_lower = l_low;
+                            best_r_is_lower = r_low;
                         }
                     }
                 }
@@ -2893,14 +3130,24 @@ impl VrmAvatar {
                 break;
             }
             let sep = best_dir * (best_pen * 0.58);
-            self.aim_bone_toward("LeftUpperArm", l_sh, best_l, best_l + sep, 0.55);
-            self.aim_bone_toward("RightUpperArm", r_sh, best_r, best_r - sep, 0.55);
+            let lu_w = if !best_l_is_lower || best_l.distance(l_el) < 0.06 { 0.72 } else { 0.55 };
+            let ru_w = if !best_r_is_lower || best_r.distance(r_el) < 0.06 { 0.72 } else { 0.55 };
+            self.aim_bone_toward("LeftUpperArm", l_sh, best_l, best_l + sep, lu_w);
+            self.aim_bone_toward("RightUpperArm", r_sh, best_r, best_r - sep, ru_w);
             self.update_global_poses();
 
             let l_el2 = self.global_pose[ll].w_axis.truncate();
             let r_el2 = self.global_pose[rl].w_axis.truncate();
-            self.aim_bone_toward("LeftLowerArm", l_el2, best_l, best_l + sep, 0.75);
-            self.aim_bone_toward("RightLowerArm", r_el2, best_r, best_r - sep, 0.75);
+            let l_lever = best_l.distance(l_el2);
+            if best_l_is_lower && l_lever >= 0.06 {
+                let wl = ((l_lever - 0.05) / 0.10).clamp(0.0, 1.0) * 0.65;
+                self.aim_bone_toward("LeftLowerArm", l_el2, best_l, best_l + sep, wl);
+            }
+            let r_lever = best_r.distance(r_el2);
+            if best_r_is_lower && r_lever >= 0.06 {
+                let wr = ((r_lever - 0.05) / 0.10).clamp(0.0, 1.0) * 0.65;
+                self.aim_bone_toward("RightLowerArm", r_el2, best_r, best_r - sep, wr);
+            }
             self.update_global_poses();
         }
     }
@@ -2925,8 +3172,8 @@ impl VrmAvatar {
 
         let d_kn = (l_kn - r_kn).length();
         let d_ft = (l_ft - r_ft).length();
-        let pen_kn = (0.115 - d_kn).max(0.0);
-        let pen_ft = (0.105 - d_ft).max(0.0);
+        let pen_kn = (0.110 - d_kn).max(0.0);
+        let pen_ft = (0.102 - d_ft).max(0.0);
         if pen_kn > 1e-4 || pen_ft > 1e-4 {
             let (pt_l, pt_r, pen) = if pen_kn >= pen_ft {
                 (l_kn, r_kn, pen_kn)
@@ -3025,7 +3272,7 @@ impl VrmAvatar {
             c.spine_p = self.global_pose[s].w_axis.truncate();
         }
 
-        if self.keytar_mode != KeytarMode::Hidden && self.bone_idx.contains_key("Spine") {
+        if self.is_keytar_worn_active() && self.bone_idx.contains_key("Spine") {
             c.check_keytar = true;
             let kt = self.get_keytar_current_frame_skel();
             c.kt_bx = kt.x_axis.truncate();
@@ -3318,7 +3565,11 @@ impl VrmAvatar {
     pub fn set_keytar_mode(&mut self, mode: KeytarMode) {
         self.keytar_mode = mode;
         match mode {
+            KeytarMode::Stand => {
+                self.keytar_pickup_target = 0.0;
+            }
             KeytarMode::Front | KeytarMode::Back => {
+                self.keytar_pickup_target = 1.0;
                 let t = if mode == KeytarMode::Back { 1.0 } else { 0.0 };
                 self.keytar_sling_t = t;
                 self.keytar_sling_target = t;
@@ -3337,6 +3588,7 @@ impl VrmAvatar {
     #[allow(dead_code)]
     pub fn set_keytar_mode_immediate(&mut self, mode: KeytarMode) {
         self.set_keytar_mode(mode);
+        self.keytar_pickup_t = self.keytar_pickup_target;
     }
 
     #[allow(dead_code)]
@@ -3438,64 +3690,141 @@ impl VrmAvatar {
     }
 
     pub fn apply_natural_pose(&mut self, breath_phase: f32, speaking: bool, cursor_yaw: f32, cursor_pitch: f32) {
-        let br = (breath_phase * 1.8).sin();
-        let sw = (breath_phase * 0.75).sin();
-        let speak_lift = if speaking { 1.5 + (breath_phase * 5.2).sin() * 1.2 } else { 0.0 };
+        let t = breath_phase;
+        let br = 0.72 * (t * 1.45).sin() + 0.28 * (t * 2.90 - 0.6).sin();
+        let sw = 0.65 * (t * 0.52).sin() + 0.35 * (t * 0.89 + 1.2).cos();
+        let w_shift = 0.18 + 0.24 * (t * 0.19).cos() + 0.06 * (t * 0.43 + 0.7).sin();
+        let r_load = ((w_shift + 1.0) * 0.5).clamp(0.0, 1.0);
+        let l_load = 1.0 - r_load;
+        let fidget = ((t * 0.37 + 0.4).sin().max(0.0)).powi(3);
+        let speak_lift = if speaking { 1.5 + (t * 5.2).sin() * 1.2 } else { 0.0 };
 
-        for b in [
-            "Hips", "Spine", "Neck",
-            "LeftUpperLeg", "RightUpperLeg", "LeftLowerLeg", "RightLowerLeg",
-            "LeftFoot", "RightFoot", "LeftToes", "RightToes",
-        ] {
-            self.set_skel_rot(b, Quat::IDENTITY);
-        }
+        let saccade_target = |tau: f32| -> (f32, f32, f32) {
+            let period = 3.8_f32;
+            let cyc = (tau / period).floor();
+            let frac = (tau / period - cyc).clamp(0.0, 1.0);
+            let s = (frac / 0.18).clamp(0.0, 1.0);
+            let u = s * s * (3.0 - 2.0 * s);
+            let sample = |k: f32| -> (f32, f32, f32) {
+                (
+                    (k * 2.17 + 0.3).sin() * 3.2 + (k * 4.91).cos() * 1.1,
+                    (k * 1.63 + 1.1).cos() * 1.6,
+                    (k * 1.31 + 0.7).sin() * 2.0,
+                )
+            };
+            let (y0, p0, r0) = sample(cyc - 1.0);
+            let (y1, p1, r1) = sample(cyc);
+            (y0 + (y1 - y0) * u, p0 + (p1 - p0) * u, r0 + (r1 - r0) * u)
+        };
+        let (eye_sac_y, eye_sac_p, _) = saccade_target(t);
+        let (head_yaw, head_pitch, head_tilt) = saccade_target(t - 0.35);
 
-        self.set_skel_rot("LeftShoulder", Quat::from_rotation_z((6.0 + br * 0.8_f32).to_radians()));
-        self.set_skel_rot("RightShoulder", Quat::from_rotation_z(-(6.0 + br * 0.8_f32).to_radians()));
+        let yxz_deg = |y: f32, x: f32, z: f32| -> Quat {
+            Quat::from_euler(glam::EulerRot::YXZ, y.to_radians(), x.to_radians(), z.to_radians())
+        };
+
+        // Contrapposto pelvis + poised closed feminine stance
+        self.set_skel_rot("Hips", yxz_deg(2.2 * w_shift + sw * 0.6, -0.5 + br * 0.25, 1.4 * w_shift));
+
+        self.set_skel_rot(
+            "LeftUpperLeg",
+            yxz_deg(2.2 + 1.4 * r_load, 1.0 + 3.2 * r_load, -1.4 * w_shift + 1.1),
+        );
+        self.set_skel_rot("LeftLowerLeg", Quat::from_rotation_x(-(2.2 + 5.0 * r_load).to_radians()));
+        self.set_skel_rot("LeftFoot", yxz_deg(0.0, 1.0 + 1.8 * r_load, -0.8));
+        self.set_skel_rot("LeftToes", Quat::IDENTITY);
+
+        self.set_skel_rot(
+            "RightUpperLeg",
+            yxz_deg(-(2.2 + 1.4 * l_load), 1.0 + 3.2 * l_load, -1.4 * w_shift - 1.1),
+        );
+        self.set_skel_rot("RightLowerLeg", Quat::from_rotation_x(-(2.2 + 5.0 * l_load).to_radians()));
+        self.set_skel_rot("RightFoot", yxz_deg(0.0, 1.0 + 1.8 * l_load, 0.8));
+        self.set_skel_rot("RightToes", Quat::IDENTITY);
+
+        // Upright S-curve spinal counterbalance + relaxed neck
+        self.set_skel_rot("Spine", yxz_deg(-1.3 * w_shift, 0.8 + br * 0.40, -1.2 * w_shift));
+        self.set_skel_rot("Chest", yxz_deg(-1.1 * w_shift + sw * 0.6, 0.5 + br * 0.85, -1.0 * w_shift));
+        self.set_skel_rot("UpperChest", yxz_deg(-0.7 * w_shift, 0.7 + br * 0.65, -0.4 * w_shift));
+
+        // Neck & Head follow gaze with 0.35s lag + subtle tilt
+        let head_nod = if speaking { (t * 4.2).sin() * 1.8 } else { br * 0.5 };
+        self.set_skel_rot(
+            "Neck",
+            yxz_deg(head_yaw * 0.40, 1.2 + head_pitch * 0.35, -0.9 * w_shift + head_tilt * 0.35),
+        );
+        self.set_skel_rot(
+            "Head",
+            yxz_deg(
+                head_yaw * 0.60 + sw * 1.0,
+                -0.6 + head_nod + head_pitch * 0.65,
+                -1.2 * w_shift + head_tilt * 0.65,
+            ),
+        );
+
+        // Relaxed natural shoulders & arms beside torso with gentle elbow bend and soft wrist drape
+        self.set_skel_rot(
+            "LeftShoulder",
+            yxz_deg(-1.2 + fidget * 0.8, 0.0, 4.5 + br * 0.55 - 0.8 * w_shift),
+        );
+        self.set_skel_rot(
+            "RightShoulder",
+            yxz_deg(1.2 - fidget * 0.6, 0.0, -(4.5 + br * 0.55 + 0.8 * w_shift)),
+        );
 
         self.set_skel_rot(
             "LeftUpperArm",
-            Quat::from_rotation_x((-2.0 + speak_lift * 0.5).to_radians())
-                * Quat::from_rotation_z((64.0 - br * 1.4 - speak_lift).to_radians()),
+            yxz_deg(
+                -1.0 + sw * 0.8,
+                1.8 + speak_lift * 0.4 + sw * 0.6,
+                63.0 - br * 0.8 - speak_lift + 1.0 * w_shift,
+            ),
         );
         self.set_skel_rot(
             "RightUpperArm",
-            Quat::from_rotation_x((-2.0 + speak_lift * 0.5).to_radians())
-                * Quat::from_rotation_z(-(64.0 - br * 1.4 - speak_lift).to_radians()),
+            yxz_deg(
+                1.2 - sw * 0.8 - fidget * 1.0,
+                1.6 + speak_lift * 0.5 - sw * 0.5,
+                -(62.5 - br * 0.8 - speak_lift * 0.9 - 0.9 * w_shift),
+            ),
         );
 
-        self.set_skel_rot("LeftLowerArm", Quat::from_rotation_y((-10.0 - speak_lift * 1.5).to_radians()));
-        self.set_skel_rot("RightLowerArm", Quat::from_rotation_y((10.0 + speak_lift * 1.5).to_radians()));
-
-        self.set_skel_rot("LeftHand", Quat::from_rotation_z(8.0_f32.to_radians()));
-        self.set_skel_rot("RightHand", Quat::from_rotation_z(-8.0_f32.to_radians()));
-
-        self.set_skel_rot("Chest", Quat::from_rotation_x((br * 1.2).to_radians()));
-        self.set_skel_rot("UpperChest", Quat::from_rotation_x((br * 0.8).to_radians()));
-
-        let head_nod = if speaking { (breath_phase * 4.2).sin() * 1.8 } else { br * 0.6 };
         self.set_skel_rot(
-            "Head",
-            Quat::from_rotation_y((sw * 2.5).to_radians())
-                * Quat::from_rotation_z(((breath_phase * 0.55).sin() * 1.8).to_radians())
-                * Quat::from_rotation_x(head_nod.to_radians()),
+            "LeftLowerArm",
+            yxz_deg(-7.5 - speak_lift * 1.6 - fidget * 1.8, -6.5, 0.0),
+        );
+        self.set_skel_rot(
+            "RightLowerArm",
+            yxz_deg(8.0 + speak_lift * 1.8 + (t * 0.61).sin() * 1.2, 6.5, 0.0),
         );
 
+        self.set_skel_rot("LeftHand", yxz_deg(-2.5, -4.0, -4.5));
+        self.set_skel_rot("RightHand", yxz_deg(2.5, 4.0, 4.5));
+
+        // Natural progressive finger cascade
+        let finger_curls = [
+            ("Index", 15.0_f32),
+            ("Middle", 21.0_f32),
+            ("Ring", 27.0_f32),
+            ("Little", 33.0_f32),
+        ];
         for side in ["Left", "Right"] {
             let sign_z = if side == "Left" { 1.0_f32 } else { -1.0_f32 };
-            for finger in ["Index", "Middle", "Ring", "Little"] {
-                let f_scale = if finger == "Index" { 0.85 } else if finger == "Little" { 1.15 } else { 1.0 };
+            let side_asym = if side == "Left" { 0.0_f32 } else { 1.8_f32 };
+            for &(finger, base_deg) in &finger_curls {
+                let curl = base_deg + side_asym + br * 1.5;
                 for seg in ["Proximal", "Intermediate", "Distal"] {
                     let bkey = format!("{side}{finger}{seg}");
-                    self.set_skel_rot(&bkey, Quat::from_rotation_z((sign_z * 20.0 * f_scale).to_radians()));
+                    self.set_skel_rot(&bkey, Quat::from_rotation_z((sign_z * curl).to_radians()));
                 }
             }
-            self.set_skel_rot(&format!("{side}ThumbProximal"), Quat::from_rotation_y((-sign_z * 14.0).to_radians()));
+            self.set_skel_rot(&format!("{side}ThumbProximal"), yxz_deg(-sign_z * 16.0, 0.0, sign_z * 8.0));
             self.set_skel_rot(&format!("{side}ThumbDistal"), Quat::from_rotation_y((-sign_z * 12.0).to_radians()));
         }
 
-        let gaze_yaw = (breath_phase * 1.9).sin() * 0.035 + (breath_phase * 4.7).sin() * 0.012 + cursor_yaw;
-        let gaze_pitch = (breath_phase * 1.4).cos() * 0.025 + cursor_pitch;
+        // Lead gaze (eyes precede head slightly)
+        let gaze_yaw = (eye_sac_y.to_radians() * 0.7 + (t * 3.9).sin() * 0.008 + cursor_yaw).clamp(-0.18, 0.18);
+        let gaze_pitch = (eye_sac_p.to_radians() * 0.7 + (t * 1.4).cos() * 0.010 + cursor_pitch).clamp(-0.12, 0.12);
         let q_eye = Quat::from_euler(glam::EulerRot::YXZ, gaze_yaw, gaze_pitch, 0.0);
         self.set_skel_rot("LeftEye", q_eye);
         self.set_skel_rot("RightEye", q_eye);
@@ -3758,7 +4087,7 @@ impl VrmAvatar {
         if self.bone_idx.contains_key("Spine") {
             let sp_frame = self.get_keytar_spine_frame();
             if self.keytar_mode != KeytarMode::Hidden {
-                let kt_world = root_m * self.get_keytar_current_frame_skel();
+                let kt_world = self.get_keytar_display_world_mat(root_m);
                 for (ki, prop) in self.keytar_prims.iter().enumerate() {
                     let slot = self.gpu_keytar_slot[ki];
                     if slot != 0 {
@@ -3830,7 +4159,7 @@ impl VrmAvatar {
             }
         }
 
-        if self.keytar_mode != KeytarMode::Hidden {
+        if self.is_keytar_worn_active() {
             for prop in &mut self.keytar_prims {
                 if prop.is_strap {
                     for (gv, dv) in prop.gpu_verts.iter_mut().zip(prop.dyn_verts.iter()) {
@@ -3878,30 +4207,36 @@ impl VrmAvatar {
                     .enumerate()
                     .map(|(ji, &node_idx)| root_m * self.global_pose[node_idx] * ibms[ji])
                     .collect();
+                let is_sleeves = self.primitives[pid].mesh_name == "IrohaWideSleeves";
                 let prim = &mut self.primitives[pid];
                 for i in 0..prim.rest_pos.len() {
                     let p = prim.rest_pos[i];
                     let n = prim.rest_norm[i];
                     let js = prim.joints[i];
                     let ws = prim.weights[i];
-                    let mut wp = Vec3::ZERO;
-                    let mut wn = Vec3::ZERO;
-                    let mut wsum = 0.0_f32;
-                    for k in 0..4 {
-                        let w = ws[k];
-                        if w > 0.0001 {
-                            let m = mats[js[k] as usize];
-                            wp += m.transform_point3(p) * w;
-                            wn += (Mat3::from_mat4(m) * n) * w;
-                            wsum += w;
+                    let (wp, wn) = if is_sleeves {
+                        skin_vertex_dqs(p, n, js, ws, &mats, root_m, root_rot)
+                    } else {
+                        let mut wp = Vec3::ZERO;
+                        let mut wn = Vec3::ZERO;
+                        let mut wsum = 0.0_f32;
+                        for k in 0..4 {
+                            let w = ws[k];
+                            if w > 0.0001 {
+                                let m = mats[js[k] as usize];
+                                wp += m.transform_point3(p) * w;
+                                wn += (Mat3::from_mat4(m) * n) * w;
+                                wsum += w;
+                            }
                         }
-                    }
-                    if wsum < 0.001 {
-                        wp = root_m.transform_point3(p);
-                        wn = root_rot * n;
-                    }
+                        if wsum < 0.001 {
+                            wp = root_m.transform_point3(p);
+                            wn = root_rot * n;
+                        }
+                        (wp, wn.normalize_or(Vec3::Y))
+                    };
                     prim.dyn_verts[i].pos = wp.to_array();
-                    prim.dyn_verts[i].normal = wn.normalize_or(Vec3::Y).to_array();
+                    prim.dyn_verts[i].normal = wn.to_array();
                 }
                 }
             }
@@ -3960,39 +4295,41 @@ impl VrmAvatar {
             .unwrap_or(0.0);
         let is_back = self.keytar_sling_t > 0.5;
 
-        let body_and_arm_pass = |wp: Vec3, is_left: bool, rest_ax: f32| -> Vec3 {
+        let body_and_arm_pass = |wp: Vec3, is_left: bool, rest_ax: f32, shell_off: f32| -> Vec3 {
             let mut out = wp;
             if is_left {
-                if let (Some(a), Some(b)) = (lua, lla) { out = push_tapered_capsule_v(out, a, b, 0.050, 0.049); }
-                if let (Some(a), Some(b)) = (lla, lha) { out = push_tapered_capsule_v(out, a, b, 0.049, 0.048); }
+                if let (Some(a), Some(b)) = (lua, lla) { out = push_tapered_capsule_v(out, a, b, 0.052 + shell_off, 0.050 + shell_off); }
+                if let Some(e) = lla { out = push_tapered_capsule_v(out, e, e, 0.051 + shell_off, 0.051 + shell_off); }
+                if let (Some(a), Some(b)) = (lla, lha) { out = push_tapered_capsule_v(out, a, b, 0.050 + shell_off, 0.048 + shell_off); }
             } else {
-                if let (Some(a), Some(b)) = (rua, rla) { out = push_tapered_capsule_v(out, a, b, 0.050, 0.049); }
-                if let (Some(a), Some(b)) = (rla, rha) { out = push_tapered_capsule_v(out, a, b, 0.049, 0.048); }
+                if let (Some(a), Some(b)) = (rua, rla) { out = push_tapered_capsule_v(out, a, b, 0.052 + shell_off, 0.050 + shell_off); }
+                if let Some(e) = rla { out = push_tapered_capsule_v(out, e, e, 0.051 + shell_off, 0.051 + shell_off); }
+                if let (Some(a), Some(b)) = (rla, rha) { out = push_tapered_capsule_v(out, a, b, 0.050 + shell_off, 0.048 + shell_off); }
             }
             if is_left {
-                if let (Some(a), Some(b)) = (rua, rla) { out = push_tapered_capsule_v(out, a, b, 0.056, 0.056); }
-                if let (Some(a), Some(b)) = (rla, rha) { out = push_tapered_capsule_v(out, a, b, 0.056, 0.052); }
+                if let (Some(a), Some(b)) = (rua, rla) { out = push_tapered_capsule_v(out, a, b, 0.056 + shell_off, 0.056 + shell_off); }
+                if let (Some(a), Some(b)) = (rla, rha) { out = push_tapered_capsule_v(out, a, b, 0.056 + shell_off, 0.052 + shell_off); }
             } else {
-                if let (Some(a), Some(b)) = (lua, lla) { out = push_tapered_capsule_v(out, a, b, 0.056, 0.056); }
-                if let (Some(a), Some(b)) = (lla, lha) { out = push_tapered_capsule_v(out, a, b, 0.056, 0.052); }
+                if let (Some(a), Some(b)) = (lua, lla) { out = push_tapered_capsule_v(out, a, b, 0.056 + shell_off, 0.056 + shell_off); }
+                if let (Some(a), Some(b)) = (lla, lha) { out = push_tapered_capsule_v(out, a, b, 0.056 + shell_off, 0.052 + shell_off); }
             }
             if rest_ax >= 0.175 {
                 if let (Some(a), Some(b)) = (hips, uchest) {
-                    out = push_tapered_capsule_v(out, a, b, 0.096, 0.096);
+                    out = push_tapered_capsule_v(out, a, b, 0.096 + shell_off, 0.096 + shell_off);
                 }
                 if let Some(hc) = head_c {
                     let d = out - hc;
                     let len = d.length();
-                    if len < 0.104 {
-                        out = hc + d.normalize_or(Vec3::Y) * 0.104;
+                    if len < 0.104 + shell_off {
+                        out = hc + d.normalize_or(Vec3::Y) * (0.104 + shell_off);
                     }
                 }
             }
             if let (Some(a), Some(b)) = (l_uleg, l_lleg) {
-                out = push_tapered_capsule_v(out, a, b, 0.074, 0.066);
+                out = push_tapered_capsule_v(out, a, b, 0.074 + shell_off, 0.066 + shell_off);
             }
             if let (Some(a), Some(b)) = (r_uleg, r_lleg) {
-                out = push_tapered_capsule_v(out, a, b, 0.074, 0.066);
+                out = push_tapered_capsule_v(out, a, b, 0.074 + shell_off, 0.066 + shell_off);
             }
             if let Some((mid, n_lr, w_sep)) = lr_sep {
                 let signed = (out - mid).dot(n_lr);
@@ -4005,21 +4342,23 @@ impl VrmAvatar {
             }
             for _ in 0..8 {
                 if is_left {
-                    if let (Some(a), Some(b)) = (lua, lla) { out = push_tapered_capsule_v(out, a, b, 0.0475, 0.0468); }
-                    if let (Some(a), Some(b)) = (lla, lha) { out = push_tapered_capsule_v(out, a, b, 0.0468, 0.0460); }
+                    if let (Some(a), Some(b)) = (lua, lla) { out = push_tapered_capsule_v(out, a, b, 0.052 + shell_off, 0.050 + shell_off); }
+                    if let Some(e) = lla { out = push_tapered_capsule_v(out, e, e, 0.051 + shell_off, 0.051 + shell_off); }
+                    if let (Some(a), Some(b)) = (lla, lha) { out = push_tapered_capsule_v(out, a, b, 0.050 + shell_off, 0.048 + shell_off); }
                 } else {
-                    if let (Some(a), Some(b)) = (rua, rla) { out = push_tapered_capsule_v(out, a, b, 0.0475, 0.0468); }
-                    if let (Some(a), Some(b)) = (rla, rha) { out = push_tapered_capsule_v(out, a, b, 0.0468, 0.0460); }
+                    if let (Some(a), Some(b)) = (rua, rla) { out = push_tapered_capsule_v(out, a, b, 0.052 + shell_off, 0.050 + shell_off); }
+                    if let Some(e) = rla { out = push_tapered_capsule_v(out, e, e, 0.051 + shell_off, 0.051 + shell_off); }
+                    if let (Some(a), Some(b)) = (rla, rha) { out = push_tapered_capsule_v(out, a, b, 0.050 + shell_off, 0.048 + shell_off); }
                 }
                 if rest_ax >= 0.175 {
                     if let (Some(a), Some(b)) = (hips, uchest) {
-                        out = push_tapered_capsule_v(out, a, b, 0.0928, 0.0928);
+                        out = push_tapered_capsule_v(out, a, b, 0.0928 + shell_off, 0.0928 + shell_off);
                     }
                     if let Some(hc) = head_c {
                         let d = out - hc;
                         let len = d.length();
-                        if len < 0.1008 {
-                            out = hc + d.normalize_or(Vec3::Y) * 0.1008;
+                        if len < 0.1008 + shell_off {
+                            out = hc + d.normalize_or(Vec3::Y) * (0.1008 + shell_off);
                         }
                     }
                 }
@@ -4032,30 +4371,39 @@ impl VrmAvatar {
                 continue;
             }
             if prim.mesh_name == "IrohaWideSleeves" {
+                if self.sleeve_sim.is_some() {
+                    // Pure XPBD ClothSim already solves arm/torso/head/keytar/self-collision
+                    // and concentric outer/inner shell thickness cleanly.
+                    continue;
+                }
+                let is_outer = prim.cloth_binding == Some((ClothZone::Sleeves, 0));
+                let shell_off = if is_outer { 0.003_f32 } else { 0.0_f32 };
+                let mut any_pushed = false;
                 for i in 0..prim.dyn_verts.len() {
                     let rest_ax = prim.rest_pos[i].x.abs();
-                    if rest_ax < 0.145 {
+                    if rest_ax < 0.125 {
                         continue;
                     }
                     let is_left = prim.rest_pos[i].x < 0.0;
-                    let mut wp = Vec3::from_array(prim.dyn_verts[i].pos);
+                    let orig_wp = Vec3::from_array(prim.dyn_verts[i].pos);
+                    let mut wp = orig_wp;
                     for _ in 0..2 {
-                        wp = body_and_arm_pass(wp, is_left, rest_ax);
+                        wp = body_and_arm_pass(wp, is_left, rest_ax, shell_off);
                         if let Some((kw, kinv, obbs)) = kt_world_pair {
                             let prefer_front = if is_left { z_l_arm < obbs[0].0.z } else { z_r_arm < obbs[0].0.z };
                             let pk = kinv.transform_point3(wp);
-                            let pk_out = push_out_of_keytar_pair(pk, obbs, 0.004, prefer_front);
+                            let pk_out = push_out_of_keytar_pair(pk, obbs, 0.004 + shell_off, prefer_front);
                             if pk_out != pk {
                                 wp = kw.transform_point3(pk_out);
                             }
                         }
                     }
-                    let wp_cand = body_and_arm_pass(wp, is_left, rest_ax);
+                    let wp_cand = body_and_arm_pass(wp, is_left, rest_ax, shell_off);
                     if let Some((kw, kinv, obbs)) = kt_world_pair {
                         let p_chk = kinv.transform_point3(wp_cand);
                         let in_kt = obbs.iter().any(|&(c, h)| {
                             let d = (p_chk - c).abs();
-                            d.x < h.x + 0.0005 && d.y < h.y + 0.0005 && d.z < h.z + 0.0005
+                            d.x < h.x + 0.0005 + shell_off && d.y < h.y + 0.0005 + shell_off && d.z < h.z + 0.0005 + shell_off
                         });
                         if !in_kt {
                             wp = wp_cand;
@@ -4064,32 +4412,34 @@ impl VrmAvatar {
                             let mut w_slide = wp_cand;
                             for _ in 0..5 {
                                 let pk_s = kinv.transform_point3(w_slide);
-                                let pk_o = push_out_of_keytar_pair(pk_s, obbs, 0.0008, prefer_front);
+                                let pk_o = push_out_of_keytar_pair(pk_s, obbs, 0.0008 + shell_off, prefer_front);
                                 if pk_o != pk_s {
                                     w_slide = kw.transform_point3(pk_o);
                                 }
                                 if is_left {
-                                    if let (Some(a), Some(b)) = (lua, lla) { w_slide = push_tapered_capsule_v(w_slide, a, b, 0.0478, 0.0472); }
-                                    if let (Some(a), Some(b)) = (lla, lha) { w_slide = push_tapered_capsule_v(w_slide, a, b, 0.0472, 0.0464); }
+                                    if let (Some(a), Some(b)) = (lua, lla) { w_slide = push_tapered_capsule_v(w_slide, a, b, 0.052 + shell_off, 0.050 + shell_off); }
+                                    if let Some(e) = lla { w_slide = push_tapered_capsule_v(w_slide, e, e, 0.051 + shell_off, 0.051 + shell_off); }
+                                    if let (Some(a), Some(b)) = (lla, lha) { w_slide = push_tapered_capsule_v(w_slide, a, b, 0.050 + shell_off, 0.048 + shell_off); }
                                 } else {
-                                    if let (Some(a), Some(b)) = (rua, rla) { w_slide = push_tapered_capsule_v(w_slide, a, b, 0.0478, 0.0472); }
-                                    if let (Some(a), Some(b)) = (rla, rha) { w_slide = push_tapered_capsule_v(w_slide, a, b, 0.0472, 0.0464); }
+                                    if let (Some(a), Some(b)) = (rua, rla) { w_slide = push_tapered_capsule_v(w_slide, a, b, 0.052 + shell_off, 0.050 + shell_off); }
+                                    if let Some(e) = rla { w_slide = push_tapered_capsule_v(w_slide, e, e, 0.051 + shell_off, 0.051 + shell_off); }
+                                    if let (Some(a), Some(b)) = (rla, rha) { w_slide = push_tapered_capsule_v(w_slide, a, b, 0.050 + shell_off, 0.048 + shell_off); }
                                 }
                                 if rest_ax >= 0.175 {
                                     if let (Some(a), Some(b)) = (hips, uchest) {
-                                        w_slide = push_tapered_capsule_v(w_slide, a, b, 0.0928, 0.0928);
+                                        w_slide = push_tapered_capsule_v(w_slide, a, b, 0.0928 + shell_off, 0.0928 + shell_off);
                                     }
                                     if let Some(hc) = head_c {
                                         let d = w_slide - hc;
                                         let len = d.length();
-                                        if len < 0.1008 {
-                                            w_slide = hc + d.normalize_or(Vec3::Y) * 0.1008;
+                                        if len < 0.1008 + shell_off {
+                                            w_slide = hc + d.normalize_or(Vec3::Y) * (0.1008 + shell_off);
                                         }
                                     }
                                 }
                             }
                             let pk_fin = kinv.transform_point3(w_slide);
-                            let pk_fin_o = push_out_of_keytar_pair(pk_fin, obbs, 0.0006, prefer_front);
+                            let pk_fin_o = push_out_of_keytar_pair(pk_fin, obbs, 0.0006 + shell_off, prefer_front);
                             if pk_fin_o != pk_fin {
                                 w_slide = kw.transform_point3(pk_fin_o);
                             }
@@ -4098,7 +4448,13 @@ impl VrmAvatar {
                     } else {
                         wp = wp_cand;
                     }
-                    prim.dyn_verts[i].pos = wp.to_array();
+                    if wp.distance_squared(orig_wp) > 1e-10 {
+                        any_pushed = true;
+                        prim.dyn_verts[i].pos = wp.to_array();
+                    }
+                }
+                if any_pushed {
+                    recompute_prim_smooth_normals(prim);
                 }
                 continue;
             }
@@ -4125,7 +4481,7 @@ impl VrmAvatar {
             }
         }
 
-        if self.bone_idx.contains_key("Spine") && self.keytar_mode != KeytarMode::Hidden {
+        if self.bone_idx.contains_key("Spine") && self.is_keytar_worn_active() {
             let sp_frame = self.get_keytar_spine_frame();
             let kt_strap_world = root_m * sp_frame;
             let kt_strap_rot = Mat3::from_mat4(kt_strap_world);
@@ -4216,6 +4572,7 @@ impl VrmAvatar {
             let has_morphs = mw.iter().any(|&w| w > 1e-4);
 
             if let Some(si) = prim.skin_idx {
+                let is_sleeves = prim.mesh_name == "IrohaWideSleeves";
                 let mats = &skin_mats[si];
                 for i in 0..prim.rest_pos.len() {
                     let mut p = prim.rest_pos[i];
@@ -4230,24 +4587,29 @@ impl VrmAvatar {
                     }
                     let js = prim.joints[i];
                     let ws = prim.weights[i];
-                    let mut wp = Vec3::ZERO;
-                    let mut wn = Vec3::ZERO;
-                    let mut wsum = 0.0_f32;
-                    for k in 0..4 {
-                        let w = ws[k];
-                        if w > 0.0001 {
-                            let m = mats[js[k] as usize];
-                            wp += m.transform_point3(p) * w;
-                            wn += (Mat3::from_mat4(m) * n) * w;
-                            wsum += w;
+                    let (wp, wn) = if is_sleeves {
+                        skin_vertex_dqs(p, n, js, ws, mats, root_m, root_rot)
+                    } else {
+                        let mut wp = Vec3::ZERO;
+                        let mut wn = Vec3::ZERO;
+                        let mut wsum = 0.0_f32;
+                        for k in 0..4 {
+                            let w = ws[k];
+                            if w > 0.0001 {
+                                let m = mats[js[k] as usize];
+                                wp += m.transform_point3(p) * w;
+                                wn += (Mat3::from_mat4(m) * n) * w;
+                                wsum += w;
+                            }
                         }
-                    }
-                    if wsum < 0.001 {
-                        wp = root_m.transform_point3(p);
-                        wn = root_rot * n;
-                    }
+                        if wsum < 0.001 {
+                            wp = root_m.transform_point3(p);
+                            wn = root_rot * n;
+                        }
+                        (wp, wn.normalize_or(Vec3::Y))
+                    };
                     prim.dyn_verts[i].pos = wp.to_array();
-                    prim.dyn_verts[i].normal = wn.normalize_or(Vec3::Y).to_array();
+                    prim.dyn_verts[i].normal = wn.to_array();
                 }
             } else {
                 let node_m = root_m * self.global_pose[prim.fixed_node.unwrap_or(0)];
@@ -4263,7 +4625,7 @@ impl VrmAvatar {
 
         // Update rigid Keytar & Accessories in dyn_verts for headless CPU geometry audits
         if self.bone_idx.contains_key("Spine") && self.keytar_mode != KeytarMode::Hidden {
-            let kt_world = root_m * self.get_keytar_current_frame_skel();
+            let kt_world = self.get_keytar_display_world_mat(root_m);
             for prop in &mut self.keytar_prims {
                 if prop.is_strap {
                     continue;
@@ -4332,8 +4694,8 @@ impl VrmAvatar {
             let r_el = self.global_pose[rl].w_axis.truncate();
             let r_ha = self.global_pose[rh].w_axis.truncate();
             let r_tip = r_ha + (r_ha - r_el).normalize_or_zero() * 0.105;
-            let l_caps = [(l_el, l_ha, 0.044_f32), (l_ha, l_tip, 0.040_f32)];
-            let r_caps = [(r_el, r_ha, 0.044_f32), (r_ha, r_tip, 0.040_f32)];
+            let l_caps = [(l_el, l_ha, 0.025_f32), (l_ha, l_tip, 0.019_f32)];
+            let r_caps = [(r_el, r_ha, 0.025_f32), (r_ha, r_tip, 0.019_f32)];
             for (la, lb, lr) in l_caps {
                 for (ra, rb, rr) in r_caps {
                     let (pl, pr) = seg_seg_closest_v(la, lb, ra, rb);
@@ -4440,6 +4802,11 @@ impl VrmAvatar {
                 continue;
             }
             if prim.mesh_name == "IrohaWideSleeves" {
+                if self.sleeve_sim.is_some() {
+                    // Pure XPBD ClothSim already solves arm/torso/head/keytar/self-collision
+                    // and concentric outer/inner shell thickness cleanly.
+                    continue;
+                }
                 for (i, v) in prim.dyn_verts.iter().enumerate() {
                     if prim.rest_pos[i].x.abs() < 0.175 {
                         continue;
@@ -4648,6 +5015,104 @@ fn seg_seg_closest_v(a0: Vec3, a1: Vec3, b0: Vec3, b1: Vec3) -> (Vec3, Vec3) {
 }
 
 #[inline]
+fn skin_vertex_dqs(
+    p: Vec3,
+    n: Vec3,
+    js: [u16; 4],
+    ws: [f32; 4],
+    mats: &[Mat4],
+    root_m: Mat4,
+    root_rot: Mat3,
+) -> (Vec3, Vec3) {
+    let mut q_sum = Quat::from_xyzw(0.0, 0.0, 0.0, 0.0);
+    let mut dq_sum = Quat::from_xyzw(0.0, 0.0, 0.0, 0.0);
+    let mut q_ref: Option<Quat> = None;
+    let mut w_tot = 0.0_f32;
+
+    for k in 0..4 {
+        let w = ws[k];
+        if w <= 1e-4 {
+            continue;
+        }
+        let m = mats[js[k] as usize];
+        let mut q = Quat::from_mat3(&Mat3::from_mat4(m)).normalize();
+        if let Some(qr) = q_ref {
+            if q.dot(qr) < 0.0 {
+                q = -q;
+            }
+        } else {
+            q_ref = Some(q);
+        }
+        let t = m.w_axis.truncate();
+        let tq = Quat::from_xyzw(t.x, t.y, t.z, 0.0);
+        let dq = (tq * q) * 0.5;
+        q_sum = Quat::from_xyzw(
+            q_sum.x + q.x * w,
+            q_sum.y + q.y * w,
+            q_sum.z + q.z * w,
+            q_sum.w + q.w * w,
+        );
+        dq_sum = Quat::from_xyzw(
+            dq_sum.x + dq.x * w,
+            dq_sum.y + dq.y * w,
+            dq_sum.z + dq.z * w,
+            dq_sum.w + dq.w * w,
+        );
+        w_tot += w;
+    }
+
+    if w_tot < 0.001 || q_sum.length_squared() < 1e-10 {
+        return (
+            root_m.transform_point3(p),
+            (root_rot * n).normalize_or(Vec3::Y),
+        );
+    }
+
+    let inv_len = q_sum.length().recip();
+    let q_fin = Quat::from_xyzw(
+        q_sum.x * inv_len,
+        q_sum.y * inv_len,
+        q_sum.z * inv_len,
+        q_sum.w * inv_len,
+    );
+    let dq_fin = Quat::from_xyzw(
+        dq_sum.x * inv_len,
+        dq_sum.y * inv_len,
+        dq_sum.z * inv_len,
+        dq_sum.w * inv_len,
+    );
+    let t_q = dq_fin * q_fin.conjugate();
+    let t_fin = Vec3::new(t_q.x, t_q.y, t_q.z) * 2.0;
+    (q_fin * p + t_fin, (q_fin * n).normalize_or(Vec3::Y))
+}
+
+fn recompute_prim_smooth_normals(prim: &mut SkinnedPrimitive) {
+    let n_v = prim.dyn_verts.len();
+    if n_v == 0 || prim.indices.len() < 3 {
+        return;
+    }
+    let mut acc = vec![Vec3::ZERO; n_v];
+    for tri in prim.indices.chunks_exact(3) {
+        let (i0, i1, i2) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
+        if i0 >= n_v || i1 >= n_v || i2 >= n_v {
+            continue;
+        }
+        let p0 = Vec3::from_array(prim.dyn_verts[i0].pos);
+        let p1 = Vec3::from_array(prim.dyn_verts[i1].pos);
+        let p2 = Vec3::from_array(prim.dyn_verts[i2].pos);
+        let fn_v = (p1 - p0).cross(p2 - p0);
+        acc[i0] += fn_v;
+        acc[i1] += fn_v;
+        acc[i2] += fn_v;
+    }
+    for i in 0..n_v {
+        let l2 = acc[i].length_squared();
+        if l2 > 1e-12 {
+            prim.dyn_verts[i].normal = (acc[i] * l2.sqrt().recip()).to_array();
+        }
+    }
+}
+
 fn push_tapered_capsule_v(p: Vec3, a: Vec3, b: Vec3, ra: f32, rb: f32) -> Vec3 {
     let ab = b - a;
     let l2 = ab.length_squared();
@@ -4742,6 +5207,56 @@ mod tests {
         let inside_arm = Vec3::new(-0.40, 1.31, 0.02);
         let pushed = push_tapered_capsule_v(inside_arm, a, b, 0.052, 0.048);
         assert!(seg_dist_v(pushed, a, b) >= 0.050 - 1e-4);
+    }
+
+    #[test]
+    fn dqs_sleeve_skinning_preserves_elbow_radius_and_shell_offset() {
+        let m0 = Mat4::IDENTITY;
+        let m1 = Mat4::from_rotation_z(90.0_f32.to_radians());
+        let mats = [m0, m1];
+        let p = Vec3::new(0.0, 0.06, 0.0);
+        let n = Vec3::Y;
+        let (wp_dqs, _) = skin_vertex_dqs(p, n, [0, 1, 0, 0], [0.5, 0.5, 0.0, 0.0], &mats, Mat4::IDENTITY, Mat3::IDENTITY);
+        // LBS at 90-deg bend pinches radius by cos(45) = 0.707; DQS preserves full 0.06 m radius
+        assert!(wp_dqs.length() >= 0.0595, "DQS must preserve arm radius without candy-wrapper pinch, got {}", wp_dqs.length());
+
+        let a = Vec3::new(-0.30, 1.30, 0.02);
+        let b = Vec3::new(-0.50, 1.30, 0.02);
+        let probe = Vec3::new(-0.40, 1.31, 0.02);
+        let p_in = push_tapered_capsule_v(probe, a, b, 0.050, 0.048);
+        let p_out = push_tapered_capsule_v(probe, a, b, 0.053, 0.051);
+        assert!(seg_dist_v(p_out, a, b) - seg_dist_v(p_in, a, b) >= 0.0029);
+    }
+
+    #[test]
+    fn loads_standard_gltf_glb_without_vrm_extension() {
+        let glb_path = std::path::Path::new("../avatar-godot/assets/models/iroha_pbr.glb");
+        let av = VrmAvatar::load(glb_path, None, None, KeytarMode::Front).expect("load standard glb");
+        for req in ["Hips", "Head", "LeftUpperArm", "RightUpperArm"] {
+            assert!(av.bone_idx.contains_key(req), "Missing humanoid bone {req}");
+        }
+        assert!(av.sleeve_sim.is_some(), "Expected XPBD sleeve_sim on iroha_pbr.glb");
+        assert!(av.skirt_sim.is_some(), "Expected XPBD skirt_sim on iroha_pbr.glb");
+        assert!(av.blend_map.contains_key("blink"), "Expected blink blendshape on iroha_pbr.glb");
+    }
+
+    #[test]
+    fn keytar_stand_mode_separates_prop_and_transitions_smoothly() {
+        let glb_path = std::path::Path::new("../avatar-godot/assets/models/iroha_pbr.glb");
+        let kt_path = std::path::Path::new("../avatar-godot/assets/models/iroha_keytar_forma.glb");
+        let mut av = VrmAvatar::load(glb_path, Some(kt_path), None, KeytarMode::Stand).expect("load glb");
+        av.apply_natural_pose(0.0, false, 0.0, 0.0);
+        av.update_global_poses();
+        assert!(!av.is_keytar_worn_active());
+        assert!(av.keytar_tilted_frame_skel().is_none(), "Stand mode should have zero body OBB interference");
+        let m_stand = av.get_keytar_display_world_mat(Mat4::IDENTITY);
+        assert!(m_stand.w_axis.x.abs() > 0.40, "Stand keytar should sit beside character, got {:?}", m_stand.w_axis);
+
+        av.set_keytar_mode(KeytarMode::Front);
+        for _ in 0..60 {
+            av.step_keytar_strap_physics_with_params(1.0 / 60.0, 9.81, 3.4);
+        }
+        assert!(av.keytar_pickup_t > 0.98 && av.is_keytar_worn_active());
     }
 
     #[test]
@@ -4872,6 +5387,30 @@ mod tests {
     }
 
     #[test]
+    fn keytar_sling_sweeps_around_character_left_side() {
+        let vrm_path = std::path::Path::new("../avatar-godot/assets/models/iroha_softcloth.vrm");
+        let kt_path = std::path::Path::new("../avatar-godot/assets/models/iroha_keytar_forma.glb");
+        let mut av = VrmAvatar::load(vrm_path, Some(kt_path), None, KeytarMode::Front).expect("load vrm");
+        av.apply_natural_pose(0.0, false, 0.0, 0.0);
+        av.update_global_poses();
+        let sp_inv = av.get_keytar_spine_frame().inverse();
+
+        let center_at = |av: &mut VrmAvatar, t_val: f32| -> Vec3 {
+            av.keytar_sling_t = t_val;
+            let kt_loc = sp_inv * av.keytar_tilted_frame_skel().expect("kt frame");
+            let c0 = Vec3::from_slice(&av.keytar_obb_defs()[0].0.to_array());
+            kt_loc.transform_point3(c0)
+        };
+
+        let c_front = center_at(&mut av, 0.0);
+        let c_mid = center_at(&mut av, 0.5);
+        let c_back = center_at(&mut av, 1.0);
+        assert!(c_front.z < -0.10, "Front keytar must be in front (-Z), got {c_front:?}");
+        assert!(c_mid.x < -0.25, "Mid-sling keytar must sweep around character LEFT (-X), got {c_mid:?}");
+        assert!(c_back.z > 0.10, "Back keytar must be behind back (+Z), got {c_back:?}");
+    }
+
+    #[test]
     fn obs_telemetry_extracts_valid_tactile_and_unit_quats() {
         let vrm_path = std::path::Path::new("../avatar-godot/assets/models/iroha_softcloth.vrm");
         let mut av = VrmAvatar::load(vrm_path, None, None, KeytarMode::Front).expect("load vrm");
@@ -4961,5 +5500,195 @@ mod tests {
         assert!(base_mid.distance(def_mid) >= 0.035, "strap did not pinch toward fingers: disp={}", base_mid.distance(def_mid));
         assert!(base_p0.distance(def_p0) < 1e-4, "pin 0 moved");
         assert!(base_p1.distance(def_p1) < 1e-4, "pin 1 moved");
+    }
+
+    #[test]
+    fn test_sleeve_settles_without_jitter_at_idle() {
+        let glb_path = std::path::Path::new("../avatar-godot/assets/models/iroha_pbr.glb");
+        let mut av = VrmAvatar::load(glb_path, None, None, KeytarMode::Stand).expect("load glb");
+        av.apply_natural_pose(0.0, false, 0.0, 0.0);
+        av.update_global_poses();
+        av.step_cloth_with_substeps(1.0 / 15.0, true, Some(4));
+
+        let mut prev_rpos = av.sleeve_sim.as_ref().unwrap().render_pos.clone();
+        let mut max_frame_jitter = 0.0_f32;
+        let mut worst_p = 0usize;
+        for f in 0..90 {
+            av.apply_natural_pose(0.0, false, 0.0, 0.0);
+            av.update_global_poses();
+            av.step_cloth_with_substeps(1.0 / 15.0, false, Some(4));
+            let cur_rpos = &av.sleeve_sim.as_ref().unwrap().render_pos;
+            if f >= 60 {
+                for (pi, (a, b)) in prev_rpos.iter().zip(cur_rpos.iter()).enumerate() {
+                    let d = a.distance(*b);
+                    if d > max_frame_jitter {
+                        max_frame_jitter = d;
+                        worst_p = pi;
+                    }
+                }
+            }
+            prev_rpos.copy_from_slice(cur_rpos);
+        }
+        let sim_ref = av.sleeve_sim.as_ref().unwrap();
+        assert!(
+            max_frame_jitter < 0.0012,
+            "Sleeve jittered at static idle: max_frame_jitter={max_frame_jitter:.5} m (worst_p={worst_p}, rest={:?}, pin={:.3})",
+            sim_ref.rest_pos[worst_p],
+            sim_ref.pin[worst_p]
+        );
+    }
+
+    #[test]
+    fn test_hand_compresses_wide_sleeve_without_pushing_hand_away() {
+        let glb_path = std::path::Path::new("../avatar-godot/assets/models/iroha_pbr.glb");
+        let mut av = VrmAvatar::load(glb_path, None, None, KeytarMode::Stand).expect("load glb");
+        av.apply_natural_pose(0.0, false, 0.0, 0.0);
+        av.update_global_poses();
+        av.step_cloth_with_substeps(1.0 / 30.0, true, Some(4));
+        for _ in 0..30 {
+            av.apply_natural_pose(0.0, false, 0.0, 0.0);
+            av.update_global_poses();
+            av.step_cloth_with_substeps(1.0 / 30.0, false, Some(4));
+        }
+
+        // Lift left arm forward (-Z) so wide sleeve hangs cleanly in front of torso, then snapshot
+        av.set_skel_rot("LeftShoulder", Quat::from_rotation_z(7.0_f32.to_radians()));
+        av.set_skel_rot(
+            "LeftUpperArm",
+            Quat::from_euler(glam::EulerRot::YXZ, -62.0_f32.to_radians(), 8.0_f32.to_radians(), 22.0_f32.to_radians()),
+        );
+        av.set_skel_rot(
+            "LeftLowerArm",
+            Quat::from_euler(glam::EulerRot::YXZ, -26.0_f32.to_radians(), 0.0, 0.0),
+        );
+        av.update_global_poses();
+        for _ in 0..30 {
+            av.step_cloth_with_substeps(1.0 / 30.0, false, Some(4));
+        }
+
+        let sim_before = av.sleeve_sim.as_ref().unwrap().pos.clone();
+        let ll = av.bone_idx["LeftLowerArm"];
+        let lh = av.bone_idx["LeftHand"];
+        let l_el = av.global_pose[ll].w_axis.truncate();
+        let l_ha = av.global_pose[lh].w_axis.truncate();
+
+        let sim = av.sleeve_sim.as_ref().unwrap();
+        let mut target_pt = Vec3::ZERO;
+        let mut best_bone_d = 0.085_f32;
+        let mut found = false;
+        for (p, &pt) in sim.pos.iter().enumerate() {
+            if sim.arm_side[p] == -1
+                && sim.pin[p] < 0.25
+                && pt.z < -0.20
+                && pt.y < l_ha.y - 0.05
+                && pt.x > -0.08
+            {
+                let bd = seg_dist_v(pt, l_el, l_ha);
+                if bd > best_bone_d {
+                    best_bone_d = bd;
+                    target_pt = pt + Vec3::new(-0.015, 0.0, 0.0);
+                    found = true;
+                }
+            }
+        }
+        assert!(found, "Expected free hanging left wide-sleeve pouch particle below left arm (l_el={l_el:?}, l_ha={l_ha:?})");
+
+        // Pre-align right arm forward, move right hand directly into left wide sleeve pouch
+        av.set_skel_rot(
+            "RightUpperArm",
+            Quat::from_euler(glam::EulerRot::YXZ, 55.0_f32.to_radians(), 8.0_f32.to_radians(), -38.0_f32.to_radians()),
+        );
+        av.set_skel_rot(
+            "RightLowerArm",
+            Quat::from_euler(glam::EulerRot::YXZ, 50.0_f32.to_radians(), 0.0, 0.0),
+        );
+        av.update_global_poses();
+        av.solve_two_bone_arm_ik("Right", target_pt, Vec3::new(0.7, -0.4, -0.3).normalize(), 1.0);
+        av.clamp_arm_anatomical_limits();
+        av.update_global_poses();
+        let rh = av.bone_idx["RightHand"];
+        let r_ha_before = av.global_pose[rh].w_axis.truncate();
+        assert!(
+            r_ha_before.distance(target_pt) < 0.06,
+            "Right hand failed to reach left sleeve pouch before collision check: dist={:.4} m",
+            r_ha_before.distance(target_pt)
+        );
+        av.resolve_arm_keytar_collisions();
+        av.update_global_poses();
+        let r_ha_after = av.global_pose[rh].w_axis.truncate();
+        let hand_push = r_ha_before.distance(r_ha_after);
+        assert!(
+            hand_push < 0.015,
+            "Hand was pushed away by sleeve forcefield: hand_push={hand_push:.4} m (l_el={l_el:?}, l_ha={l_ha:?}, target_pt={target_pt:?}, r_ha_before={r_ha_before:?}, r_ha_after={r_ha_after:?})"
+        );
+
+        for _ in 0..15 {
+            av.step_cloth_with_substeps(1.0 / 30.0, false, Some(4));
+        }
+        let sim_after = &av.sleeve_sim.as_ref().unwrap().pos;
+        let mut max_indent = 0.0_f32;
+        for (p, (a, b)) in sim_before.iter().zip(sim_after.iter()).enumerate() {
+            if sim_after.len() > p && a.distance(r_ha_after) < 0.14 {
+                max_indent = max_indent.max(a.distance(*b));
+            }
+        }
+        assert!(max_indent >= 0.015, "Wide sleeve did not compress/indent around hand: max_indent={max_indent:.4} m");
+    }
+
+    #[test]
+    fn test_chin_rest_thinking_pose_arms_do_not_lock_or_clip() {
+        let glb_path = std::path::Path::new("../avatar-godot/assets/models/iroha_pbr.glb");
+        let mut av = VrmAvatar::load(glb_path, None, None, KeytarMode::Stand).expect("load glb");
+        av.apply_natural_pose(0.0, false, 0.0, 0.0);
+        av.update_global_poses();
+        av.reset_arm_smoother();
+        av.smooth_arm_post_solve(1.0 / 30.0);
+
+        let targets = [
+            ("LeftShoulder", Quat::from_xyzw(-0.010, -0.161, 0.085, 0.983).normalize()),
+            ("LeftUpperArm", Quat::from_xyzw(0.067, -0.380, 0.568, 0.726).normalize()),
+            ("LeftLowerArm", Quat::from_xyzw(0.011, -0.933, -0.006, 0.359).normalize()),
+            ("LeftHand", Quat::from_xyzw(-0.253, -0.183, -0.438, 0.843).normalize()),
+            ("RightShoulder", Quat::from_xyzw(-0.055, 0.019, -0.122, 0.991).normalize()),
+            ("RightUpperArm", Quat::from_xyzw(-0.344, 0.714, -0.252, 0.555).normalize()),
+            ("RightLowerArm", Quat::from_xyzw(0.027, 0.575, 0.014, 0.818).normalize()),
+            ("RightHand", Quat::from_xyzw(-0.256, 0.130, -0.416, 0.863).normalize()),
+        ];
+
+        let dt = 1.0 / 30.0;
+        for f in 1..=60 {
+            let alpha = (f as f32 / 25.0).clamp(0.0, 1.0);
+            av.apply_natural_pose(0.0, false, 0.0, 0.0);
+            for &(bname, q_tgt) in &targets {
+                if let Some(&idx) = av.bone_idx.get(bname) {
+                    let q_base = (av.node_rest_r[idx].inverse() * av.node_r[idx]).normalize();
+                    let mut q_t = q_tgt;
+                    if q_base.dot(q_t) < 0.0 {
+                        q_t = -q_t;
+                    }
+                    av.set_skel_rot(bname, q_base.slerp(q_t, alpha).normalize());
+                }
+            }
+            av.update_global_poses();
+            av.resolve_arm_keytar_collisions();
+            av.smooth_arm_post_solve(dt);
+        }
+
+        let arm_pen = av.measure_self_collision_metrics()[0];
+        assert!(arm_pen <= 0.003, "Forearm/hand self-collision too high: {arm_pen:.4} m");
+
+        let l_sh = av.global_pose[av.bone_idx["LeftUpperArm"]].w_axis.truncate();
+        let l_el = av.global_pose[av.bone_idx["LeftLowerArm"]].w_axis.truncate();
+        let l_ha = av.global_pose[av.bone_idx["LeftHand"]].w_axis.truncate();
+        let r_el = av.global_pose[av.bone_idx["RightLowerArm"]].w_axis.truncate();
+        let r_ha = av.global_pose[av.bone_idx["RightHand"]].w_axis.truncate();
+        let hd = av.global_pose[av.bone_idx["Head"]].w_axis.truncate();
+
+        let (p_lu, p_rl) = seg_seg_closest_v(l_sh.lerp(l_el, 0.25), l_el, r_el, r_ha);
+        let d_lu_rl = p_lu.distance(p_rl);
+        assert!(d_lu_rl >= 0.050, "LeftUpperArm vs RightLowerArm hooked/clipped: d={d_lu_rl:.4} m");
+
+        let d_chin = l_ha.distance(hd);
+        assert!(d_chin < 0.24, "Left hand failed to reach near chin: d={d_chin:.4} m");
     }
 }

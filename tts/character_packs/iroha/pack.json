@@ -1,0 +1,37 @@
+{
+  "pack_id": "iroha",
+  "display_name": "Iroha (いろは)",
+  "subtitle": "日系虚拟吉他少女 · Piper-Plus 微调声线",
+  "backend": "piper_plus",
+  "language": "ja",
+  "voice_id": "iroha_ja",
+  "model_path": "daemon/models/iroha_piper/iroha_ja.onnx",
+  "config_path": "daemon/models/iroha_piper/config.json",
+  "dataset_dir": "tts/piper_iroha/dataset",
+  "sample_text": "今日も練習がんばろうね、先輩！",
+  "emotions": [
+    "neutral",
+    "happy",
+    "sad",
+    "angry",
+    "surprised"
+  ],
+  "tags": [
+    "Japanese",
+    "Piper-Plus",
+    "VITS",
+    "Trained"
+  ],
+  "params": {
+    "length_scale": 1.0,
+    "noise_scale": 0.22,
+    "noise_w": 0.35,
+    "volume": 0.85
+  },
+  "train_defaults": {
+    "epochs": 40,
+    "batch_size": 16,
+    "base_ckpt": "tsukuyomi_6lang"
+  },
+  "builtin": true
+}

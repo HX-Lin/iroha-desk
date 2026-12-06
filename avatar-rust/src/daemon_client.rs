@@ -4,6 +4,7 @@ use std::time::Duration;
 use tungstenite::Message;
 
 use crate::motion::MotionClip;
+use crate::physics::PhysicsParams;
 use crate::vrm::KeytarMode;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -26,6 +27,16 @@ pub enum DaemonEvent {
     },
     Listening(bool),
     KeytarMode(KeytarMode),
+    StudioCamera {
+        yaw: f32,
+        pitch: f32,
+        dist: f32,
+    },
+    StudioPhysics(PhysicsParams),
+    StudioImpulse {
+        kind: String,
+        magnitude: f32,
+    },
     Motion(MotionClip),
     ChatReplyDone {
         ok: bool,
@@ -82,6 +93,40 @@ pub fn parse_ws_message(raw: &str) -> Option<DaemonEvent> {
             let mode = v.get("mode").and_then(|x| x.as_str()).unwrap_or("front");
             Some(DaemonEvent::KeytarMode(KeytarMode::from_str(mode)))
         }
+        "studio_camera" => {
+            let yaw = v.get("yaw").and_then(|x| x.as_f64()).unwrap_or(0.0) as f32;
+            let pitch = v.get("pitch").and_then(|x| x.as_f64()).unwrap_or(0.08) as f32;
+            let dist = v.get("dist").and_then(|x| x.as_f64()).unwrap_or(2.05) as f32;
+            Some(DaemonEvent::StudioCamera { yaw, pitch, dist })
+        }
+        "studio_physics" => {
+            let def = PhysicsParams::default();
+            let get_f = |k: &str, d: f32| v.get(k).and_then(|x| x.as_f64()).map(|x| x as f32).unwrap_or(d);
+            let get_b = |k: &str, d: bool| v.get(k).and_then(|x| x.as_bool()).unwrap_or(d);
+            let p = PhysicsParams {
+                enabled: get_b("enabled", def.enabled),
+                kp: get_f("kp", def.kp),
+                kd: get_f("kd", def.kd),
+                torque_limit: get_f("torque_limit", def.torque_limit),
+                gravity: get_f("gravity", def.gravity),
+                body_mass: get_f("body_mass", def.body_mass),
+                keytar_mass: get_f("keytar_mass", def.keytar_mass),
+                floor_friction: get_f("floor_friction", def.floor_friction),
+                solref_tc: get_f("solref_tc", def.solref_tc),
+                show_floor: get_b("show_floor", def.show_floor),
+                show_com: get_b("show_com", def.show_com),
+                show_forces: get_b("show_forces", def.show_forces),
+                show_skeleton: get_b("show_skeleton", def.show_skeleton),
+                show_colliders: get_b("show_colliders", def.show_colliders),
+            }
+            .sanitized();
+            Some(DaemonEvent::StudioPhysics(p))
+        }
+        "studio_impulse" => {
+            let kind = v.get("kind").and_then(|x| x.as_str()).unwrap_or("drop").to_string();
+            let magnitude = v.get("magnitude").and_then(|x| x.as_f64()).unwrap_or(1.0) as f32;
+            Some(DaemonEvent::StudioImpulse { kind, magnitude })
+        }
         "motion" => MotionClip::from_json_value(&v).map(DaemonEvent::Motion),
         _ => None,
     }
@@ -94,6 +139,10 @@ pub struct DaemonClient {
 }
 
 impl DaemonClient {
+    pub fn try_recv(&self) -> Option<DaemonEvent> {
+        self.rx.try_recv().ok()
+    }
+
     pub fn connect(ws_url: String, api_base_url: String) -> Self {
         let (tx, rx) = mpsc::channel();
         let ws_tx = tx.clone();

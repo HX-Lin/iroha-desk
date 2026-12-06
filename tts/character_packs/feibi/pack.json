@@ -1,0 +1,36 @@
+{
+  "pack_id": "feibi",
+  "display_name": "Feibi (菲比)",
+  "subtitle": "v2ProPlus 参考音频角色包 · 中文 / 情感参考",
+  "backend": "gpt_sovits_v2pro",
+  "language": "zh",
+  "voice_id": "feibi_v2pro",
+  "model_path": "tts/CharacterModels/v2ProPlus/feibi/tts_models",
+  "config_path": "tts/CharacterModels/v2ProPlus/feibi/prompt_wav.json",
+  "dataset_dir": "tts/CharacterModels/v2ProPlus/feibi/prompt_wav",
+  "sample_text": "你好呀，今天也要一起加油演奏哦！",
+  "emotions": [
+    "neutral",
+    "happy",
+    "sad",
+    "angry"
+  ],
+  "tags": [
+    "Chinese",
+    "v2ProPlus",
+    "Reference",
+    "Zero-Shot"
+  ],
+  "params": {
+    "length_scale": 1.0,
+    "noise_scale": 0.3,
+    "noise_w": 0.4,
+    "volume": 0.9
+  },
+  "train_defaults": {
+    "epochs": 20,
+    "batch_size": 8,
+    "base_ckpt": "v2ProPlus"
+  },
+  "builtin": true
+}

@@ -347,7 +347,7 @@ def optimize_vrm(src_path: Path, dst_path: Path) -> None:
     ax = np.abs(pos[:, 0])
     y = pos[:, 1]
     in_torso = (y >= 0.97) & (y <= 1.31) & (ax < 0.145)
-    in_sleeve_arm = (ax >= 0.145) & (ax <= 0.435) & (y >= 1.21) & (y <= 1.375)
+    in_sleeve_arm = (ax >= 0.145) & (ax <= 0.475) & (y >= 1.21) & (y <= 1.375)
     cull_v = in_torso | in_sleeve_arm
     keep_skin_mask = ~cull_v[skin_tris].all(axis=1)
     kept_skin_tris = skin_tris[keep_skin_mask].astype(np.uint32)
@@ -400,6 +400,7 @@ def optimize_vrm(src_path: Path, dst_path: Path) -> None:
                 skirt_j2_idx.append(j_idx)
 
     all_ibm = np.concatenate([old_ibm, np.stack(new_ibms, axis=0)], axis=0).astype(np.float32)
+    body_skin["inverseBindMatrices"] = append_accessor(gltf, bin_data, all_ibm, "MAT4")
 
     vrm_ext = gltf["extensions"]["VRM"]
     vrm_ext["secondaryAnimation"]["boneGroups"].append(
@@ -417,63 +418,8 @@ def optimize_vrm(src_path: Path, dst_path: Path) -> None:
     )
 
     # -------------------------------------------------------------------------
-    # 2b. Add 6 multi-segment Kimono Sleeve SpringBone chains (3 per arm)
+    # 2b. Arm skin joints for pure XPBD WideSleeves (no SpringBone sticks!)
     # -------------------------------------------------------------------------
-    # Note: in iroha.vrm, Left arm is at x < 0 (-0.0871..-0.5148), Right arm is at x > 0 (+0.0871..+0.5148)
-    sleeve_chain_specs = [
-        # (chain_idx, parent_suffix, x_abs, [(y, z), ...] for seg0, seg1, seg2, end)
-        (0, "UpperArm", 0.210, [(1.276, 0.072), (1.242, 0.162), (1.206, 0.252), (1.182, 0.312)]),
-        (1, "LowerArm", 0.340, [(1.276, 0.072), (1.242, 0.162), (1.204, 0.252), (1.180, 0.312)]),
-        (2, "LowerArm", 0.460, [(1.276, 0.072), (1.242, 0.162), (1.204, 0.252), (1.180, 0.312)]),
-    ]
-    sleeve_root_nodes: list[int] = []
-    # sleeve_chain_joints[side][k] = [j_seg0, j_seg1, j_seg2] (skin joint indices)
-    sleeve_chain_joints: dict[str, list[list[int]]] = {"L": [], "R": []}
-    sleeve_ibms: list[np.ndarray] = []
-
-    for side, sx in [("L", -1.0), ("R", 1.0)]:
-        for k, parent_suffix, x_abs, yz_pts in sleeve_chain_specs:
-            p_name = f"J_Bip_{side}_{parent_suffix}"
-            p_node_idx = name_to_node[p_name]
-            p_world = compute_node_world_pos(nodes, p_node_idx, parent)
-            w_pts = [np.array([sx * x_abs, py, pz], dtype=np.float64) for py, pz in yz_pts]
-
-            base_idx = len(nodes)
-            n0, n1, n2, n_end = base_idx, base_idx + 1, base_idx + 2, base_idx + 3
-            nodes.append({"name": f"J_Sec_Sleeve_{side}_{k}_0", "translation": (w_pts[0] - p_world).tolist(), "children": [n1]})
-            nodes.append({"name": f"J_Sec_Sleeve_{side}_{k}_1", "translation": (w_pts[1] - w_pts[0]).tolist(), "children": [n2]})
-            nodes.append({"name": f"J_Sec_Sleeve_{side}_{k}_2", "translation": (w_pts[2] - w_pts[1]).tolist(), "children": [n_end]})
-            nodes.append({"name": f"J_Sec_Sleeve_{side}_{k}_end", "translation": (w_pts[3] - w_pts[2]).tolist()})
-            nodes[p_node_idx].setdefault("children", []).append(n0)
-            sleeve_root_nodes.append(n0)
-
-            chain_js: list[int] = []
-            for n_idx, wp in [(n0, w_pts[0]), (n1, w_pts[1]), (n2, w_pts[2])]:
-                j_idx = len(body_skin["joints"])
-                body_skin["joints"].append(n_idx)
-                ibm = np.eye(4, dtype=np.float32)
-                ibm[3, :3] = -wp.astype(np.float32)
-                sleeve_ibms.append(ibm)
-                chain_js.append(j_idx)
-            sleeve_chain_joints[side].append(chain_js)
-
-    all_ibm = np.concatenate([all_ibm, np.stack(sleeve_ibms, axis=0)], axis=0).astype(np.float32)
-    body_skin["inverseBindMatrices"] = append_accessor(gltf, bin_data, all_ibm, "MAT4")
-
-    vrm_ext["secondaryAnimation"]["boneGroups"].append(
-        {
-            "comment": "WideSleeves",
-            "stiffiness": 0.26,
-            "gravityPower": 1.45,
-            "gravityDir": {"x": 0.0, "y": -1.0, "z": 0.0},
-            "dragForce": 0.48,
-            "center": -1,
-            "hitRadius": 0.024,
-            "bones": sleeve_root_nodes,
-            "colliderGroups": [],
-        }
-    )
-
     arm_skin_joints = {
         side: (
             body_skin["joints"].index(name_to_node[f"J_Bip_{side}_UpperArm"]),
@@ -545,7 +491,7 @@ def optimize_vrm(src_path: Path, dst_path: Path) -> None:
     overwrite_accessor(gltf, bin_data, p0_attrs["JOINTS_0"], joints)
     overwrite_accessor(gltf, bin_data, p0_attrs["WEIGHTS_0"], weights)
 
-    # 3b. Slim puffy inner fitted sleeve (Prim[10]) so it stays strictly inside wide sleeves
+    # 3b. Taper puffy inner fitted sleeve (Prim[10]) so it stays strictly inside wide sleeves
     prim10 = body_mesh["primitives"][10]
     t10 = read_accessor(gltf, bin_data, prim10["indices"]).reshape(-1, 3)
     v10 = np.unique(t10)
@@ -558,20 +504,22 @@ def optimize_vrm(src_path: Path, dst_path: Path) -> None:
     for vi in v10_excl:
         px, py, pz = float(pos[vi, 0]), float(pos[vi, 1]), float(pos[vi, 2])
         ax_v = abs(px)
-        if 0.13 <= ax_v <= 0.49 and py > 1.15:
+        if 0.115 <= ax_v <= 0.525 and py > 1.15:
             dy = py - 1.2984
             dz = pz - 0.0183
             r = math.sqrt(dy * dy + dz * dz)
-            if r > 0.047:
-                t_sh = max(0.0, min(1.0, (ax_v - 0.13) / 0.04))
-                t_wr = max(0.0, min(1.0, (0.49 - ax_v) / 0.03))
-                blend = min(t_sh, t_wr)
-                target_r = r * (1.0 - blend) + 0.047 * blend
+            t_arm = max(0.0, min(1.0, (ax_v - 0.14) / (0.50 - 0.14)))
+            r_cap = 0.045 - 0.010 * t_arm
+            if r > r_cap:
+                t_sh = _smoothstep(0.115, 0.145, ax_v)
+                target_r = r * (1.0 - t_sh) + r_cap * t_sh
                 scale = target_r / r
                 pos[vi, 1] = 1.2984 + dy * scale
                 pos[vi, 2] = 0.0183 + dz * scale
                 slimmed_inner += 1
+    norm = compute_smooth_normals(pos, t10, norm)
     overwrite_accessor(gltf, bin_data, p0_attrs["POSITION"], pos)
+    overwrite_accessor(gltf, bin_data, p0_attrs["NORMAL"], norm)
 
     # Compact extracted sleeve mesh (Mesh[4]: IrohaWideSleeves)
     sl_used = np.unique(np.concatenate([t1_sleeve.reshape(-1), t8.reshape(-1)]))
@@ -586,110 +534,57 @@ def optimize_vrm(src_path: Path, dst_path: Path) -> None:
     t_outer_local = remap[t1_sleeve].astype(np.uint32)
     t_inner_local = remap[t8].astype(np.uint32)
 
+    # 1->4 surface subdivision on IrohaWideSleeves for smooth silhouettes & draping
+    sl_pos, sl_norm, sl_uv, sl_j, sl_w, [t_outer_local, t_inner_local] = subdivide_surface_1to4(
+        sl_pos, sl_norm, sl_uv, sl_j, sl_w, [t_outer_local, t_inner_local]
+    )
+    outer_v = set(np.unique(t_outer_local).tolist())
+    inner_v = set(np.unique(t_inner_local).tolist())
+
+    # 3-pass Taubin smoothing + concentric 3mm outer/inner shell separation on wide sleeves
+    sl_free = np.abs(sl_pos[:, 0]) > 0.165
+    sl_pos = taubin_smooth(sl_pos, [t_outer_local, t_inner_local], sl_free, iters=3, lam=0.35, mu=-0.36)
+
     pushed_outer = 0
     for si in range(len(sl_pos)):
         px, py, pz = float(sl_pos[si, 0]), float(sl_pos[si, 1]), float(sl_pos[si, 2])
         ax_v = abs(px)
-        if ax_v >= 0.14:
+        if ax_v >= 0.155:
             dy = py - 1.2984
             dz = pz - 0.0183
             r = math.sqrt(dy * dy + dz * dz)
-            t_r = max(0.0, min(1.0, (ax_v - 0.14) / 0.08))
-            min_r = 0.056 + (0.068 - 0.056) * t_r
+            t_sh = _smoothstep(0.155, 0.210, ax_v)
+            t_r = max(0.0, min(1.0, (ax_v - 0.155) / 0.205))
+            min_r_inner = 0.059 + (0.072 - 0.059) * t_r
+            is_outer_only = (si in outer_v) and (si not in inner_v)
+            min_r = (min_r_inner + (0.003 if is_outer_only else 0.0)) * t_sh
             if 1e-5 < r < min_r:
                 sc = min_r / r
                 dy *= sc
                 dz *= sc
-                pushed_outer += 1
+                if is_outer_only:
+                    pushed_outer += 1
             if dz > 0.14:
                 dz = 0.14 + (dz - 0.14) * 0.72
             sl_pos[si, 1] = 1.2984 + dy
             sl_pos[si, 2] = 0.0183 + dz
 
-    # 2-pass Taubin smoothing + strict arm radial clearance on wide sleeves
-    sl_free = np.abs(sl_pos[:, 0]) > 0.20
-    sl_pos = taubin_smooth(sl_pos, [t_outer_local, t_inner_local], sl_free, iters=2, lam=0.35, mu=-0.36)
-    for si in range(len(sl_pos)):
-        ax_v = abs(float(sl_pos[si, 0]))
-        if ax_v >= 0.20:
-            dy = float(sl_pos[si, 1]) - 1.2984
-            dz = float(sl_pos[si, 2]) - 0.0183
-            r = math.sqrt(dy * dy + dz * dz)
-            if 1e-5 < r < 0.068:
-                sc = 0.068 / r
-                sl_pos[si, 1] = 1.2984 + dy * sc
-                sl_pos[si, 2] = 0.0183 + dz * sc
-
     # Recompute clean smooth normals for IrohaWideSleeves (outer shell + inner lining)
     sl_norm = compute_smooth_normals(sl_pos, t_inner_local, sl_norm)
     sl_norm = compute_smooth_normals(sl_pos, t_outer_local, sl_norm)
 
-    # Smooth spatial skinning across (UpperArm, LowerArm) and the 3 SpringBone chains per side.
-    # Purely spatial weighting ensures outer fabric and inner dark lining move identically!
-    chain_centers = [0.210, 0.340, 0.460]
+    # Pure arm-anchored spatial skinning for XPBD ClothSim (keeps shoulder |x|<0.155 welded to torso)
     reweighted_sleeve_verts = 0
     for si in range(len(sl_pos)):
-        px, py, pz = float(sl_pos[si, 0]), float(sl_pos[si, 1]), float(sl_pos[si, 2])
+        px = float(sl_pos[si, 0])
         ax_v = abs(px)
-        if ax_v < 0.135:
+        if ax_v < 0.155:
             continue
         side = "L" if px < 0.0 else "R"
         j_upper, j_lower = arm_skin_joints[side]
-        c_joints = sleeve_chain_joints[side]
-
-        dy = py - 1.2984
-        dz = pz - 0.0183
-        t_arm = _smoothstep(0.255, 0.355, ax_v)
-
-        # Pouch blend: 0 on arm tube, 1 along hanging kimono pouch (+Z / -Y)
-        pouch_dist = max(dz - 0.045, (-dy - 0.055) * 0.85)
-        w_pouch = _smoothstep(0.0, 0.105, pouch_dist) * _smoothstep(0.145, 0.215, ax_v)
-
-        if w_pouch < 0.005:
-            sl_j[si] = np.array([j_upper, j_lower, 0, 0], dtype=np.uint16)
-            sl_w[si] = np.array([1.0 - t_arm, t_arm, 0.0, 0.0], dtype=np.float32)
-            reweighted_sleeve_verts += 1
-            continue
-
-        # Longitudinal chain pair (k_a, k_b)
-        if ax_v <= chain_centers[1]:
-            k_a, k_b = 0, 1
-            wb = _smoothstep(chain_centers[0], chain_centers[1], ax_v)
-        else:
-            k_a, k_b = 1, 2
-            wb = _smoothstep(chain_centers[1], chain_centers[2], ax_v)
-        wa = 1.0 - wb
-
-        # Depth segment along pouch (u in [0, 1] -> seg0..seg1..seg2)
-        u_depth = max(0.0, min(1.0, (dz - 0.060) / 0.220))
-        if u_depth <= 0.5:
-            s_lo, s_hi = 0, 1
-            ts = u_depth * 2.0
-        else:
-            s_lo, s_hi = 1, 2
-            ts = (u_depth - 0.5) * 2.0
-
-        cand: dict[int, float] = {}
-        for ji, w in [
-            (j_upper, (1.0 - w_pouch) * (1.0 - t_arm)),
-            (j_lower, (1.0 - w_pouch) * t_arm),
-            (c_joints[k_a][s_lo], w_pouch * wa * (1.0 - ts)),
-            (c_joints[k_a][s_hi], w_pouch * wa * ts),
-            (c_joints[k_b][s_lo], w_pouch * wb * (1.0 - ts)),
-            (c_joints[k_b][s_hi], w_pouch * wb * ts),
-        ]:
-            if w > 1e-5:
-                cand[ji] = cand.get(ji, 0.0) + w
-
-        top4 = sorted(cand.items(), key=lambda x: -x[1])[:4]
-        tot_w = sum(w for _, w in top4) + 1e-9
-        j_out = np.zeros(4, dtype=np.uint16)
-        w_out = np.zeros(4, dtype=np.float32)
-        for idx, (ji, w) in enumerate(top4):
-            j_out[idx] = ji
-            w_out[idx] = w / tot_w
-        sl_j[si] = j_out
-        sl_w[si] = w_out
+        t_arm = _smoothstep(0.24, 0.36, ax_v)
+        sl_j[si] = np.array([j_upper, j_lower, 0, 0], dtype=np.uint16)
+        sl_w[si] = np.array([1.0 - t_arm, t_arm, 0.0, 0.0], dtype=np.float32)
         reweighted_sleeve_verts += 1
 
     sl_pos_acc = append_accessor(gltf, bin_data, sl_pos, "VEC3", target=34962, with_minmax=True)
@@ -732,15 +627,26 @@ def optimize_vrm(src_path: Path, dst_path: Path) -> None:
     sk_remap = np.full(len(pos), -1, dtype=np.int32)
     sk_remap[sk_used] = np.arange(len(sk_used), dtype=np.int32)
     sk_pos = pos[sk_used].copy()
+    sk_norm = norm[sk_used].copy()
+    sk_uv = uv[sk_used].copy()
+    sk_j = joints[sk_used].copy()
+    sk_w = weights[sk_used].copy()
     sk_tris_local = [sk_remap[t].astype(np.uint32) for _, t in sk_tris_by_mat]
-    sk_free = sk_pos[:, 1] < 0.90
-    sk_pos = taubin_smooth(sk_pos, sk_tris_local, sk_free, iters=1, lam=0.30, mu=-0.31)
+
+    # 1->4 surface subdivision on IrohaSoftSkirt + Taubin smoothing + smooth normals
+    sk_pos, sk_norm, sk_uv, sk_j, sk_w, sk_tris_local = subdivide_surface_1to4(
+        sk_pos, sk_norm, sk_uv, sk_j, sk_w, sk_tris_local
+    )
+    sk_free = sk_pos[:, 1] < 0.91
+    sk_pos = taubin_smooth(sk_pos, sk_tris_local, sk_free, iters=2, lam=0.32, mu=-0.33)
+    sk_all_tris = np.concatenate(sk_tris_local, axis=0)
+    sk_norm = compute_smooth_normals(sk_pos, sk_all_tris, sk_norm)
 
     sk_pos_acc = append_accessor(gltf, bin_data, sk_pos, "VEC3", target=34962, with_minmax=True)
-    sk_norm_acc = append_accessor(gltf, bin_data, norm[sk_used], "VEC3", target=34962)
-    sk_uv_acc = append_accessor(gltf, bin_data, uv[sk_used], "VEC2", target=34962)
-    sk_j_acc = append_accessor(gltf, bin_data, joints[sk_used], "VEC4", target=34962)
-    sk_w_acc = append_accessor(gltf, bin_data, weights[sk_used], "VEC4", target=34962)
+    sk_norm_acc = append_accessor(gltf, bin_data, sk_norm, "VEC3", target=34962)
+    sk_uv_acc = append_accessor(gltf, bin_data, sk_uv, "VEC2", target=34962)
+    sk_j_acc = append_accessor(gltf, bin_data, sk_j, "VEC4", target=34962)
+    sk_w_acc = append_accessor(gltf, bin_data, sk_w, "VEC4", target=34962)
     sk_attrs = {
         "POSITION": sk_pos_acc,
         "NORMAL": sk_norm_acc,
@@ -802,7 +708,7 @@ def optimize_vrm(src_path: Path, dst_path: Path) -> None:
     print(f"Optimized VRM saved -> {dst_path} ({dst_path.stat().st_size / 1e6:.2f} MB)")
     print(f"  Culled interior skin tris : {culled_count}")
     print(f"  Added SoftSkirt chains    : 8 chains (24 bones), reweighted {reweighted_skirt_verts} hem verts")
-    print(f"  Added WideSleeves chains  : 6 chains (18 bones), reweighted {reweighted_sleeve_verts} sleeve verts")
+    print(f"  Pure XPBD WideSleeves     : reweighted {reweighted_sleeve_verts} sleeve verts (no SpringBone sticks)")
     print(f"  Anime face normals        : {smoothed_face_normals} verts smoothed")
     print(f"  Slimmed InnerSleeve verts : {slimmed_inner} (forearm max_r={r10_max:.4f}m)")
     print(f"  Detached IrohaWideSleeves : {len(sl_pos)} verts ({pushed_outer} pushed out, forearm min_r={rsl_min:.4f}m), {len(t_outer_local)} outer + {len(t_inner_local)} inner tris")
