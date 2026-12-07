@@ -164,9 +164,9 @@ class StudioCameraRequest(BaseModel):
 
 class StudioPhysicsRequest(BaseModel):
     enabled: bool = True
-    kp: float = 140.0
-    kd: float = 18.0
-    torque_limit: float = 65.0
+    kp: float = 240.0
+    kd: float = 11.0
+    torque_limit: float = 95.0
     gravity: float = 9.81
     body_mass: float = 52.0
     keytar_mass: float = 3.4
@@ -214,7 +214,7 @@ class PlannerSequenceRequest(BaseModel):
 
 class DatasetGenerateRequest(BaseModel):
     prompt: str
-    intent: str = "wave"
+    intent: str = "custom"
     emotion_id: int = 0
     duration_sec: float = 3.2
     num_seeds: int = 1
@@ -1511,7 +1511,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         existing.append(
             {
                 "id": prompt_id,
-                "intent": req.intent.strip() or "wave",
+                "intent": req.intent.strip() or "custom",
                 "emotion_id": max(0, min(3, int(req.emotion_id))),
                 "duration_sec": max(1.8, min(5.0, float(req.duration_sec))),
                 "prompt": en_prompt,

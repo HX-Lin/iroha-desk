@@ -43,9 +43,9 @@ impl Default for PhysicsParams {
     fn default() -> Self {
         Self {
             enabled: true,
-            kp: 140.0,
-            kd: 18.0,
-            torque_limit: 65.0,
+            kp: 240.0,
+            kd: 11.0,
+            torque_limit: 95.0,
             gravity: 9.81,
             body_mass: BODY_MASS_KG,
             keytar_mass: 3.4,
@@ -135,31 +135,31 @@ struct BoneTemplate {
 }
 
 const BONE_TEMPLATES: [BoneTemplate; 22] = [
-    BoneTemplate { name: "Hips", parent_name: None, fallback_parent: None, mass: 11.0, diag_inertia: Vec3::splat(0.22), kp_scale: 1.25, kd_scale: 1.15, t_scale: 1.6, min_inertia: 0.04, max_err: 1.2 },
-    BoneTemplate { name: "Spine", parent_name: Some("Hips"), fallback_parent: None, mass: 8.5, diag_inertia: Vec3::splat(0.16), kp_scale: 1.15, kd_scale: 1.10, t_scale: 1.4, min_inertia: 0.04, max_err: 1.2 },
-    BoneTemplate { name: "Chest", parent_name: Some("Spine"), fallback_parent: Some("Hips"), mass: 7.5, diag_inertia: Vec3::splat(0.14), kp_scale: 1.10, kd_scale: 1.05, t_scale: 1.3, min_inertia: 0.04, max_err: 1.2 },
-    BoneTemplate { name: "UpperChest", parent_name: Some("Chest"), fallback_parent: Some("Spine"), mass: 3.5, diag_inertia: Vec3::splat(0.08), kp_scale: 1.0, kd_scale: 1.0, t_scale: 1.0, min_inertia: 0.04, max_err: 1.2 },
-    BoneTemplate { name: "Neck", parent_name: Some("UpperChest"), fallback_parent: Some("Chest"), mass: 1.2, diag_inertia: Vec3::splat(0.025), kp_scale: 0.90, kd_scale: 0.95, t_scale: 0.45, min_inertia: 0.04, max_err: 1.2 },
-    BoneTemplate { name: "Head", parent_name: Some("Neck"), fallback_parent: Some("Chest"), mass: 4.2, diag_inertia: Vec3::splat(0.045), kp_scale: 0.85, kd_scale: 0.95, t_scale: 0.65, min_inertia: 0.04, max_err: 1.2 },
-    BoneTemplate { name: "LeftShoulder", parent_name: Some("UpperChest"), fallback_parent: Some("Chest"), mass: 1.1, diag_inertia: Vec3::splat(0.03), kp_scale: 1.0, kd_scale: 1.0, t_scale: 0.8, min_inertia: 0.04, max_err: 1.2 },
-    BoneTemplate { name: "LeftUpperArm", parent_name: Some("LeftShoulder"), fallback_parent: Some("Chest"), mass: 1.9, diag_inertia: Vec3::splat(0.04), kp_scale: 0.95, kd_scale: 0.95, t_scale: 0.9, min_inertia: 0.04, max_err: 1.2 },
-    BoneTemplate { name: "LeftLowerArm", parent_name: Some("LeftUpperArm"), fallback_parent: None, mass: 1.2, diag_inertia: Vec3::splat(0.025), kp_scale: 0.90, kd_scale: 0.90, t_scale: 0.65, min_inertia: 0.04, max_err: 1.2 },
-    BoneTemplate { name: "LeftHand", parent_name: Some("LeftLowerArm"), fallback_parent: None, mass: 0.45, diag_inertia: Vec3::splat(0.01), kp_scale: 0.85, kd_scale: 0.90, t_scale: 0.35, min_inertia: 0.04, max_err: 1.2 },
-    BoneTemplate { name: "RightShoulder", parent_name: Some("UpperChest"), fallback_parent: Some("Chest"), mass: 1.1, diag_inertia: Vec3::splat(0.03), kp_scale: 1.0, kd_scale: 1.0, t_scale: 0.8, min_inertia: 0.04, max_err: 1.2 },
-    BoneTemplate { name: "RightUpperArm", parent_name: Some("RightShoulder"), fallback_parent: Some("Chest"), mass: 1.9, diag_inertia: Vec3::splat(0.04), kp_scale: 0.95, kd_scale: 0.95, t_scale: 0.9, min_inertia: 0.04, max_err: 1.2 },
-    BoneTemplate { name: "RightLowerArm", parent_name: Some("RightUpperArm"), fallback_parent: None, mass: 1.2, diag_inertia: Vec3::splat(0.025), kp_scale: 0.90, kd_scale: 0.90, t_scale: 0.65, min_inertia: 0.04, max_err: 1.2 },
-    BoneTemplate { name: "RightHand", parent_name: Some("RightLowerArm"), fallback_parent: None, mass: 0.45, diag_inertia: Vec3::splat(0.01), kp_scale: 0.85, kd_scale: 0.90, t_scale: 0.35, min_inertia: 0.04, max_err: 1.2 },
-    BoneTemplate { name: "LeftUpperLeg", parent_name: Some("Hips"), fallback_parent: None, mass: 5.2, diag_inertia: Vec3::splat(0.12), kp_scale: 1.60, kd_scale: 1.40, t_scale: 5.5, min_inertia: 1.8, max_err: 0.45 },
-    BoneTemplate { name: "LeftLowerLeg", parent_name: Some("LeftUpperLeg"), fallback_parent: None, mass: 2.6, diag_inertia: Vec3::splat(0.06), kp_scale: 1.60, kd_scale: 1.40, t_scale: 5.0, min_inertia: 1.6, max_err: 0.40 },
-    BoneTemplate { name: "LeftFoot", parent_name: Some("LeftLowerLeg"), fallback_parent: None, mass: 0.85, diag_inertia: Vec3::splat(0.02), kp_scale: 1.50, kd_scale: 1.40, t_scale: 3.6, min_inertia: 1.2, max_err: 0.35 },
-    BoneTemplate { name: "LeftToes", parent_name: Some("LeftFoot"), fallback_parent: None, mass: 0.25, diag_inertia: Vec3::splat(0.008), kp_scale: 1.20, kd_scale: 1.20, t_scale: 1.5, min_inertia: 0.4, max_err: 0.30 },
-    BoneTemplate { name: "RightUpperLeg", parent_name: Some("Hips"), fallback_parent: None, mass: 5.2, diag_inertia: Vec3::splat(0.12), kp_scale: 1.60, kd_scale: 1.40, t_scale: 5.5, min_inertia: 1.8, max_err: 0.45 },
-    BoneTemplate { name: "RightLowerLeg", parent_name: Some("RightUpperLeg"), fallback_parent: None, mass: 2.6, diag_inertia: Vec3::splat(0.06), kp_scale: 1.60, kd_scale: 1.40, t_scale: 5.0, min_inertia: 1.6, max_err: 0.40 },
-    BoneTemplate { name: "RightFoot", parent_name: Some("RightLowerLeg"), fallback_parent: None, mass: 0.85, diag_inertia: Vec3::splat(0.02), kp_scale: 1.50, kd_scale: 1.40, t_scale: 3.6, min_inertia: 1.2, max_err: 0.35 },
-    BoneTemplate { name: "RightToes", parent_name: Some("RightFoot"), fallback_parent: None, mass: 0.25, diag_inertia: Vec3::splat(0.008), kp_scale: 1.20, kd_scale: 1.20, t_scale: 1.5, min_inertia: 0.4, max_err: 0.30 },
+    BoneTemplate { name: "Hips", parent_name: None, fallback_parent: None, mass: 11.0, diag_inertia: Vec3::splat(0.22), kp_scale: 1.35, kd_scale: 0.85, t_scale: 1.8, min_inertia: 0.04, max_err: 1.2 },
+    BoneTemplate { name: "Spine", parent_name: Some("Hips"), fallback_parent: None, mass: 8.5, diag_inertia: Vec3::splat(0.16), kp_scale: 1.25, kd_scale: 0.80, t_scale: 1.6, min_inertia: 0.04, max_err: 1.2 },
+    BoneTemplate { name: "Chest", parent_name: Some("Spine"), fallback_parent: Some("Hips"), mass: 7.5, diag_inertia: Vec3::splat(0.14), kp_scale: 1.20, kd_scale: 0.80, t_scale: 1.5, min_inertia: 0.04, max_err: 1.2 },
+    BoneTemplate { name: "UpperChest", parent_name: Some("Chest"), fallback_parent: Some("Spine"), mass: 3.5, diag_inertia: Vec3::splat(0.08), kp_scale: 1.15, kd_scale: 0.78, t_scale: 1.2, min_inertia: 0.04, max_err: 1.2 },
+    BoneTemplate { name: "Neck", parent_name: Some("UpperChest"), fallback_parent: Some("Chest"), mass: 1.2, diag_inertia: Vec3::splat(0.025), kp_scale: 1.05, kd_scale: 0.75, t_scale: 0.60, min_inertia: 0.04, max_err: 1.2 },
+    BoneTemplate { name: "Head", parent_name: Some("Neck"), fallback_parent: Some("Chest"), mass: 4.2, diag_inertia: Vec3::splat(0.045), kp_scale: 1.00, kd_scale: 0.75, t_scale: 0.80, min_inertia: 0.04, max_err: 1.2 },
+    BoneTemplate { name: "LeftShoulder", parent_name: Some("UpperChest"), fallback_parent: Some("Chest"), mass: 1.1, diag_inertia: Vec3::splat(0.03), kp_scale: 1.10, kd_scale: 0.75, t_scale: 0.95, min_inertia: 0.04, max_err: 1.2 },
+    BoneTemplate { name: "LeftUpperArm", parent_name: Some("LeftShoulder"), fallback_parent: Some("Chest"), mass: 1.9, diag_inertia: Vec3::splat(0.04), kp_scale: 1.05, kd_scale: 0.72, t_scale: 1.10, min_inertia: 0.04, max_err: 1.2 },
+    BoneTemplate { name: "LeftLowerArm", parent_name: Some("LeftUpperArm"), fallback_parent: None, mass: 1.2, diag_inertia: Vec3::splat(0.025), kp_scale: 1.00, kd_scale: 0.70, t_scale: 0.80, min_inertia: 0.04, max_err: 1.2 },
+    BoneTemplate { name: "LeftHand", parent_name: Some("LeftLowerArm"), fallback_parent: None, mass: 0.45, diag_inertia: Vec3::splat(0.01), kp_scale: 0.95, kd_scale: 0.70, t_scale: 0.45, min_inertia: 0.04, max_err: 1.2 },
+    BoneTemplate { name: "RightShoulder", parent_name: Some("UpperChest"), fallback_parent: Some("Chest"), mass: 1.1, diag_inertia: Vec3::splat(0.03), kp_scale: 1.10, kd_scale: 0.75, t_scale: 0.95, min_inertia: 0.04, max_err: 1.2 },
+    BoneTemplate { name: "RightUpperArm", parent_name: Some("RightShoulder"), fallback_parent: Some("Chest"), mass: 1.9, diag_inertia: Vec3::splat(0.04), kp_scale: 1.05, kd_scale: 0.72, t_scale: 1.10, min_inertia: 0.04, max_err: 1.2 },
+    BoneTemplate { name: "RightLowerArm", parent_name: Some("RightUpperArm"), fallback_parent: None, mass: 1.2, diag_inertia: Vec3::splat(0.025), kp_scale: 1.00, kd_scale: 0.70, t_scale: 0.80, min_inertia: 0.04, max_err: 1.2 },
+    BoneTemplate { name: "RightHand", parent_name: Some("RightLowerArm"), fallback_parent: None, mass: 0.45, diag_inertia: Vec3::splat(0.01), kp_scale: 0.95, kd_scale: 0.70, t_scale: 0.45, min_inertia: 0.04, max_err: 1.2 },
+    BoneTemplate { name: "LeftUpperLeg", parent_name: Some("Hips"), fallback_parent: None, mass: 5.2, diag_inertia: Vec3::splat(0.12), kp_scale: 1.75, kd_scale: 0.95, t_scale: 6.0, min_inertia: 0.90, max_err: 0.45 },
+    BoneTemplate { name: "LeftLowerLeg", parent_name: Some("LeftUpperLeg"), fallback_parent: None, mass: 2.6, diag_inertia: Vec3::splat(0.06), kp_scale: 1.75, kd_scale: 0.95, t_scale: 5.5, min_inertia: 0.65, max_err: 0.40 },
+    BoneTemplate { name: "LeftFoot", parent_name: Some("LeftLowerLeg"), fallback_parent: None, mass: 0.85, diag_inertia: Vec3::splat(0.02), kp_scale: 1.70, kd_scale: 0.95, t_scale: 4.2, min_inertia: 0.40, max_err: 0.35 },
+    BoneTemplate { name: "LeftToes", parent_name: Some("LeftFoot"), fallback_parent: None, mass: 0.25, diag_inertia: Vec3::splat(0.008), kp_scale: 1.50, kd_scale: 0.95, t_scale: 2.2, min_inertia: 0.16, max_err: 0.30 },
+    BoneTemplate { name: "RightUpperLeg", parent_name: Some("Hips"), fallback_parent: None, mass: 5.2, diag_inertia: Vec3::splat(0.12), kp_scale: 1.75, kd_scale: 0.95, t_scale: 6.0, min_inertia: 0.90, max_err: 0.45 },
+    BoneTemplate { name: "RightLowerLeg", parent_name: Some("RightUpperLeg"), fallback_parent: None, mass: 2.6, diag_inertia: Vec3::splat(0.06), kp_scale: 1.75, kd_scale: 0.95, t_scale: 5.5, min_inertia: 0.65, max_err: 0.40 },
+    BoneTemplate { name: "RightFoot", parent_name: Some("RightLowerLeg"), fallback_parent: None, mass: 0.85, diag_inertia: Vec3::splat(0.02), kp_scale: 1.70, kd_scale: 0.95, t_scale: 4.2, min_inertia: 0.40, max_err: 0.35 },
+    BoneTemplate { name: "RightToes", parent_name: Some("RightFoot"), fallback_parent: None, mass: 0.25, diag_inertia: Vec3::splat(0.008), kp_scale: 1.50, kd_scale: 0.95, t_scale: 2.2, min_inertia: 0.16, max_err: 0.30 },
 ];
 
-const SKELETON_EDGES: [(&str, &str); 19] = [
+const SKELETON_EDGES: [(&str, &str); 20] = [
     ("Hips", "Spine"),
     ("Spine", "Chest"),
     ("Chest", "Neck"),
@@ -179,6 +179,7 @@ const SKELETON_EDGES: [(&str, &str); 19] = [
     ("Hips", "RightUpperLeg"),
     ("RightUpperLeg", "RightLowerLeg"),
     ("RightLowerLeg", "RightFoot"),
+    ("RightFoot", "RightToes"),
 ];
 
 pub struct ArticulatedBodySim {
@@ -187,6 +188,13 @@ pub struct ArticulatedBodySim {
     chest_body_idx: Option<usize>,
     rest_hips_world: Vec3,
     rest_hips_rot: Quat,
+    prev_target_xy_zup: glam::Vec2,
+    prev_target_vel_xy: glam::Vec2,
+    prev_target_base_rot: Quat,
+    prev_target_base_angvel: Vec3,
+    prev_q_targets: [Quat; MAX_BODIES],
+    prev_qvel_targets: [Vec3; MAX_BODIES],
+    has_prev_targets: bool,
     pub telemetry: PhysicsTelemetry,
 }
 
@@ -297,6 +305,13 @@ impl ArticulatedBodySim {
             chest_body_idx,
             rest_hips_world,
             rest_hips_rot,
+            prev_target_xy_zup: glam::Vec2::new(rest_hips_world.x, rest_hips_world.y),
+            prev_target_vel_xy: glam::Vec2::ZERO,
+            prev_target_base_rot: rest_hips_rot,
+            prev_target_base_angvel: Vec3::ZERO,
+            prev_q_targets: q_init,
+            prev_qvel_targets: [Vec3::ZERO; MAX_BODIES],
+            has_prev_targets: false,
             telemetry: PhysicsTelemetry {
                 physics_hz: 80.0,
                 total_mass_kg: BODY_MASS_KG,
@@ -314,6 +329,13 @@ impl ArticulatedBodySim {
             }
         }
         self.engine.reset_pose(self.rest_hips_world, self.rest_hips_rot, &q_init);
+        self.prev_target_xy_zup = glam::Vec2::new(self.rest_hips_world.x, self.rest_hips_world.y);
+        self.prev_target_vel_xy = glam::Vec2::ZERO;
+        self.prev_target_base_rot = self.rest_hips_rot;
+        self.prev_target_base_angvel = Vec3::ZERO;
+        self.prev_q_targets = q_init;
+        self.prev_qvel_targets = [Vec3::ZERO; MAX_BODIES];
+        self.has_prev_targets = false;
     }
 
     pub fn apply_drop_test(&mut self, height_m: f32) {
@@ -340,12 +362,60 @@ impl ArticulatedBodySim {
             }
         }
 
-        let root_q_zup = (z_up_quat() * Quat::from_rotation_y(std::f32::consts::PI)).normalize();
+        let root_q_zup = (z_up_quat() * Quat::from_rotation_y(avatar.root_yaw)).normalize();
         let target_hips_zup = self.body_nodes[0]
             .map(|ni| (root_q_zup * avatar.node_r[ni]).normalize())
             .unwrap_or(self.rest_hips_rot);
+        let tgt_hips_pos_zup = self.rest_hips_world + z_up_quat() * avatar.root_pos;
+        let tgt_xy = glam::Vec2::new(tgt_hips_pos_zup.x, tgt_hips_pos_zup.y);
+        let dt_c = dt.clamp(0.002, 0.08);
+        let prev_xy = if self.has_prev_targets { self.prev_target_xy_zup } else { tgt_xy };
+        let prev_rot = if self.has_prev_targets { self.prev_target_base_rot } else { target_hips_zup };
+        let prev_q = if self.has_prev_targets { self.prev_q_targets } else { q_targets };
+        let tgt_vel_xy = ((tgt_xy - prev_xy) / dt_c).clamp_length_max(3.5);
 
-        let md_params = MicroDynParams {
+        let quat_angvel = |q_prev: Quat, q_cur: Quat, max_w: f32| -> Vec3 {
+            let mut dq = (q_cur * q_prev.conjugate()).normalize();
+            if dq.w < 0.0 {
+                dq = -dq;
+            }
+            let (ax, ang) = dq.to_axis_angle();
+            if ang.is_finite() && ang > 1e-6 {
+                (ax * (ang / dt_c)).clamp_length_max(max_w)
+            } else {
+                Vec3::ZERO
+            }
+        };
+        let target_base_angvel = quat_angvel(prev_rot, target_hips_zup, 10.0);
+        let mut qvel_targets_local = [Vec3::ZERO; MAX_BODIES];
+        let mut qacc_targets_local = [Vec3::ZERO; MAX_BODIES];
+        for i in 1..nb {
+            let w_cur = quat_angvel(prev_q[i], q_targets[i], 14.0);
+            qvel_targets_local[i] = w_cur;
+            if self.has_prev_targets {
+                qacc_targets_local[i] = ((w_cur - self.prev_qvel_targets[i]) / dt_c * 0.65).clamp_length_max(90.0);
+            }
+        }
+        let target_base_acc_xy = if self.has_prev_targets {
+            ((tgt_vel_xy - self.prev_target_vel_xy) / dt_c * 0.65).clamp_length_max(25.0)
+        } else {
+            glam::Vec2::ZERO
+        };
+        let target_base_angacc = if self.has_prev_targets {
+            ((target_base_angvel - self.prev_target_base_angvel) / dt_c * 0.65).clamp_length_max(60.0)
+        } else {
+            Vec3::ZERO
+        };
+
+        self.prev_target_xy_zup = tgt_xy;
+        self.prev_target_vel_xy = tgt_vel_xy;
+        self.prev_target_base_rot = target_hips_zup;
+        self.prev_target_base_angvel = target_base_angvel;
+        self.prev_q_targets = q_targets;
+        self.prev_qvel_targets = qvel_targets_local;
+        self.has_prev_targets = true;
+
+        let mut md_params = MicroDynParams {
             kp: params.kp,
             kd: params.kd,
             torque_limit: params.torque_limit,
@@ -373,17 +443,30 @@ impl ArticulatedBodySim {
                 )
             },
             target_base_rot: Some(target_hips_zup),
+            target_base_pos_xy: Some(tgt_xy),
+            target_base_vel_xy: tgt_vel_xy,
+            target_base_acc_xy,
+            target_base_angvel,
+            target_base_angacc,
+            qvel_targets_local,
+            qacc_targets_local,
             body_mass_scale: params.body_mass / BODY_MASS_KG,
         };
 
         let t0 = Instant::now();
-        let dt_c = dt.clamp(0.002, 0.08);
-        let n_sub = ((dt_c * 80.0).ceil() as u32).clamp(2, 6);
+        let n_sub = ((dt_c * 120.0).ceil() as u32).clamp(3, 8);
         let h = dt_c / n_sub as f32;
 
         if params.enabled {
-            for _ in 0..n_sub {
-                self.engine.step(h, &md_params, &q_targets, true);
+            let mut sub_q = [Quat::IDENTITY; MAX_BODIES];
+            for s in 1..=n_sub {
+                let frac = (s as f32) / (n_sub as f32);
+                md_params.target_base_pos_xy = Some(prev_xy.lerp(tgt_xy, frac));
+                md_params.target_base_rot = Some(prev_rot.slerp(target_hips_zup, frac).normalize());
+                for i in 1..nb {
+                    sub_q[i] = prev_q[i].slerp(q_targets[i], frac).normalize();
+                }
+                self.engine.step(h, &md_params, &sub_q, true);
             }
             if let Some(hips_ni) = self.body_nodes[0] {
                 avatar.node_r[hips_ni] = (root_q_zup.conjugate() * self.engine.base_rot).normalize();
@@ -396,12 +479,12 @@ impl ArticulatedBodySim {
             let delta_zup = self.engine.base_pos - self.rest_hips_world;
             let delta_yup = z_up_quat().conjugate() * delta_zup;
             avatar.root_pos = Vec3::new(
-                delta_yup.x.clamp(-0.6, 0.6),
+                delta_yup.x.clamp(-6.0, 6.0),
                 delta_yup.y.max(-0.35),
-                delta_yup.z.clamp(-0.6, 0.6),
+                delta_yup.z.clamp(-6.0, 6.0),
             );
         } else {
-            self.engine.reset_pose(self.rest_hips_world, target_hips_zup, &q_targets);
+            self.engine.reset_pose(tgt_hips_pos_zup, target_hips_zup, &q_targets);
             self.engine.fk_and_cdof(&md_params);
             self.engine.stats.total_mass_kg = params.body_mass + md_params.extra_torso_mass;
             let half_mg = self.engine.stats.total_mass_kg * params.gravity * 0.5;
@@ -469,6 +552,7 @@ impl ArticulatedBodySim {
         avatar: &VrmAvatar,
         raw_params: &PhysicsParams,
         bg: Vec4,
+        ref_pose: Option<&crate::motion::ReferenceSkeletonPose>,
     ) -> (StageUniform, Vec<DebugVertex>, Vec<DebugVertex>) {
         let params = raw_params.sanitized();
         let root_m_zup = z_up_mat() * Mat4::from_translation(avatar.root_pos) * Mat4::from_rotation_y(avatar.root_yaw);
@@ -566,6 +650,25 @@ impl ArticulatedBodySim {
                 ) {
                     push_line(&mut xray_lines, pa, pb, teal);
                     push_crosshair(&mut xray_lines, pa, 0.014, mint_line);
+                }
+            }
+            if let Some(rp) = ref_pose {
+                let gt_magenta = [0.98_f32, 0.16, 0.42, 0.98];
+                let gt_rose = [1.00_f32, 0.42, 0.58, 0.98];
+                for (a, b) in SKELETON_EDGES {
+                    if let (Some(&pa), Some(&pb)) = (rp.joints_zup.get(a), rp.joints_zup.get(b)) {
+                        push_line(&mut xray_lines, pa, pb, gt_magenta);
+                        push_crosshair(&mut xray_lines, pa, 0.018, gt_rose);
+                    }
+                }
+                for bname in ["Hips", "Chest", "Head", "LeftHand", "RightHand", "LeftFoot", "RightFoot"] {
+                    if let (Some(p_act), Some(&p_ref)) =
+                        (Self::world_bone_pos(avatar, &root_m_zup, bname), rp.joints_zup.get(bname))
+                    {
+                        if (p_act - p_ref).length() > 0.01 {
+                            push_line(&mut xray_lines, p_ref, p_act, amber);
+                        }
+                    }
                 }
             }
         }
@@ -746,5 +849,43 @@ mod tests {
         push_obb_wireframe(&mut verts, Mat4::IDENTITY, Vec3::ZERO, Vec3::splat(0.2), [1.0; 4]);
         assert_eq!(verts.len() % 2, 0);
         assert!(verts.iter().all(|v| v.pos.iter().all(|x| x.is_finite())));
+    }
+
+    #[test]
+    fn walking_root_motion_advances_forward_without_backward_lean() {
+        let glb_path = std::path::Path::new("../avatar-godot/assets/models/iroha_pbr.glb");
+        let mut av = VrmAvatar::load(glb_path, None, None, KeytarMode::Stand).expect("load glb");
+        av.root_yaw = std::f32::consts::PI;
+        av.apply_natural_pose(0.0, false, 0.0, 0.0);
+        av.update_global_poses();
+
+        let params = PhysicsParams::default();
+        let mut sim = ArticulatedBodySim::new(&av);
+        let dt = 1.0 / 30.0;
+        for f in 0..90 {
+            let phase = (f as f32) * 0.25;
+            av.root_pos = Vec3::new(0.0, 0.0, 2.0 * (f as f32 / 89.0));
+            av.root_yaw = std::f32::consts::PI;
+            av.apply_natural_pose(0.0, false, 0.0, 0.0);
+            let sw = 24.0_f32.to_radians() * phase.sin();
+            av.set_skel_rot("LeftUpperLeg", Quat::from_rotation_x(sw));
+            av.set_skel_rot("RightUpperLeg", Quat::from_rotation_x(-sw));
+            av.update_global_poses();
+            sim.step(&mut av, dt, &params);
+        }
+
+        assert!(
+            av.root_pos.z > 1.75,
+            "Walking root motion did not advance forward: root_pos={:?}",
+            av.root_pos
+        );
+        let hips_i = av.bone_idx["Hips"];
+        let rel_hips = (av.node_rest_r[hips_i].inverse() * av.node_r[hips_i]).normalize();
+        let (_, pitch_rad, _) = rel_hips.to_euler(glam::EulerRot::YXZ);
+        let pitch_deg = pitch_rad.to_degrees();
+        assert!(
+            pitch_deg.abs() < 10.0,
+            "Avatar leaned backward/forward excessively while walking: pitch_deg={pitch_deg:.2}"
+        );
     }
 }

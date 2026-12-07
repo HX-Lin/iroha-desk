@@ -654,6 +654,13 @@ _ZH_ACTION_PHRASES: list[tuple[str, str]] = [
     ("轻轻", "gently"),
     ("缓慢", "slowly"),
     ("向镜头", "toward the viewer"),
+    ("向前走动", "walks forward gracefully"),
+    ("向前走", "walks forward gracefully"),
+    ("往前走", "walks forward gracefully"),
+    ("走动", "walks forward gracefully"),
+    ("走路", "walks forward smoothly"),
+    ("行走", "walks forward smoothly"),
+    ("漫步", "strolls forward gracefully"),
     ("向前", "forward"),
     ("向左侧", "to her left"),
     ("向右侧", "to her right"),
@@ -777,6 +784,60 @@ def collect_hymotion_dataset_status(workspace_root: Path) -> dict[str, Any]:
     }
 
 
+def _extract_dataset_walk_gait_frames(
+    workspace_root: Path,
+    preferred_clip_id: str | None = None,
+) -> list[dict[str, Any]]:
+    """Extract a phase-matched seamless walking stride loop from generated HY-Motion clips."""
+    hy_dir = workspace_root / "motion-jepa" / "data" / "hymotion_1b"
+    candidates: list[tuple[float, Path]] = []
+    for split_name in ("train", "val"):
+        mp = hy_dir / f"manifest_{split_name}.json"
+        if not mp.is_file():
+            continue
+        try:
+            entries = json.loads(mp.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        for e in entries:
+            cid = str(e.get("id", ""))
+            cap = " ".join(e.get("captions") or [])
+            if cid == preferred_clip_id or re.search(r"walk|stroll|step|走|漫步", cap, re.I):
+                np_p = hy_dir / str(e.get("path", ""))
+                if np_p.is_file():
+                    score = 1e12 if cid == preferred_clip_id else np_p.stat().st_mtime
+                    candidates.append((score, np_p))
+    if not candidates:
+        return []
+    candidates.sort(key=lambda item: item[0], reverse=True)
+    arr = np.load(candidates[0][1]).astype(np.float32)
+    t_len = int(arr.shape[0])
+    if t_len < 30:
+        return []
+    body_mats = _rot6d_to_matrix_np(arr[:, 140:272].reshape(t_len, 22, 6))
+    body_quats = _matrix_to_quat_xyzw(body_mats)
+    body_quats[:, :, 0] = -body_quats[:, :, 0]
+    body_quats[:, :, 2] = -body_quats[:, :, 2]
+
+    lo = max(1, int(0.10 * t_len))
+    hi = min(t_len - 1, int(0.90 * t_len))
+    best_pair = (lo, min(hi, lo + 32))
+    best_err = float("inf")
+    leg_q = body_quats[:, [1, 2, 4, 5], :]
+    for i0 in range(lo, max(lo + 1, hi - 24)):
+        for i1 in range(i0 + 24, min(hi + 1, i0 + 65)):
+            q0 = leg_q[i0]
+            q1 = leg_q[i1]
+            d_pos = np.linalg.norm(q0 - q1, axis=-1)
+            d_neg = np.linalg.norm(q0 + q1, axis=-1)
+            err = float(np.sum(np.minimum(d_pos, d_neg)))
+            if err < best_err:
+                best_err = err
+                best_pair = (i0, i1)
+    i0, i1 = best_pair
+    return [{"b": [round(float(v), 4) for v in body_quats[f].reshape(-1)]} for f in range(i0, i1)]
+
+
 def load_hymotion_clip_as_ws_motion(workspace_root: Path, clip_id: str) -> dict[str, Any]:
     """Convert a generated [T, 272] .npy sample into a live MotionClip WS payload."""
     if not _CLIP_ID_RE.match(clip_id):
@@ -790,15 +851,25 @@ def load_hymotion_clip_as_ws_motion(workspace_root: Path, clip_id: str) -> dict[
     body_quats = _matrix_to_quat_xyzw(body_mats)
     body_quats[:, :, 0] = -body_quats[:, :, 0]
     body_quats[:, :, 2] = -body_quats[:, :, 2]
-    frames = [
-        {
-            "p": [0.0, 0.0, 0.0],
-            "y": 0.0,
-            "b": [round(float(v), 4) for v in body_quats[f].reshape(-1)],
-        }
-        for f in range(t_len)
-    ]
-    return {
+    start_hips_y = float(arr[0, 9]) if t_len > 0 else 0.85
+    cum_x, cum_z, cum_yaw = 0.0, 0.0, 0.0
+    frames = []
+    for f in range(t_len):
+        if f > 0:
+            vx = float(arr[f, 0])
+            vz = float(arr[f, 1])
+            c, s = float(np.cos(cum_yaw)), float(np.sin(cum_yaw))
+            cum_x += c * vx + s * vz
+            cum_z += -s * vx + c * vz
+            cum_yaw += float(np.arctan2(arr[f, 4], arr[f, 2]))
+        frames.append(
+            {
+                "p": [round(cum_x, 4), round(float(arr[f, 9]) - start_hips_y, 4), round(cum_z, 4)],
+                "y": round(cum_yaw, 4),
+                "b": [round(float(v), 4) for v in body_quats[f].reshape(-1)],
+            }
+        )
+    payload: dict[str, Any] = {
         "type": "motion",
         "intent": clip_id,
         "fps": 30.0,
@@ -806,10 +877,16 @@ def load_hymotion_clip_as_ws_motion(workspace_root: Path, clip_id: str) -> dict[
         "face_names": [],
         "frames": frames,
         "closed_loop": False,
+        "root_motion": True,
         "layer_mask": "full",
         "transition_sec": 0.45,
         "foot_lock": True,
     }
+    if float(np.hypot(cum_x, cum_z)) > 0.25:
+        gait = _extract_dataset_walk_gait_frames(workspace_root, preferred_clip_id=clip_id)
+        if gait:
+            payload["return_walk_frames"] = gait
+    return payload
 
 
 def delete_hymotion_sample(workspace_root: Path, clip_id: str) -> bool:

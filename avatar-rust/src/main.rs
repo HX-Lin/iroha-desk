@@ -1255,6 +1255,7 @@ fn run_studio_stream(args: &Args, kt_mode: KeytarMode) -> Result<()> {
     let mut cam_yaw: f32 = 0.0;
     let mut cam_pitch: f32 = 0.14;
     let mut cam_dist: f32 = 2.75;
+    let mut cam_follow_xy = glam::Vec2::ZERO;
     let mut breath_time: f32 = 0.0;
     let mut last_frame = Instant::now();
     let mut obs_seq: u64 = 0;
@@ -1319,14 +1320,6 @@ fn run_studio_stream(args: &Args, kt_mode: KeytarMode) -> Result<()> {
             }
         }
 
-        let cam_pos = target
-            + Vec3::new(
-                cam_dist * cam_yaw.sin() * cam_pitch.cos(),
-                -cam_dist * cam_yaw.cos() * cam_pitch.cos(),
-                cam_dist * cam_pitch.sin(),
-            );
-        renderer.set_camera_zup(cam_pos, target, 34.0);
-
         avatar.root_pos = Vec3::ZERO;
         avatar.root_yaw = std::f32::consts::PI;
         avatar.apply_natural_pose(breath_time, false, 0.0, 0.0);
@@ -1354,8 +1347,8 @@ fn run_studio_stream(args: &Args, kt_mode: KeytarMode) -> Result<()> {
         let motion_running = motion_player.update(&mut avatar, dt, false, false);
         body_sim.step(&mut avatar, dt, &phys_params);
         avatar.step_keytar_strap_physics_with_params(dt, phys_params.gravity, phys_params.keytar_mass);
-        avatar.resolve_arm_keytar_collisions();
-        avatar.smooth_arm_post_solve(dt);
+        avatar.resolve_arm_collisions_for_motion(motion_running);
+        avatar.smooth_arm_post_solve_with_rate(dt, if motion_running { 8.0 } else { 2.1 });
         avatar.enforce_post_smooth_strap_grip();
         avatar.resolve_arm_keytar_post_smooth();
         avatar.refresh_strap_pinch_points();
@@ -1368,7 +1361,19 @@ fn run_studio_stream(args: &Args, kt_mode: KeytarMode) -> Result<()> {
         }
         avatar.evaluate_world_vertices();
 
-        let (stage_u, depth_lines, xray_lines) = body_sim.build_stage_and_overlays(&avatar, &phys_params, bg);
+        let av_xy_zup = glam::Vec2::new(avatar.root_pos.x, -avatar.root_pos.z);
+        cam_follow_xy = cam_follow_xy.lerp(av_xy_zup, 1.0 - (-8.0_f32 * dt).exp());
+        let follow_target = Vec3::new(cam_follow_xy.x, cam_follow_xy.y, target.z);
+        let cam_pos = follow_target
+            + Vec3::new(
+                cam_dist * cam_yaw.sin() * cam_pitch.cos(),
+                -cam_dist * cam_yaw.cos() * cam_pitch.cos(),
+                cam_dist * cam_pitch.sin(),
+            );
+        renderer.set_camera_zup(cam_pos, follow_target, 34.0);
+
+        let (stage_u, depth_lines, xray_lines) =
+            body_sim.build_stage_and_overlays(&avatar, &phys_params, bg, motion_player.reference_pose());
         let rgba = renderer.render_rgba8_studio(&mut avatar, bg, &stage_u, &depth_lines, &xray_lines);
         let mut rgb = Vec::with_capacity((w * h * 3) as usize);
         for px in rgba.chunks_exact(4) {
@@ -1400,6 +1405,18 @@ fn run_studio_stream(args: &Args, kt_mode: KeytarMode) -> Result<()> {
         let tel = body_sim.telemetry;
         let round3 = |x: f32| (x * 1000.0).round() / 1000.0;
         let round1 = |x: f32| (x * 10.0).round() / 10.0;
+        let ref_err = motion::compute_ref_tracking_error(&avatar, motion_player.reference_pose());
+        let ref_compare_json = serde_json::json!({
+            "active": ref_err.active,
+            "mean_err_cm": round1(ref_err.mean_err_cm),
+            "max_err_cm": round1(ref_err.max_err_cm),
+            "max_joint": ref_err.max_joint,
+            "hips_err_cm": round1(ref_err.hips_err_cm),
+            "head_err_cm": round1(ref_err.head_err_cm),
+            "hands_err_cm": round1(ref_err.hands_err_cm),
+            "feet_err_cm": round1(ref_err.feet_err_cm),
+            "root_xz_err_cm": round1(ref_err.root_xz_err_cm),
+        });
         let physics_json = serde_json::json!({
             "engine": "Iroha MicroDyn Z-Up (RNEA+CRBA+IMPLICITFAST+PGS)",
             "enabled": phys_params.enabled,
@@ -1450,6 +1467,7 @@ fn run_studio_stream(args: &Args, kt_mode: KeytarMode) -> Result<()> {
             "dist": cam_dist,
             "obs_seq": obs_seq,
             "physics": physics_json,
+            "ref_compare": ref_compare_json,
         });
         std::fs::write(&state_tmp, state_json.to_string())?;
         std::fs::rename(&state_tmp, &state_path)?;

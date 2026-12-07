@@ -1463,7 +1463,7 @@ impl VrmAvatar {
         }
     }
 
-    fn set_skel_rot(&mut self, bname: &str, q_vrm: Quat) {
+    pub fn set_skel_rot(&mut self, bname: &str, q_vrm: Quat) {
         let Some(&idx) = self.bone_idx.get(bname) else {
             return;
         };
@@ -2328,12 +2328,83 @@ impl VrmAvatar {
         self.update_global_poses();
     }
 
+    pub fn clamp_arm_anatomical_limits_for_motion(&mut self) {
+        let max_twist = 95.0_f32.to_radians();
+        let max_swing = 155.0_f32.to_radians();
+        let max_wrist = 78.0_f32.to_radians();
+
+        for (side, sign) in [("Left", -1.0_f32), ("Right", 1.0_f32)] {
+            if let Some(&u_idx) = self.bone_idx.get(&format!("{side}UpperArm")) {
+                let rest = self.node_rest_r[u_idx];
+                let mut q_rel = (rest.inverse() * self.node_r[u_idx]).normalize();
+                if q_rel.w < 0.0 {
+                    q_rel = -q_rel;
+                }
+                let mut q_twist = Quat::from_xyzw(q_rel.x, 0.0, 0.0, q_rel.w).normalize();
+                if q_twist.w < 0.0 {
+                    q_twist = -q_twist;
+                }
+                let q_swing = (q_rel * q_twist.inverse()).normalize();
+                let twist_ang = (2.0 * q_twist.x.atan2(q_twist.w)).clamp(-max_twist, max_twist);
+                let q_twist_c = Quat::from_rotation_x(twist_ang);
+
+                let mut q_sw = q_swing;
+                if q_sw.w < 0.0 {
+                    q_sw = -q_sw;
+                }
+                let sw_ang = 2.0 * q_sw.xyz().length().atan2(q_sw.w);
+                let q_sw_c = if sw_ang > max_swing && sw_ang > 1e-5 {
+                    Quat::from_axis_angle(q_sw.xyz().normalize(), max_swing)
+                } else {
+                    q_sw
+                };
+                self.node_r[u_idx] = (rest * q_sw_c * q_twist_c).normalize();
+            }
+
+            if let Some(&l_idx) = self.bone_idx.get(&format!("{side}LowerArm")) {
+                let rest = self.node_rest_r[l_idx];
+                let mut q_rel = (rest.inverse() * self.node_r[l_idx]).normalize();
+                if q_rel.w < 0.0 {
+                    q_rel = -q_rel;
+                }
+                let (mut ey, mut ex, mut ez) = q_rel.to_euler(glam::EulerRot::YXZ);
+                if sign < 0.0 {
+                    ey = ey.clamp(-152.0_f32.to_radians(), 8.0_f32.to_radians());
+                } else {
+                    ey = ey.clamp(-8.0_f32.to_radians(), 152.0_f32.to_radians());
+                }
+                ex = ex.clamp(-95.0_f32.to_radians(), 95.0_f32.to_radians());
+                ez = ez.clamp(-38.0_f32.to_radians(), 38.0_f32.to_radians());
+                let q_clamped = Quat::from_euler(glam::EulerRot::YXZ, ey, ex, ez).normalize();
+                self.node_r[l_idx] = (rest * q_clamped).normalize();
+            }
+
+            if let Some(&h_idx) = self.bone_idx.get(&format!("{side}Hand")) {
+                let rest = self.node_rest_r[h_idx];
+                let mut q_rel = (rest.inverse() * self.node_r[h_idx]).normalize();
+                if q_rel.w < 0.0 {
+                    q_rel = -q_rel;
+                }
+                let ang = 2.0 * q_rel.xyz().length().atan2(q_rel.w);
+                if ang > max_wrist && ang > 1e-5 {
+                    let q_c = Quat::from_axis_angle(q_rel.xyz().normalize(), max_wrist);
+                    self.node_r[h_idx] = (rest * q_c).normalize();
+                }
+            }
+        }
+        self.update_global_poses();
+    }
+
     #[allow(dead_code)]
     pub fn reset_arm_smoother(&mut self) {
         self.has_prev_arm = false;
     }
 
     pub fn smooth_arm_post_solve(&mut self, dt: f32) {
+        self.smooth_arm_post_solve_with_rate(dt, 2.1);
+    }
+
+    pub fn smooth_arm_post_solve_with_rate(&mut self, dt: f32, max_ang_rate: f32) {
         const ARM_BONES: [&str; 6] = [
             "LeftUpperArm",
             "LeftLowerArm",
@@ -2354,8 +2425,8 @@ impl VrmAvatar {
         }
         self.prev_frame_arm_r = self.prev_arm_r;
         let dt_c = dt.clamp(0.001, 0.05);
-        let damp = 1.0 - (-10.0 * dt_c).exp();
-        let max_step = 2.1 * dt_c;
+        let damp = 1.0 - (-24.0 * dt_c).exp();
+        let max_step = max_ang_rate.max(0.5) * dt_c;
         for (k, &bname) in ARM_BONES.iter().enumerate() {
             let Some(&idx) = self.bone_idx.get(bname) else {
                 continue;
@@ -2571,6 +2642,10 @@ impl VrmAvatar {
     }
 
     pub fn resolve_arm_keytar_collisions(&mut self) -> f32 {
+        self.resolve_arm_collisions_for_motion(false)
+    }
+
+    pub fn resolve_arm_collisions_for_motion(&mut self, motion_active: bool) -> f32 {
         if !self.bone_idx.contains_key("Spine") {
             return 0.0;
         }
@@ -2677,7 +2752,11 @@ impl VrmAvatar {
 
         self.resolve_leg_self_collisions();
         self.resolve_leg_self_collisions();
-        self.clamp_arm_anatomical_limits();
+        if motion_active && !self.is_keytar_worn_active() {
+            self.clamp_arm_anatomical_limits_for_motion();
+        } else {
+            self.clamp_arm_anatomical_limits();
+        }
         self.resolve_arm_arm_self_collision(6);
         self.measure_arm_penetration()
     }
@@ -3687,6 +3766,67 @@ impl VrmAvatar {
             dy = dy.max((self.rest_toe_y - lty).max(self.rest_toe_y - rty));
         }
         self.root_pos.y += dy * weight.clamp(0.0, 1.0);
+    }
+
+    pub fn eval_skel_world_positions_zup(
+        &self,
+        root_pos_yup: Vec3,
+        root_yaw: f32,
+        skel_rots: &HashMap<String, Quat>,
+        ground_feet: bool,
+    ) -> HashMap<String, Vec3> {
+        let mut nr = self.node_rest_r.clone();
+        for (bname, &q_vrm) in skel_rots {
+            if let Some(&idx) = self.bone_idx.get(bname) {
+                let bg = Mat3::from_mat4(self.global_rest[idx]);
+                let local_delta =
+                    Quat::from_mat3(&(bg.transpose() * Mat3::from_quat(q_vrm.normalize()) * bg))
+                        .normalize();
+                nr[idx] = (self.node_rest_r[idx] * local_delta).normalize();
+            }
+        }
+
+        let mut gp = vec![Mat4::IDENTITY; self.node_parent.len()];
+        let mut roots = Vec::new();
+        for i in 0..self.node_parent.len() {
+            if self.node_parent[i].is_none() {
+                roots.push(i);
+            }
+        }
+        let mut stack: Vec<(usize, Mat4)> = roots.into_iter().map(|r| (r, Mat4::IDENTITY)).collect();
+        while let Some((ni, parent_m)) = stack.pop() {
+            let local = Mat4::from_scale_rotation_translation(self.node_s[ni], nr[ni], self.node_t[ni]);
+            let gm = parent_m * local;
+            gp[ni] = gm;
+            for &ch in &self.node_children[ni] {
+                stack.push((ch, gm));
+            }
+        }
+
+        let mut rpos = root_pos_yup;
+        let mut root_m = Mat4::from_translation(rpos) * Mat4::from_rotation_y(root_yaw);
+        if ground_feet {
+            let mut dy = 0.0_f32;
+            if let (Some(&lf), Some(&rf)) = (self.bone_idx.get("LeftFoot"), self.bone_idx.get("RightFoot")) {
+                let lfy = root_m.transform_point3(gp[lf].w_axis.truncate()).y;
+                let rfy = root_m.transform_point3(gp[rf].w_axis.truncate()).y;
+                dy = (self.rest_foot_y - lfy).max(self.rest_foot_y - rfy);
+            }
+            if let (Some(&lt), Some(&rt)) = (self.bone_idx.get("LeftToes"), self.bone_idx.get("RightToes")) {
+                let lty = root_m.transform_point3(gp[lt].w_axis.truncate()).y;
+                let rty = root_m.transform_point3(gp[rt].w_axis.truncate()).y;
+                dy = dy.max((self.rest_toe_y - lty).max(self.rest_toe_y - rty));
+            }
+            rpos.y += dy;
+            root_m = Mat4::from_translation(rpos) * Mat4::from_rotation_y(root_yaw);
+        }
+
+        let zup_m = Mat4::from_rotation_x(std::f32::consts::FRAC_PI_2) * root_m;
+        let mut out = HashMap::with_capacity(self.bone_idx.len());
+        for (bname, &idx) in &self.bone_idx {
+            out.insert(bname.clone(), zup_m.transform_point3(gp[idx].w_axis.truncate()));
+        }
+        out
     }
 
     pub fn apply_natural_pose(&mut self, breath_phase: f32, speaking: bool, cursor_yaw: f32, cursor_pitch: f32) {

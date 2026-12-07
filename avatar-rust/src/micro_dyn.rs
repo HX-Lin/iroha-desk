@@ -157,15 +157,22 @@ pub struct MicroDynParams {
     pub extra_torso_mass: f32,
     pub extra_torso_offset: Vec3,
     pub target_base_rot: Option<Quat>,
+    pub target_base_pos_xy: Option<glam::Vec2>,
+    pub target_base_vel_xy: glam::Vec2,
+    pub target_base_acc_xy: glam::Vec2,
+    pub target_base_angvel: Vec3,
+    pub target_base_angacc: Vec3,
+    pub qvel_targets_local: [Vec3; MAX_BODIES],
+    pub qacc_targets_local: [Vec3; MAX_BODIES],
     pub body_mass_scale: f32,
 }
 
 impl Default for MicroDynParams {
     fn default() -> Self {
         Self {
-            kp: 140.0,
-            kd: 18.0,
-            torque_limit: 65.0,
+            kp: 240.0,
+            kd: 11.0,
+            torque_limit: 95.0,
             gravity: 9.81,
             floor_friction: 1.35,
             solref_tc: 0.020,
@@ -173,6 +180,13 @@ impl Default for MicroDynParams {
             extra_torso_mass: 0.0,
             extra_torso_offset: Vec3::ZERO,
             target_base_rot: None,
+            target_base_pos_xy: None,
+            target_base_vel_xy: glam::Vec2::ZERO,
+            target_base_acc_xy: glam::Vec2::ZERO,
+            target_base_angvel: Vec3::ZERO,
+            target_base_angacc: Vec3::ZERO,
+            qvel_targets_local: [Vec3::ZERO; MAX_BODIES],
+            qacc_targets_local: [Vec3::ZERO; MAX_BODIES],
             body_mass_scale: 1.0,
         }
     }
@@ -237,6 +251,7 @@ pub struct MicroDynamicsEngine {
     active_pad_map: [usize; MAX_CONTACTS],
     pad_stick_xy: [glam::Vec2; MAX_CONTACTS],
     pad_stuck: [bool; MAX_CONTACTS],
+    err_integral: [f32; MAX_DOFS],
     pub stats: MicroDynStats,
 }
 
@@ -287,6 +302,7 @@ impl MicroDynamicsEngine {
             active_pad_map: [0; MAX_CONTACTS],
             pad_stick_xy: [glam::Vec2::ZERO; MAX_CONTACTS],
             pad_stuck: [false; MAX_CONTACTS],
+            err_integral: [0.0; MAX_DOFS],
             stats: MicroDynStats::default(),
         }
     }
@@ -304,12 +320,14 @@ impl MicroDynamicsEngine {
         }
         self.qvel.fill(0.0);
         self.pad_stuck.fill(false);
+        self.err_integral.fill(0.0);
     }
 
     pub fn apply_drop_test(&mut self, height_m: f32) {
         self.base_pos.z += height_m.clamp(0.05, 0.85);
         self.qvel[2] = 0.0;
         self.pad_stuck.fill(false);
+        self.err_integral.fill(0.0);
     }
 
     pub fn enforce_sole_floor_lift(&mut self, lift_z: f32) {
@@ -330,6 +348,7 @@ impl MicroDynamicsEngine {
         // Subtle pitch/roll angular recoil in Z-up
         self.qvel[3] = (self.qvel[3] - dv.y * 0.45).clamp(-3.0, 3.0);
         self.qvel[4] = (self.qvel[4] + dv.x * 0.45).clamp(-3.0, 3.0);
+        self.err_integral[..6].fill(0.0);
     }
 
     #[inline]
@@ -582,35 +601,76 @@ impl MicroDynamicsEngine {
         let mut kd_imp = [0.0_f32; MAX_DOFS];
         self.qfrc_ctrl[..nd].fill(0.0);
 
+        let tgt_xy = params
+            .target_base_pos_xy
+            .unwrap_or(glam::Vec2::new(self.rest_base_pos.x, self.rest_base_pos.y));
+        let tgt_rot = params.target_base_rot.unwrap_or(self.rest_base_rot).normalize();
+        let mut q_err_b = (tgt_rot * self.base_rot.conjugate()).normalize();
+        if q_err_b.w < 0.0 {
+            q_err_b = -q_err_b;
+        }
+        let (ax_b, base_rot_err_raw) = q_err_b.to_axis_angle();
+        let base_rot_err = if base_rot_err_raw.is_finite() { base_rot_err_raw } else { 0.0 };
+        let moving_root = params.target_base_vel_xy.length() > 0.05
+            || (tgt_xy - glam::Vec2::new(self.rest_base_pos.x, self.rest_base_pos.y)).length() > 0.05;
+        let active_loco = moving_root || base_rot_err > 0.08;
+
+        let grav_ratio = (9.81 / params.gravity.max(0.5)).clamp(0.0, 1.0);
+        let int_decay_base = (-5.0 * h).exp();
         if enable_balance {
             // DoF 2 (vertical Z) stays 100% free of artificial spring!
-            let bal_xy_kp = total_mass * 22.0;
-            let bal_xy_kd = total_mass * 8.0;
-            self.qfrc_ctrl[0] = (-bal_xy_kp * (self.base_pos.x - self.rest_base_pos.x) - bal_xy_kd * self.qvel[0]).clamp(-180.0, 180.0);
-            self.qfrc_ctrl[1] = (-bal_xy_kp * (self.base_pos.y - self.rest_base_pos.y) - bal_xy_kd * self.qvel[1]).clamp(-180.0, 180.0);
+            let (bal_xy_kp, bal_xy_kd, xy_lim) = if moving_root {
+                (total_mass * 165.0, total_mass * 19.5, 1300.0)
+            } else {
+                (total_mass * 95.0, total_mass * 14.0, 520.0)
+            };
+            let err_x = tgt_xy.x - self.base_pos.x;
+            let err_y = tgt_xy.y - self.base_pos.y;
+            let vx_err = params.target_base_vel_xy.x - self.qvel[0];
+            let vy_err = params.target_base_vel_xy.y - self.qvel[1];
+            self.err_integral[0] = (self.err_integral[0] * int_decay_base + err_x * h).clamp(-0.04, 0.04);
+            self.err_integral[1] = (self.err_integral[1] * int_decay_base + err_y * h).clamp(-0.04, 0.04);
+            let ki_xy = bal_xy_kp * 3.0;
+            self.qfrc_ctrl[0] = (total_mass * params.target_base_acc_xy.x
+                + bal_xy_kp * (err_x + h * vx_err)
+                + bal_xy_kd * vx_err
+                + ki_xy * self.err_integral[0])
+                .clamp(-xy_lim, xy_lim);
+            self.qfrc_ctrl[1] = (total_mass * params.target_base_acc_xy.y
+                + bal_xy_kp * (err_y + h * vy_err)
+                + bal_xy_kd * vy_err
+                + ki_xy * self.err_integral[1])
+                .clamp(-xy_lim, xy_lim);
             kp_imp[0] = bal_xy_kp * 0.25;
             kd_imp[0] = bal_xy_kd;
             kp_imp[1] = bal_xy_kp * 0.25;
             kd_imp[1] = bal_xy_kd;
 
-            // Upright orientation spring on base rot (DoFs 3..6) tracking target_base_rot
-            let tgt_rot = params.target_base_rot.unwrap_or(self.rest_base_rot).normalize();
-            let mut q_err_b = (tgt_rot * self.base_rot.conjugate()).normalize();
-            if q_err_b.w < 0.0 {
-                q_err_b = -q_err_b;
-            }
-            let (ax, ang) = q_err_b.to_axis_angle();
-            let err_b = if ang.is_finite() && ang > 1e-6 { ax * ang } else { Vec3::ZERO };
+            // Upright orientation controller on base rot (DoFs 3..6) with angvel feedforward + RNEA bias + leaky I
+            let err_b = if base_rot_err > 1e-6 { ax_b * base_rot_err } else { Vec3::ZERO };
+            let kp_r = total_mass * if active_loco { 72.0 } else { 52.0 };
+            let kd_r = total_mass * if active_loco { 3.8 } else { 3.0 };
+            let r_lim = if active_loco { 960.0 } else { 720.0 };
             for k in 0..3 {
-                let kp_r = total_mass * 14.0;
-                let kd_r = total_mass * 2.6;
-                self.qfrc_ctrl[3 + k] = (kp_r * err_b[k] - kd_r * self.qvel[3 + k]).clamp(-420.0, 420.0);
+                let w_err = params.target_base_angvel[k] - self.qvel[3 + k];
+                self.err_integral[3 + k] =
+                    (self.err_integral[3 + k] * int_decay_base + err_b[k] * h).clamp(-0.08, 0.08);
+                let ff_r = (self.qfrc_bias[3 + k] * 0.85 * grav_ratio).clamp(-r_lim * 0.45, r_lim * 0.45);
+                self.qfrc_ctrl[3 + k] = (self.mass_mat[3 + k][3 + k] * params.target_base_angacc[k]
+                    + kp_r * (err_b[k] + h * w_err)
+                    + kd_r * w_err
+                    + kp_r * 2.5 * self.err_integral[3 + k]
+                    + ff_r)
+                    .clamp(-r_lim, r_lim);
                 kp_imp[3 + k] = kp_r * 0.35;
                 kd_imp[3 + k] = kd_r;
             }
         }
 
-        let mut peak_torque_nm = 0.0_f32;
+        // Pass 1: Compute SPD lookahead + velocity-tracking + leaky-integral desired accelerations for all actuated joints
+        let mut qacc_des = [0.0_f32; MAX_DOFS];
+        let mut qacc_ff = [0.0_f32; MAX_DOFS];
+        let int_decay_j = (-4.5 * h).exp();
         for i in 1..nb {
             let b = &self.bodies[i];
             let q_tgt = q_targets.get(i).copied().unwrap_or(Quat::IDENTITY).normalize();
@@ -623,22 +683,51 @@ impl MicroDynamicsEngine {
             let p = b.parent.unwrap_or(0).min(i - 1);
             let joint_frame = self.body_rot[p] * Mat3::from_quat(b.rest_bridge);
             let err_world = joint_frame * err_local;
+            let vel_des_world = joint_frame * params.qvel_targets_local[i];
+            let acc_des_world = joint_frame * params.qacc_targets_local[i];
 
+            let d0 = 6 + (i - 1) * 3;
+            let kp_eff = params.kp * b.kp_scale;
+            let kd_eff = params.kd * b.kd_scale;
+            for k in 0..3 {
+                let d = d0 + k;
+                let v_err = vel_des_world[k] - self.qvel[d];
+                self.err_integral[d] = (self.err_integral[d] * int_decay_j + err_world[k] * h).clamp(-0.10, 0.10);
+                let e_lookahead = err_world[k] + h * v_err;
+                qacc_ff[d] = acc_des_world[k].clamp(-120.0, 120.0);
+                // True Computed-Torque desired acceleration = acc_ff + SPD(e, v_err) + I
+                qacc_des[d] = (qacc_ff[d]
+                    + kp_eff * e_lookahead
+                    + kd_eff * v_err
+                    + kp_eff * 2.2 * self.err_integral[d])
+                    .clamp(-450.0, 450.0);
+                let m_diag = self.mass_mat[d][d].max(b.min_actuator_inertia);
+                kp_imp[d] = kp_eff * m_diag;
+                kd_imp[d] = kd_eff * m_diag;
+            }
+        }
+
+        // Pass 2: Exact Implicit-SPD Coupled Computed-Torque Control (CRBA M_act * qacc_des + implicit FF) + 98% RNEA bias
+        let mut peak_torque_nm = 0.0_f32;
+        for i in 1..nb {
+            let b = &self.bodies[i];
             let t_lim = params.torque_limit * b.torque_scale;
             let d0 = 6 + (i - 1) * 3;
             let mut tau_j = Vec3::ZERO;
             for k in 0..3 {
-                let m_diag = self.mass_mat[d0 + k][d0 + k].max(b.min_actuator_inertia);
-                let kp_j = params.kp * b.kp_scale * m_diag;
-                let kd_j = params.kd * b.kd_scale * m_diag;
-                // Feedforward bias compensation calibrated against 1g baseline so gravity shifts remain visible
-                let grav_ratio = (9.81 / params.gravity.max(0.5)).clamp(0.0, 1.0);
-                let ff = (self.qfrc_bias[d0 + k] * 0.88 * grav_ratio).clamp(-t_lim * 0.65, t_lim * 0.65);
-                let tau_k = (kp_j * err_world[k] - kd_j * self.qvel[d0 + k] + ff).clamp(-t_lim, t_lim);
-                self.qfrc_ctrl[d0 + k] = tau_k;
+                let d = d0 + k;
+                let m_diag = self.mass_mat[d][d].max(b.min_actuator_inertia);
+                let mut tau_ctc = m_diag * qacc_des[d]
+                    + (h * kd_imp[d] + h * h * kp_imp[d]) * qacc_ff[d];
+                for j in 6..nd {
+                    if j != d {
+                        tau_ctc += self.mass_mat[d][j] * qacc_des[j];
+                    }
+                }
+                let ff = (self.qfrc_bias[d] * 0.98 * grav_ratio).clamp(-t_lim * 0.85, t_lim * 0.85);
+                let tau_k = (tau_ctc + ff).clamp(-t_lim, t_lim);
+                self.qfrc_ctrl[d] = tau_k;
                 tau_j[k] = tau_k;
-                kp_imp[d0 + k] = kp_j;
-                kd_imp[d0 + k] = kd_j;
             }
             peak_torque_nm = peak_torque_nm.max(tau_j.length());
         }
@@ -743,7 +832,14 @@ impl MicroDynamicsEngine {
                 let d_t = 0.992_f32;
                 let drift_x = (wp.x - self.pad_stick_xy[pad_i].x).clamp(-0.025, 0.025);
                 let drift_y = (wp.y - self.pad_stick_xy[pad_i].y).clamp(-0.025, 0.025);
-                let k_stick = 0.45 * k_imp * d_t;
+                let stick_scale = if moving_root {
+                    0.70
+                } else if active_loco {
+                    0.30
+                } else {
+                    1.0
+                };
+                let k_stick = 0.45 * k_imp * d_t * stick_scale;
                 self.c_aref[r_base] = -b_imp * v_c.z - k_imp * d_imp * wp.z;
                 self.c_aref[r_base + 1] = -b_imp * v_c.x - k_stick * drift_x;
                 self.c_aref[r_base + 2] = -b_imp * v_c.y - k_stick * drift_y;
@@ -897,8 +993,9 @@ impl MicroDynamicsEngine {
         let tgt_rot = params.target_base_rot.unwrap_or(self.rest_base_rot).normalize();
         let tgt_pos = if tgt_rot.dot(base_rot_next) < 0.0 { -tgt_rot } else { tgt_rot };
         let base_ang_err = 2.0 * tgt_pos.dot(base_rot_next).clamp(-1.0, 1.0).acos();
-        if base_ang_err > 0.38 {
-            base_rot_next = tgt_pos.slerp(base_rot_next, 0.38 / base_ang_err).normalize();
+        let max_base_ang = if active_loco { 0.16_f32 } else { 0.38_f32 };
+        if base_ang_err > max_base_ang {
+            base_rot_next = tgt_pos.slerp(base_rot_next, max_base_ang / base_ang_err).normalize();
             for k in 3..6 {
                 self.qvel[k] *= 0.5;
             }
@@ -1219,5 +1316,84 @@ mod tests {
         assert!(eng.stats.kinetic_energy_j < 1.0, "high residual ke={}", eng.stats.kinetic_energy_j);
         assert!((grf_sum - mg).abs() < mg * 0.06, "grf_sum={grf_sum} vs mg={mg}");
         assert!(eng.stats.active_contacts >= 2, "contacts={}", eng.stats.active_contacts);
+    }
+
+    #[test]
+    fn ctc_velocity_feedforward_tracks_fast_sinusoidal_motion_accurately() {
+        // Two-link arm under 1g gravity driven by a brisk 1.2 Hz sinusoidal trajectory
+        let mut bodies = [BodyDef::default(); MAX_BODIES];
+        bodies[0] = BodyDef {
+            parent: None,
+            mass: 30.0,
+            diag_inertia: Vec3::splat(0.6),
+            ..Default::default()
+        };
+        bodies[1] = BodyDef {
+            parent: Some(0),
+            local_offset: Vec3::new(0.2, 0.0, 0.2),
+            local_com: Vec3::new(0.0, 0.0, -0.15),
+            mass: 2.2,
+            diag_inertia: Vec3::splat(0.05),
+            kp_scale: 1.1,
+            kd_scale: 0.75,
+            torque_scale: 1.2,
+            min_actuator_inertia: 0.04,
+            max_target_err_rad: 1.2,
+            ..Default::default()
+        };
+        bodies[2] = BodyDef {
+            parent: Some(1),
+            local_offset: Vec3::new(0.0, 0.0, -0.30),
+            local_com: Vec3::new(0.0, 0.0, -0.12),
+            mass: 1.4,
+            diag_inertia: Vec3::splat(0.03),
+            kp_scale: 1.0,
+            kd_scale: 0.72,
+            torque_scale: 0.9,
+            min_actuator_inertia: 0.04,
+            max_target_err_rad: 1.2,
+            ..Default::default()
+        };
+        let pads = [ContactPadDef::default(); MAX_CONTACTS];
+        let mut eng = MicroDynamicsEngine::new(3, bodies, 0, pads, Vec3::new(0.0, 0.0, 1.0));
+        let mut q_targets = [Quat::IDENTITY; MAX_BODIES];
+        eng.reset_pose(Vec3::new(0.0, 0.0, 1.0), Quat::IDENTITY, &q_targets);
+
+        let h = 1.0 / 120.0;
+        let omega = std::f32::consts::TAU * 1.2;
+        let amp1 = 0.55_f32;
+        let amp2 = 0.65_f32;
+        let mut sq_err_sum = 0.0_f32;
+        let mut cnt = 0_u32;
+
+        for step in 0..180 {
+            let t = (step as f32) * h;
+            let a1 = amp1 * (omega * t).sin();
+            let a2 = amp2 * (omega * t - 0.5).sin();
+            let w1 = amp1 * omega * (omega * t).cos();
+            let w2 = amp2 * omega * (omega * t - 0.5).cos();
+            let dd1 = -amp1 * omega * omega * (omega * t).sin();
+            let dd2 = -amp2 * omega * omega * (omega * t - 0.5).sin();
+            q_targets[1] = Quat::from_rotation_x(a1);
+            q_targets[2] = Quat::from_rotation_x(a2);
+
+            let mut params = MicroDynParams::default();
+            params.target_base_pos_xy = Some(glam::Vec2::ZERO);
+            params.target_base_rot = Some(Quat::IDENTITY);
+            params.qvel_targets_local[1] = Vec3::new(w1, 0.0, 0.0);
+            params.qvel_targets_local[2] = Vec3::new(w2, 0.0, 0.0);
+            params.qacc_targets_local[1] = Vec3::new(dd1, 0.0, 0.0);
+            params.qacc_targets_local[2] = Vec3::new(dd2, 0.0, 0.0);
+
+            eng.step(h, &params, &q_targets, true);
+            if step >= 40 {
+                let e1 = eng.q_local[1].angle_between(q_targets[1]).to_degrees();
+                let e2 = eng.q_local[2].angle_between(q_targets[2]).to_degrees();
+                sq_err_sum += 0.5 * (e1 * e1 + e2 * e2);
+                cnt += 1;
+            }
+        }
+        let rms_deg = (sq_err_sum / (cnt as f32)).sqrt();
+        assert!(rms_deg < 3.5, "CTC + vel-FF RMS tracking error too high: {rms_deg:.2} deg");
     }
 }

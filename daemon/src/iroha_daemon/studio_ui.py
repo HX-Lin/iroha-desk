@@ -207,6 +207,21 @@ STUDIO_HTML = r"""<!DOCTYPE html>
     background: var(--surface-lowest); color: var(--primary); border-color: rgba(0,104,95,0.48);
     font-weight: 600; box-shadow: 0 3px 8px rgba(0,104,95,0.14);
   }
+  .ref-compare-hud {
+    display: none; align-items: center; flex-wrap: wrap; gap: 8px;
+    padding: 5px 11px; border-radius: 12px;
+    background: rgba(255,255,255,0.94);
+    border: 1px solid rgba(0,104,95,0.22);
+    box-shadow: 0 4px 12px rgba(23,29,28,0.08);
+    font-size: 11px; color: var(--text); max-width: 560px;
+  }
+  .ref-compare-hud.visible { display: inline-flex; }
+  .ref-legend-item { display: inline-flex; align-items: center; gap: 4px; font-weight: 500; white-space: nowrap; }
+  .ref-dot { width: 8px; height: 8px; border-radius: 9999px; display: inline-block; flex-shrink: 0; }
+  .ref-dot.gt { background: #FA296B; }
+  .ref-dot.act { background: #00B8A6; }
+  .ref-dot.err { background: #F59E0B; }
+  .ref-err-sep { color: var(--outline); }
   .stage-bot-bar {
     position: absolute; bottom: 14px; left: 16px; right: 16px;
     padding: 7px 14px; border-radius: 9999px;
@@ -478,9 +493,16 @@ STUDIO_HTML = r"""<!DOCTYPE html>
                   <button type="button" class="phys-pill active" data-phys-flag="show_floor">地面网格</button>
                   <button type="button" class="phys-pill active" data-phys-flag="show_com">质心 CoM</button>
                   <button type="button" class="phys-pill active" data-phys-flag="show_forces">接触力 GRF</button>
-                  <button type="button" class="phys-pill" data-phys-flag="show_skeleton">骨骼</button>
+                  <button type="button" class="phys-pill" data-phys-flag="show_skeleton">双骨架对比</button>
                   <button type="button" class="phys-pill" data-phys-flag="show_colliders">碰撞体</button>
                   <button type="button" class="phys-pill active" data-phys-flag="enabled">PD 动力学</button>
+                </div>
+                <div class="ref-compare-hud" id="ref-compare-hud" aria-live="polite">
+                  <span class="ref-legend-item"><span class="ref-dot gt"></span>数据集标准骨架</span>
+                  <span class="ref-legend-item"><span class="ref-dot act"></span>模型实际骨架</span>
+                  <span class="ref-legend-item"><span class="ref-dot err"></span>偏差</span>
+                  <span class="ref-err-sep">|</span>
+                  <span class="mono" id="ref-err-readout" style="color:var(--primary);font-weight:600;">点击「3D 对比试播」同步叠加</span>
                 </div>
               </div>
               <div class="stage-top-r">
@@ -561,8 +583,8 @@ STUDIO_HTML = r"""<!DOCTYPE html>
                 </div>
 
                 <div id="deck-physics" style="display:flex;flex-direction:column;gap:7px;">
-                  <div><div style="display:flex;justify-content:space-between;font-size:11.5px;"><span class="muted">PD 刚度 kp</span><span class="mono" id="pv-kp" style="color:var(--primary);">140</span></div><input id="pr-kp" type="range" min="20" max="360" step="5" value="140" style="width:100%;" /></div>
-                  <div><div style="display:flex;justify-content:space-between;font-size:11.5px;"><span class="muted">阻尼 kd</span><span class="mono" id="pv-kd" style="color:var(--primary);">18</span></div><input id="pr-kd" type="range" min="2" max="60" step="1" value="18" style="width:100%;" /></div>
+                  <div><div style="display:flex;justify-content:space-between;font-size:11.5px;"><span class="muted">PD 刚度 kp</span><span class="mono" id="pv-kp" style="color:var(--primary);">240</span></div><input id="pr-kp" type="range" min="20" max="360" step="5" value="240" style="width:100%;" /></div>
+                  <div><div style="display:flex;justify-content:space-between;font-size:11.5px;"><span class="muted">阻尼 kd</span><span class="mono" id="pv-kd" style="color:var(--primary);">11</span></div><input id="pr-kd" type="range" min="2" max="60" step="1" value="11" style="width:100%;" /></div>
                   <div><div style="display:flex;justify-content:space-between;font-size:11.5px;"><span class="muted">重力 g (m/s²)</span><span class="mono" id="pv-g" style="color:var(--primary);">9.81</span></div><input id="pr-g" type="range" min="0" max="20" step="0.1" value="9.81" style="width:100%;" /></div>
                   <div><div style="display:flex;justify-content:space-between;font-size:11.5px;"><span class="muted">人物体重 (kg)</span><span class="mono" id="pv-bmass" style="color:var(--primary);">52.0</span></div><input id="pr-bmass" type="range" min="25" max="100" step="1" value="52" style="width:100%;" /></div>
                   <div><div style="display:flex;justify-content:space-between;font-size:11.5px;"><span class="muted">吉他质量 (kg)</span><span class="mono" id="pv-mass" style="color:var(--primary);">3.4</span></div><input id="pr-mass" type="range" min="0.4" max="12" step="0.2" value="3.4" style="width:100%;" /></div>
@@ -700,17 +722,7 @@ STUDIO_HTML = r"""<!DOCTYPE html>
               </div>
 
               <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px 14px;">
-                <label style="display:flex;flex-direction:column;gap:3px;font-size:11.5px;">
-                  <span>意图标签 (Intent)</span>
-                  <select id="ds-intent" class="input-clean mono" style="padding:5px 9px;font-size:11.5px;">
-                    <option value="wave">wave · 挥手</option><option value="idle">idle · 待机</option>
-                    <option value="nod">nod · 点头</option><option value="happy">happy · 开心</option>
-                    <option value="thinking">thinking · 思考</option><option value="alert">alert · 警觉</option>
-                    <option value="dance_groove">dance_groove · 律动</option><option value="dance_swing">dance_swing · 摇摆</option>
-                    <option value="clap_sway">clap_sway · 拍手</option><option value="stroll">stroll · 漫步</option>
-                  </select>
-                </label>
-                <label style="display:flex;flex-direction:column;gap:3px;font-size:11.5px;">
+                <label style="display:flex;flex-direction:column;gap:3px;font-size:11.5px;grid-column:span 2;">
                   <span>情绪标签 (Emotion)</span>
                   <select id="ds-emotion" class="input-clean mono" style="padding:5px 9px;font-size:11.5px;">
                     <option value="0">0 · neutral (平静)</option><option value="1">1 · happy (开心)</option>
@@ -1318,12 +1330,14 @@ STUDIO_HTML = r"""<!DOCTYPE html>
   });
 
   const physState = {
-    enabled: true, kp: 140, kd: 18, torque_limit: 65, gravity: 9.81, body_mass: 52.0, keytar_mass: 3.4, floor_friction: 1.35, solref_tc: 0.020,
+    enabled: true, kp: 240, kd: 11, torque_limit: 95, gravity: 9.81, body_mass: 52.0, keytar_mass: 3.4, floor_friction: 1.35, solref_tc: 0.020,
     show_floor: true, show_com: true, show_forces: true, show_skeleton: false, show_colliders: false
   };
   let physTimer = null;
   function syncPhysUi() {
     document.querySelectorAll("[data-phys-flag]").forEach(b => b.classList.toggle("active", !!physState[b.dataset.physFlag]));
+    const hud = document.getElementById("ref-compare-hud");
+    if (hud) hud.classList.toggle("visible", !!physState.show_skeleton);
     document.getElementById("pr-kp").value = physState.kp; document.getElementById("pv-kp").textContent = Math.round(physState.kp);
     document.getElementById("pr-kd").value = physState.kd; document.getElementById("pv-kd").textContent = Math.round(physState.kd);
     document.getElementById("pr-g").value = physState.gravity; document.getElementById("pv-g").textContent = Number(physState.gravity).toFixed(2);
@@ -1349,7 +1363,7 @@ STUDIO_HTML = r"""<!DOCTYPE html>
   }));
   document.querySelectorAll("[data-phys-preset]").forEach(b => b.addEventListener("click", () => {
     const pr = b.dataset.physPreset;
-    if (pr === "earth" || pr === "reset") { Object.assign(physState, { enabled: true, kp: 140, kd: 18, gravity: 9.81, body_mass: 52.0, keytar_mass: 3.4, floor_friction: 1.35, solref_tc: 0.020 }); }
+    if (pr === "earth" || pr === "reset") { Object.assign(physState, { enabled: true, kp: 240, kd: 11, torque_limit: 95, gravity: 9.81, body_mass: 52.0, keytar_mass: 3.4, floor_friction: 1.35, solref_tc: 0.020 }); }
     else if (pr === "moon") { Object.assign(physState, { enabled: true, kp: 110, kd: 12, gravity: 1.62, keytar_mass: 3.4 }); }
     else if (pr === "soft") { Object.assign(physState, { enabled: true, kp: 45, kd: 8, gravity: 9.81, keytar_mass: 6.0, solref_tc: 0.045 }); }
     syncPhysUi(); sendPhysics(true);
@@ -1387,12 +1401,26 @@ STUDIO_HTML = r"""<!DOCTYPE html>
           document.getElementById("p-com").textContent = ph.com.map(v => Number(v).toFixed(3)).join(", ");
         }
       }
-      if (s.running && st.panel === "jepa-live") {
+      const rc = s.ref_compare || null;
+      const hud = document.getElementById("ref-compare-hud");
+      const errLbl = document.getElementById("ref-err-readout");
+      const skelOn = !!(s.physics && s.physics.show_skeleton) || !!physState.show_skeleton;
+      if (hud) hud.classList.toggle("visible", skelOn || !!(rc && rc.active));
+      if (errLbl) {
+        if (rc && rc.active) {
+          errLbl.textContent = `均差 ${Number(rc.mean_err_cm || 0).toFixed(1)}cm · 峰值 ${Number(rc.max_err_cm || 0).toFixed(1)}cm (${rc.max_joint || "-"}) · 骨盆 ${Number(rc.hips_err_cm || 0).toFixed(1)} · 手 ${Number(rc.hands_err_cm || 0).toFixed(1)} · 脚 ${Number(rc.feet_err_cm || 0).toFixed(1)}`;
+        } else {
+          errLbl.textContent = "点击「3D 对比试播」同步叠加标准骨架";
+        }
+      }
+      if (s.running && (st.panel === "jepa-live" || st.panel === "jepa-dataset" || st.panel === "jepa-planner")) {
         const img = document.getElementById("live-3d-img");
         if (img && img.naturalWidth === 0 && Date.now() - st.liveStreamAttachedAt > 2500) {
           attachLiveStream(true);
         }
-        document.getElementById("live-obs-img").src = `/api/studio/jepa/live-obs-img?t=${Date.now()}`;
+        if (st.panel === "jepa-live") {
+          document.getElementById("live-obs-img").src = `/api/studio/jepa/live-obs-img?t=${Date.now()}`;
+        }
       }
     } catch (_) {}
   }
@@ -2091,21 +2119,32 @@ STUDIO_HTML = r"""<!DOCTYPE html>
             <div style="min-width:0;flex:1;">
               <div style="display:flex;align-items:center;gap:6px;">
                 <span class="mono" style="font-size:11.5px;font-weight:600;color:var(--primary);">${s.id}</span>
-                <span class="tpl-tag">${s.intent}</span>
+                ${(s.intent && s.intent !== "custom") ? `<span class="tpl-tag">${s.intent}</span>` : ""}
                 <span class="mono muted" style="font-size:10.5px;">${s.frames}f · ${s.duration_sec}s · ${s.split}</span>
               </div>
               <div class="muted" style="font-size:11.5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${s.caption || ""}</div>
             </div>
             <div style="display:flex;gap:5px;flex-shrink:0;">
-              <button type="button" class="intent-pill active" data-ds-play="${s.id}">3D 试播</button>
+              <button type="button" class="intent-pill active" data-ds-play="${s.id}">3D 对比试播</button>
               <button type="button" class="intent-pill" data-ds-del="${s.id}">删除</button>
             </div>
           </div>
         `).join("") : `<span class="muted" style="font-size:12px;">暂无样本 — 在左侧输入动作描述并点击「输入文本生成样本」。</span>`;
         list.querySelectorAll("[data-ds-play]").forEach(b => b.addEventListener("click", async () => {
           try {
+            if (!physState.show_skeleton) {
+              physState.show_skeleton = true;
+              syncPhysUi();
+            }
+            await api("/api/studio/jepa/live/physics", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify(physState),
+            });
+            const img = document.getElementById("live-3d-img");
+            if (img && img.naturalWidth === 0) attachLiveStream(true);
             await api("/api/studio/jepa/dataset/preview", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ clip_id: b.dataset.dsPlay }) });
-            toast(`3D 试播: ${b.dataset.dsPlay}`);
+            toast(`双骨架同步试播: ${b.dataset.dsPlay}（品红=标准 · 青色=模型）`);
           } catch (e) { toast("试播失败: " + e.message); }
         }));
         list.querySelectorAll("[data-ds-del]").forEach(b => b.addEventListener("click", async () => {
@@ -2149,7 +2188,6 @@ STUDIO_HTML = r"""<!DOCTYPE html>
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           prompt,
-          intent: document.getElementById("ds-intent").value,
           emotion_id: +document.getElementById("ds-emotion").value,
           duration_sec: +document.getElementById("ds-dur").value,
           num_seeds: +document.getElementById("ds-seeds").value,

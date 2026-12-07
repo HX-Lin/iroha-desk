@@ -57,7 +57,11 @@ pub struct MotionClip {
     #[serde(default)]
     pub frames: Vec<MotionFrame>,
     #[serde(default)]
+    pub return_walk_frames: Vec<MotionFrame>,
+    #[serde(default)]
     pub closed_loop: bool,
+    #[serde(default)]
+    pub root_motion: bool,
     #[serde(default = "default_layer_mask")]
     pub layer_mask: String,
     #[serde(default = "default_unit_weight")]
@@ -127,6 +131,14 @@ impl MotionClip {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ReturnPhase {
+    None,
+    TurnToOrigin,
+    WalkToOrigin,
+    TurnToFront,
+}
+
 pub struct MotionPlayer {
     clip: Option<MotionClip>,
     time: f32,
@@ -146,6 +158,32 @@ pub struct MotionPlayer {
     xfade_dur: f32,
     blend_in_dur: f32,
     blend_out_dur: f32,
+    return_phase: ReturnPhase,
+    return_phase_t: f32,
+    return_start_yaw: f32,
+    return_walk_loop_t: f32,
+    return_gait_weight: f32,
+    prev_stance_contact: Option<(u8, glam::Vec2)>,
+    root_slip_offset: glam::Vec2,
+    ref_pose: Option<ReferenceSkeletonPose>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct ReferenceSkeletonPose {
+    pub joints_zup: HashMap<String, Vec3>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct RefTrackingError {
+    pub active: bool,
+    pub mean_err_cm: f32,
+    pub max_err_cm: f32,
+    pub max_joint: String,
+    pub hips_err_cm: f32,
+    pub head_err_cm: f32,
+    pub hands_err_cm: f32,
+    pub feet_err_cm: f32,
+    pub root_xz_err_cm: f32,
 }
 
 impl Default for MotionPlayer {
@@ -161,8 +199,18 @@ fn quintic01(t: f32) -> f32 {
 }
 
 #[inline]
-fn max_ang_rate_rad(bone_name: &str) -> f32 {
-    if bone_name.contains("Arm") || bone_name.contains("Hand") || bone_name.contains("Shoulder") {
+fn max_ang_rate_rad(bone_name: &str, root_motion: bool) -> f32 {
+    if root_motion {
+        if bone_name.contains("Leg")
+            || bone_name.contains("Foot")
+            || bone_name.contains("Toes")
+            || bone_name == "Hips"
+        {
+            9.0
+        } else {
+            5.5
+        }
+    } else if bone_name.contains("Arm") || bone_name.contains("Hand") || bone_name.contains("Shoulder") {
         1.85
     } else {
         1.50
@@ -208,11 +256,23 @@ impl MotionPlayer {
             xfade_dur: 0.55,
             blend_in_dur: 0.48,
             blend_out_dur: 0.65,
+            return_phase: ReturnPhase::None,
+            return_phase_t: 0.0,
+            return_start_yaw: std::f32::consts::PI,
+            return_walk_loop_t: 0.0,
+            return_gait_weight: 0.0,
+            prev_stance_contact: None,
+            root_slip_offset: glam::Vec2::ZERO,
+            ref_pose: None,
         }
     }
 
+    pub fn reference_pose(&self) -> Option<&ReferenceSkeletonPose> {
+        self.ref_pose.as_ref()
+    }
+
     pub fn is_active(&self) -> bool {
-        self.active || self.blend > 0.005
+        self.active || self.return_phase != ReturnPhase::None || self.blend > 0.005
     }
 
     pub fn is_closed_loop_active(&self) -> bool {
@@ -255,6 +315,12 @@ impl MotionPlayer {
         self.clip = Some(clip);
         self.time = 0.0;
         self.active = true;
+        self.return_phase = ReturnPhase::None;
+        self.return_phase_t = 0.0;
+        self.return_gait_weight = 0.0;
+        self.prev_stance_contact = None;
+        self.root_slip_offset = glam::Vec2::ZERO;
+        self.ref_pose = None;
     }
 
     pub fn push_closed_loop_chunk(&mut self, mut clip: MotionClip) {
@@ -274,6 +340,12 @@ impl MotionPlayer {
             self.clip = Some(clip);
             self.time = 0.0;
             self.active = true;
+            self.return_phase = ReturnPhase::None;
+            self.return_phase_t = 0.0;
+            self.return_gait_weight = 0.0;
+            self.prev_stance_contact = None;
+            self.root_slip_offset = glam::Vec2::ZERO;
+            self.ref_pose = None;
         } else {
             self.start_clip(clip);
         }
@@ -282,6 +354,12 @@ impl MotionPlayer {
     pub fn stop(&mut self, avatar: &mut VrmAvatar) {
         self.active = false;
         self.blend = 0.0;
+        self.return_phase = ReturnPhase::None;
+        self.return_phase_t = 0.0;
+        self.return_gait_weight = 0.0;
+        self.prev_stance_contact = None;
+        self.root_slip_offset = glam::Vec2::ZERO;
+        self.ref_pose = None;
         self.clip = None;
         self.smooth_bones.clear();
         self.last_face.clear();
@@ -305,7 +383,7 @@ impl MotionPlayer {
 
     /// Returns `true` while motion is playing or blending out.
     pub fn update(&mut self, avatar: &mut VrmAvatar, dt: f32, docked: bool, speaking: bool) -> bool {
-        if !self.active && self.blend <= 0.005 {
+        if !self.active && self.return_phase == ReturnPhase::None && self.blend <= 0.005 {
             return false;
         }
         let Some(clip) = self.clip.as_ref() else {
@@ -319,6 +397,8 @@ impl MotionPlayer {
 
         let dt = dt.clamp(0.0005, 0.05);
         let dur = (clip.frames.len() as f32) / clip.fps.max(1.0);
+        let mut return_step_dir = glam::Vec2::ZERO;
+        let mut return_step_len = 0.0_f32;
         if self.active {
             let base_speed = if clip.intent.starts_with("sling_keytar") { 0.43 } else { 0.85 };
             let play_speed = base_speed * clip.speed.clamp(0.35, 2.0);
@@ -326,6 +406,92 @@ impl MotionPlayer {
             self.blend = (self.blend + dt / self.blend_in_dur.max(0.08)).min(1.0);
             if self.time >= dur {
                 self.active = false;
+                let dist_xz = glam::Vec2::new(
+                    self.root_pos.x + self.root_slip_offset.x,
+                    self.root_pos.z + self.root_slip_offset.y,
+                )
+                .length();
+                if clip.root_motion && dist_xz > 0.25 {
+                    self.root_pos.x += self.root_slip_offset.x;
+                    self.root_pos.z += self.root_slip_offset.y;
+                    self.root_slip_offset = glam::Vec2::ZERO;
+                    self.prev_stance_contact = None;
+                    self.return_phase = ReturnPhase::TurnToOrigin;
+                    self.return_phase_t = 0.0;
+                    self.return_start_yaw = self.root_yaw;
+                    self.return_walk_loop_t = if !clip.return_walk_frames.is_empty() { 0.0 } else { dur * 0.15 };
+                    self.return_gait_weight = 0.0;
+                }
+            }
+        } else if self.return_phase != ReturnPhase::None {
+            match self.return_phase {
+                ReturnPhase::TurnToOrigin => {
+                    self.blend = 1.0;
+                    self.return_phase_t += dt;
+                    let to_orig = glam::Vec2::new(-self.root_pos.x, -self.root_pos.z)
+                        .normalize_or(glam::Vec2::new(0.0, -1.0));
+                    let tgt_yaw = (-to_orig.x).atan2(-to_orig.y);
+                    let u = quintic01(self.return_phase_t / 0.80);
+                    self.root_yaw = lerp_angle(self.return_start_yaw, tgt_yaw, u);
+                    self.root_pos.y *= (-6.0 * dt).exp();
+                    self.return_gait_weight = 0.15 * (u * std::f32::consts::PI).sin();
+                    if self.return_phase_t >= 0.80 {
+                        self.return_phase = ReturnPhase::WalkToOrigin;
+                        self.return_phase_t = 0.0;
+                        self.prev_stance_contact = None;
+                    }
+                }
+                ReturnPhase::WalkToOrigin => {
+                    self.blend = 1.0;
+                    self.return_phase_t += dt;
+                    let to_orig = glam::Vec2::new(-self.root_pos.x, -self.root_pos.z);
+                    let dist = to_orig.length();
+                    if dist <= 0.05 || self.return_phase_t >= 12.0 {
+                        self.return_phase = ReturnPhase::TurnToFront;
+                        self.return_phase_t = 0.0;
+                        self.return_start_yaw = self.root_yaw;
+                        self.return_gait_weight = 0.0;
+                        self.prev_stance_contact = None;
+                    } else {
+                        let dir = to_orig / dist;
+                        let ease_in = quintic01(self.return_phase_t / 0.45);
+                        let ease_out = (dist / 0.45).clamp(0.20, 1.0);
+                        let speed = 0.58 * ease_in * ease_out;
+                        let step = (speed * dt).min(dist);
+                        return_step_dir = dir;
+                        return_step_len = step;
+                        self.root_pos.x += dir.x * step;
+                        self.root_pos.z += dir.y * step;
+                        self.root_pos.y *= (-6.0 * dt).exp();
+                        let walk_yaw = (-dir.x).atan2(-dir.y);
+                        self.root_yaw = lerp_angle(self.root_yaw, walk_yaw, 1.0 - (-6.0 * dt).exp());
+
+                        let (loop_lo, loop_span) = if !clip.return_walk_frames.is_empty() {
+                            let r_dur = (clip.return_walk_frames.len() as f32) / clip.fps.max(1.0);
+                            (0.0_f32, r_dur.max(0.20))
+                        } else {
+                            (dur * 0.15, (dur * 0.70).max(0.20))
+                        };
+                        self.return_walk_loop_t += dt * (speed / 0.78).clamp(0.05, 0.90);
+                        if self.return_walk_loop_t >= loop_lo + loop_span {
+                            self.return_walk_loop_t = loop_lo + (self.return_walk_loop_t - loop_lo) % loop_span;
+                        }
+                        self.return_gait_weight = ease_in * (dist / 0.35).clamp(0.0, 1.0);
+                    }
+                }
+                ReturnPhase::TurnToFront => {
+                    self.return_phase_t += dt;
+                    let u = quintic01(self.return_phase_t / 0.85);
+                    self.root_yaw = lerp_angle(self.return_start_yaw, std::f32::consts::PI, u);
+                    self.root_pos = self.root_pos.lerp(Vec3::ZERO, 1.0 - (-6.0 * dt).exp());
+                    self.return_gait_weight = 0.0;
+                    self.blend = (1.0 - u).max(0.0);
+                    if self.return_phase_t >= 0.85 {
+                        self.stop(avatar);
+                        return false;
+                    }
+                }
+                ReturnPhase::None => {}
             }
         } else {
             self.blend = (self.blend - dt / self.blend_out_dur.max(0.10)).max(0.0);
@@ -348,40 +514,96 @@ impl MotionPlayer {
             _ => clip.lower_weight.clamp(0.0, 1.0),
         };
 
-        let clamped_t = self.time.clamp(0.0, (dur - 0.001).max(0.0));
-        let f_float = clamped_t * clip.fps;
-        let f0 = (f_float.floor() as usize).min(clip.frames.len() - 1);
-        let f1 = (f0 + 1).min(clip.frames.len() - 1);
+        let active_frames: &[MotionFrame] =
+            if self.return_phase != ReturnPhase::None && !clip.return_walk_frames.is_empty() {
+                &clip.return_walk_frames
+            } else {
+                &clip.frames
+            };
+        let active_dur = (active_frames.len() as f32) / clip.fps.max(1.0);
+        let sample_t = if self.return_phase != ReturnPhase::None {
+            self.return_walk_loop_t.clamp(0.0, (active_dur - 0.001).max(0.0))
+        } else {
+            self.time.clamp(0.0, (active_dur - 0.001).max(0.0))
+        };
+        let bone_w = if self.return_phase != ReturnPhase::None {
+            self.return_gait_weight
+        } else {
+            smooth_w
+        };
+        let f_float = sample_t * clip.fps;
+        let f0 = (f_float.floor() as usize).min(active_frames.len() - 1);
+        let f1 = if self.return_phase != ReturnPhase::None && !clip.return_walk_frames.is_empty() {
+            (f0 + 1) % active_frames.len()
+        } else {
+            (f0 + 1).min(active_frames.len() - 1)
+        };
         let alpha = f_float - f_float.floor();
-        let kf0 = &clip.frames[f0];
-        let kf1 = &clip.frames[f1];
+        let kf0 = &active_frames[f0];
+        let kf1 = &active_frames[f1];
 
-        let damp = 1.0 - (-6.5_f32 * dt).exp();
+        let damp = 1.0 - (-12.0_f32 * dt).exp();
+        let bone_damp = if clip.root_motion { 1.0 - (-28.0_f32 * dt).exp() } else { damp };
+        let pos_damp = if clip.root_motion { 1.0 - (-28.0_f32 * dt).exp() } else { damp };
+        let mut raw_root_pos = Vec3::ZERO;
+        let mut raw_root_yaw = std::f32::consts::PI;
+        let mut clip_vel_xz = glam::Vec2::ZERO;
         if self.active {
             let cp0 = kf0.pos();
             let cp1 = kf1.pos();
-            let x_lim = if docked { 0.10 } else { 0.22 };
-            let z_lim = if docked { 0.08 } else { 0.14 };
-            let mut target_pos = Vec3::new(
-                -(cp0[0] + (cp1[0] - cp0[0]) * alpha).clamp(-x_lim, x_lim),
-                cp0[1] + (cp1[1] - cp0[1]) * alpha,
-                -(cp0[2] + (cp1[2] - cp0[2]) * alpha).clamp(-z_lim, z_lim),
-            );
+            let (vp0, vp1) = if f1 > f0 {
+                (cp0, cp1)
+            } else if f0 > 0 {
+                (active_frames[f0 - 1].pos(), cp0)
+            } else {
+                (cp0, cp1)
+            };
+            let base_speed = if clip.intent.starts_with("sling_keytar") { 0.43 } else { 0.85 };
+            let play_speed = base_speed * clip.speed.clamp(0.35, 2.0);
+            let dv_x = (vp1[0] - vp0[0]) * clip.fps * play_speed;
+            let dv_z = (vp1[2] - vp0[2]) * clip.fps * play_speed;
+            clip_vel_xz = if clip.root_motion {
+                glam::Vec2::new(dv_x, dv_z)
+            } else {
+                glam::Vec2::new(-dv_x, -dv_z)
+            };
+            let x_lim = if clip.root_motion { 6.0 } else if docked { 0.10 } else { 0.22 };
+            let z_lim = if clip.root_motion { 6.0 } else if docked { 0.08 } else { 0.14 };
+            let px = (cp0[0] + (cp1[0] - cp0[0]) * alpha).clamp(-x_lim, x_lim);
+            let py = cp0[1] + (cp1[1] - cp0[1]) * alpha;
+            let pz = (cp0[2] + (cp1[2] - cp0[2]) * alpha).clamp(-z_lim, z_lim);
+            let mut target_pos = if clip.root_motion {
+                Vec3::new(px, py, pz)
+            } else {
+                Vec3::new(-px, py, -pz)
+            };
+            raw_root_pos = target_pos;
             let y0 = kf0.yaw();
             let y1 = kf1.yaw();
             let mut target_yaw = std::f32::consts::PI + lerp_angle(y0, y1, alpha);
+            raw_root_yaw = target_yaw;
             if in_xfade {
                 target_pos = self.xfade_pos.lerp(target_pos, xf);
                 target_yaw = lerp_angle(self.xfade_yaw, target_yaw, xf);
             }
-            self.root_pos = self.root_pos.lerp(target_pos, damp);
-            self.root_yaw = lerp_angle(self.root_yaw, target_yaw, damp);
+            self.root_pos = self.root_pos.lerp(target_pos, pos_damp);
+            self.root_yaw = lerp_angle(self.root_yaw, target_yaw, pos_damp);
         }
-        avatar.root_pos.x = self.root_pos.x * smooth_w * lower_eff;
-        avatar.root_pos.y = self.root_pos.y * smooth_w * lower_eff;
-        avatar.root_pos.z = self.root_pos.z * smooth_w * lower_eff;
-        avatar.root_yaw = lerp_angle(std::f32::consts::PI, self.root_yaw, smooth_w * lower_eff);
+        if self.return_phase != ReturnPhase::None {
+            avatar.root_pos = self.root_pos * lower_eff;
+            avatar.root_yaw = lerp_angle(std::f32::consts::PI, self.root_yaw, lower_eff);
+        } else {
+            avatar.root_pos.x = (self.root_pos.x + self.root_slip_offset.x) * smooth_w * lower_eff;
+            avatar.root_pos.y = self.root_pos.y * smooth_w * lower_eff;
+            avatar.root_pos.z = (self.root_pos.z + self.root_slip_offset.y) * smooth_w * lower_eff;
+            avatar.root_yaw = lerp_angle(std::f32::consts::PI, self.root_yaw, smooth_w * lower_eff);
+        }
 
+        let mut raw_bones: Option<HashMap<String, Quat>> = if self.active {
+            Some(HashMap::with_capacity(24))
+        } else {
+            None
+        };
         if let (Some(b0), false) = (&kf0.b, clip.bone_names.is_empty()) {
             let b1 = kf1.b.as_ref().unwrap_or(b0);
             let bn_cnt = clip.bone_names.len().min(b0.len() / 4).min(b1.len() / 4);
@@ -391,15 +613,18 @@ impl MotionPlayer {
                 let q0 = Quat::from_xyzw(b0[off], b0[off + 1], b0[off + 2], b0[off + 3]).normalize();
                 let q1 = Quat::from_xyzw(b1[off], b1[off + 1], b1[off + 2], b1[off + 3]).normalize();
                 let mut target_q = q0.slerp(q1, alpha);
+                if let Some(rb) = raw_bones.as_mut() {
+                    rb.insert(bname.clone(), target_q);
+                }
                 if in_xfade {
                     if let Some(&q_old) = self.xfade_bones.get(bname) {
                         target_q = q_old.slerp(target_q, xf);
                     }
                 }
                 let prev = *self.smooth_bones.get(bname).unwrap_or(&target_q);
-                let sm = step_quat_capped(prev, target_q, damp, max_ang_rate_rad(bname) * dt);
+                let sm = step_quat_capped(prev, target_q, bone_damp, max_ang_rate_rad(bname, clip.root_motion) * dt);
                 self.smooth_bones.insert(bname.clone(), sm);
-                let bw = smooth_w * bone_layer_weight(bname, &clip.layer_mask, clip.upper_weight, clip.lower_weight);
+                let bw = bone_w * bone_layer_weight(bname, &clip.layer_mask, clip.upper_weight, clip.lower_weight);
                 if bw > 0.001 {
                     avatar.blend_bone_skel_rotation(bname, sm, bw);
                 }
@@ -411,24 +636,130 @@ impl MotionPlayer {
                 let q0 = Quat::from_xyzw(a0[0], a0[1], a0[2], a0[3]).normalize();
                 let q1 = Quat::from_xyzw(a1[0], a1[1], a1[2], a1[3]).normalize();
                 let mut target_q = q0.slerp(q1, alpha);
+                if let Some(rb) = raw_bones.as_mut() {
+                    rb.insert(bname.clone(), target_q);
+                }
                 if in_xfade {
                     if let Some(&q_old) = self.xfade_bones.get(bname) {
                         target_q = q_old.slerp(target_q, xf);
                     }
                 }
                 let prev = *self.smooth_bones.get(bname).unwrap_or(&target_q);
-                let sm = step_quat_capped(prev, target_q, damp, max_ang_rate_rad(bname) * dt);
+                let sm = step_quat_capped(prev, target_q, bone_damp, max_ang_rate_rad(bname, clip.root_motion) * dt);
                 self.smooth_bones.insert(bname.clone(), sm);
-                let bw = smooth_w * bone_layer_weight(bname, &clip.layer_mask, clip.upper_weight, clip.lower_weight);
+                let bw = bone_w * bone_layer_weight(bname, &clip.layer_mask, clip.upper_weight, clip.lower_weight);
                 if bw > 0.001 {
                     avatar.blend_bone_skel_rotation(bname, sm, bw);
                 }
             }
         }
 
+        if let Some(rb) = raw_bones {
+            let ref_rpos = raw_root_pos * lower_eff;
+            let ref_ryaw = lerp_angle(std::f32::consts::PI, raw_root_yaw, lower_eff);
+            let joints_zup = avatar.eval_skel_world_positions_zup(ref_rpos, ref_ryaw, &rb, clip.foot_lock);
+            self.ref_pose = Some(ReferenceSkeletonPose { joints_zup });
+        } else {
+            self.ref_pose = None;
+        }
+
         avatar.update_global_poses();
         if clip.foot_lock {
-            avatar.ground_feet_to_floor_weighted(smooth_w);
+            avatar.ground_feet_to_floor_weighted(if self.return_phase != ReturnPhase::None { 1.0 } else { smooth_w });
+        }
+        let is_locomoting = self.return_phase == ReturnPhase::WalkToOrigin
+            || (self.active && clip_vel_xz.length() > 0.15);
+        if clip.foot_lock
+            && clip.root_motion
+            && lower_eff > 0.5
+            && ((self.active && smooth_w > 0.5 && is_locomoting)
+                || self.return_phase == ReturnPhase::WalkToOrigin)
+        {
+            let root_m = glam::Mat4::from_translation(avatar.root_pos)
+                * glam::Mat4::from_rotation_y(avatar.root_yaw);
+            let contacts: [(u8, &str, f32); 4] = [
+                (0, "LeftFoot", avatar.rest_foot_y),
+                (1, "LeftToes", avatar.rest_toe_y),
+                (2, "RightFoot", avatar.rest_foot_y),
+                (3, "RightToes", avatar.rest_toe_y),
+            ];
+            let mut best: Option<(u8, f32, glam::Vec2)> = None;
+            for &(cid, bname, rest_y) in &contacts {
+                if let Some(&idx) = avatar.bone_idx.get(bname) {
+                    let wp = root_m.transform_point3(avatar.global_pose[idx].w_axis.truncate());
+                    let clr = wp.y - rest_y;
+                    let xz = glam::Vec2::new(wp.x, wp.z);
+                    if best.map_or(true, |(_, bclr, _)| clr < bclr) {
+                        best = Some((cid, clr, xz));
+                    }
+                }
+            }
+            if let Some((best_id, best_clr, best_xz)) = best {
+                if best_clr < 0.028 {
+                    if let Some((prev_id, prev_xz)) = self.prev_stance_contact {
+                        if prev_id == best_id {
+                            let slide = best_xz - prev_xz;
+                            let w_stance = (1.0 - best_clr.max(0.0) / 0.028).clamp(0.0, 1.0) * 0.98;
+                            let corr = (slide * w_stance).clamp_length_max(0.045);
+                            if self.return_phase == ReturnPhase::WalkToOrigin {
+                                let dist_orig =
+                                    glam::Vec2::new(self.root_pos.x, self.root_pos.z).length();
+                                let approach_fade = ((dist_orig - 0.12) / 0.25).clamp(0.0, 1.0);
+                                let mut ret_corr = corr * approach_fade;
+                                // Never allow stance-foot correction to cancel more than 65% of forward progress toward origin.
+                                if return_step_dir.length_squared() > 0.5 {
+                                    let back_proj = ret_corr.dot(return_step_dir);
+                                    let max_back = return_step_len * 0.65;
+                                    if back_proj > max_back {
+                                        ret_corr -= return_step_dir * (back_proj - max_back);
+                                    }
+                                }
+                                self.root_pos.x -= ret_corr.x;
+                                self.root_pos.z -= ret_corr.y;
+                                avatar.root_pos.x -= ret_corr.x;
+                                avatar.root_pos.z -= ret_corr.y;
+                                self.prev_stance_contact = Some((best_id, best_xz - ret_corr));
+                            } else {
+                                // Directional anti-slip: strong lock along travel direction, bounded lock laterally during stance
+                                let fwd = clip_vel_xz.normalize_or(glam::Vec2::new(0.0, 1.0));
+                                let lat = glam::Vec2::new(-fwd.y, fwd.x);
+                                let corr_fwd = fwd * (slide.dot(fwd) * w_stance).clamp(-0.045, 0.045);
+                                let corr_lat = lat * (slide.dot(lat) * w_stance * 0.78).clamp(-0.018, 0.018);
+                                let prev_off = self.root_slip_offset;
+                                let mut next_off = prev_off - (corr_fwd + corr_lat);
+                                let off_f = next_off.dot(fwd).clamp(-1.20, 1.20);
+                                let off_l = next_off.dot(lat).clamp(-0.045, 0.045);
+                                next_off = fwd * off_f + lat * off_l;
+                                let applied = prev_off - next_off;
+                                self.root_slip_offset = next_off;
+                                avatar.root_pos.x -= applied.x;
+                                avatar.root_pos.z -= applied.y;
+                                self.prev_stance_contact = Some((best_id, best_xz - applied));
+                            }
+                        } else {
+                            if self.active {
+                                let fwd = clip_vel_xz.normalize_or(glam::Vec2::new(0.0, 1.0));
+                                let lat = glam::Vec2::new(-fwd.y, fwd.x);
+                                let off_f = self.root_slip_offset.dot(fwd);
+                                let off_l = self.root_slip_offset.dot(lat) * 0.65;
+                                self.root_slip_offset = fwd * off_f + lat * off_l;
+                            }
+                            self.prev_stance_contact = Some((best_id, best_xz));
+                        }
+                    } else {
+                        self.prev_stance_contact = Some((best_id, best_xz));
+                    }
+                } else {
+                    self.prev_stance_contact = None;
+                }
+            } else {
+                self.prev_stance_contact = None;
+            }
+        } else {
+            if self.active && !is_locomoting {
+                self.root_slip_offset *= (-8.0 * dt).exp();
+            }
+            self.prev_stance_contact = None;
         }
 
         if let (Some(f0_arr), false) = (&kf0.f, clip.face_names.is_empty()) {
@@ -492,6 +823,78 @@ fn lerp_angle(a: f32, b: f32, t: f32) -> f32 {
     a + diff * t
 }
 
+pub fn compute_ref_tracking_error(
+    avatar: &VrmAvatar,
+    ref_pose: Option<&ReferenceSkeletonPose>,
+) -> RefTrackingError {
+    let Some(rp) = ref_pose else {
+        return RefTrackingError::default();
+    };
+    const KEY_BONES: [&str; 22] = [
+        "Hips", "Spine", "Chest", "UpperChest", "Neck", "Head",
+        "LeftShoulder", "LeftUpperArm", "LeftLowerArm", "LeftHand",
+        "RightShoulder", "RightUpperArm", "RightLowerArm", "RightHand",
+        "LeftUpperLeg", "LeftLowerLeg", "LeftFoot", "LeftToes",
+        "RightUpperLeg", "RightLowerLeg", "RightFoot", "RightToes",
+    ];
+    let root_m_zup = glam::Mat4::from_rotation_x(std::f32::consts::FRAC_PI_2)
+        * glam::Mat4::from_translation(avatar.root_pos)
+        * glam::Mat4::from_rotation_y(avatar.root_yaw);
+
+    let mut sum = 0.0_f32;
+    let mut cnt = 0_u32;
+    let mut max_err_cm = 0.0_f32;
+    let mut max_joint = String::new();
+    let mut hips_err_cm = 0.0_f32;
+    let mut head_err_cm = 0.0_f32;
+    let mut hands_sum = 0.0_f32;
+    let mut hands_cnt = 0_u32;
+    let mut feet_sum = 0.0_f32;
+    let mut feet_cnt = 0_u32;
+    let mut root_xz_err_cm = 0.0_f32;
+
+    for bname in KEY_BONES {
+        if let (Some(&idx), Some(&p_ref)) = (avatar.bone_idx.get(bname), rp.joints_zup.get(bname)) {
+            let p_act = root_m_zup.transform_point3(avatar.global_pose[idx].w_axis.truncate());
+            let err_cm = (p_act - p_ref).length() * 100.0;
+            sum += err_cm;
+            cnt += 1;
+            if err_cm > max_err_cm {
+                max_err_cm = err_cm;
+                max_joint = bname.to_string();
+            }
+            match bname {
+                "Hips" => {
+                    hips_err_cm = err_cm;
+                    root_xz_err_cm = glam::Vec2::new(p_act.x - p_ref.x, p_act.y - p_ref.y).length() * 100.0;
+                }
+                "Head" => head_err_cm = err_cm,
+                "LeftHand" | "RightHand" => {
+                    hands_sum += err_cm;
+                    hands_cnt += 1;
+                }
+                "LeftFoot" | "RightFoot" => {
+                    feet_sum += err_cm;
+                    feet_cnt += 1;
+                }
+                _ => {}
+            }
+        }
+    }
+
+    RefTrackingError {
+        active: cnt > 0,
+        mean_err_cm: if cnt > 0 { sum / (cnt as f32) } else { 0.0 },
+        max_err_cm,
+        max_joint,
+        hips_err_cm,
+        head_err_cm,
+        hands_err_cm: if hands_cnt > 0 { hands_sum / (hands_cnt as f32) } else { 0.0 },
+        feet_err_cm: if feet_cnt > 0 { feet_sum / (feet_cnt as f32) } else { 0.0 },
+        root_xz_err_cm,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -540,7 +943,7 @@ mod tests {
         let damp = 1.0 - (-6.5_f32 * dt).exp();
         let q_prev = Quat::IDENTITY;
         let q_jump = Quat::from_rotation_z(std::f32::consts::FRAC_PI_2);
-        let q_next = step_quat_capped(q_prev, q_jump, damp, max_ang_rate_rad("RightUpperArm") * dt);
+        let q_next = step_quat_capped(q_prev, q_jump, damp, max_ang_rate_rad("RightUpperArm", false) * dt);
         let step_deg = q_prev.angle_between(q_next).to_degrees();
         assert!(step_deg > 0.5 && step_deg < 4.0, "expected capped step, got {step_deg} deg");
     }
@@ -640,5 +1043,350 @@ mod tests {
         player.start_clip(stop_clip);
         assert!(!player.active);
         assert!((player.blend_out_dur - 0.40).abs() < 1e-6);
+    }
+
+    #[test]
+    fn root_motion_returns_to_origin_by_turning_and_walking_slowly() {
+        let glb_path = std::path::Path::new("../avatar-godot/assets/models/iroha_pbr.glb");
+        let mut av = VrmAvatar::load(glb_path, None, None, crate::vrm::KeytarMode::Stand).expect("load glb");
+        av.apply_natural_pose(0.0, false, 0.0, 0.0);
+        av.update_global_poses();
+
+        let frames: Vec<MotionFrame> = (0..30)
+            .map(|i| {
+                let t = (i as f32) / 29.0;
+                let sw = 20.0_f32.to_radians() * (t * std::f32::consts::TAU).sin();
+                let ql = Quat::from_rotation_x(sw);
+                let qr = Quat::from_rotation_x(-sw);
+                let mut bones = HashMap::new();
+                bones.insert("LeftUpperLeg".to_string(), [ql.x, ql.y, ql.z, ql.w]);
+                bones.insert("RightUpperLeg".to_string(), [qr.x, qr.y, qr.z, qr.w]);
+                MotionFrame {
+                    p: Some([0.0, 0.0, 2.0 * t]),
+                    y: Some(0.0),
+                    bones: Some(bones),
+                    ..Default::default()
+                }
+            })
+            .collect();
+        let clip = MotionClip {
+            intent: "walk_test".to_string(),
+            fps: 30.0,
+            frames,
+            layer_mask: "full".to_string(),
+            upper_weight: 1.0,
+            lower_weight: 1.0,
+            speed: 1.0,
+            transition_sec: 0.25,
+            root_motion: true,
+            foot_lock: false,
+            ..Default::default()
+        };
+
+        let mut player = MotionPlayer::new();
+        player.start_clip(clip);
+
+        let dt = 1.0 / 30.0;
+        for _ in 0..40 {
+            av.apply_natural_pose(0.0, false, 0.0, 0.0);
+            player.update(&mut av, dt, false, false);
+        }
+        assert!(av.root_pos.z > 1.75, "Expected forward reach near 2.0m, got {:?}", av.root_pos);
+
+        // 0.6s after clip end, avatar must still be turning/returning calmly rather than snapping back
+        for _ in 0..18 {
+            av.apply_natural_pose(0.0, false, 0.0, 0.0);
+            player.update(&mut av, dt, false, false);
+        }
+        assert!(player.is_active(), "Player should still be in smooth return cycle");
+        assert!(av.root_pos.z > 1.5, "Avatar snapped back too fast: {:?}", av.root_pos);
+
+        let mut prev_pos = av.root_pos;
+        let mut max_speed = 0.0_f32;
+        let mut finished = false;
+        for _ in 0..240 {
+            av.apply_natural_pose(0.0, false, 0.0, 0.0);
+            let running = player.update(&mut av, dt, false, false);
+            let sp = (av.root_pos - prev_pos).length() / dt;
+            max_speed = max_speed.max(sp);
+            prev_pos = av.root_pos;
+            if !running {
+                finished = true;
+                break;
+            }
+        }
+        assert!(finished, "Smooth walk-back did not finish within 8s (pos={:?})", av.root_pos);
+        assert!(max_speed <= 0.85, "Return walk speed too fast: {max_speed:.3} m/s");
+        assert!(
+            glam::Vec2::new(av.root_pos.x, av.root_pos.z).length() < 0.05,
+            "Did not return to origin: {:?}",
+            av.root_pos
+        );
+        assert!(
+            (av.root_yaw - std::f32::consts::PI).sin().abs() < 0.15
+                && (av.root_yaw - std::f32::consts::PI).cos() > 0.95,
+            "Did not return to facing front (PI): yaw={:.3}",
+            av.root_yaw
+        );
+    }
+
+    #[test]
+    fn walking_root_motion_prevents_stance_foot_skating() {
+        let glb_path = std::path::Path::new("../avatar-godot/assets/models/iroha_pbr.glb");
+        let mut av = VrmAvatar::load(glb_path, None, None, crate::vrm::KeytarMode::Stand).expect("load glb");
+        av.apply_natural_pose(0.0, false, 0.0, 0.0);
+        av.update_global_poses();
+
+        // Build a deterministic 30 FPS forward walking clip with fast knee flexion (~4.5 rad/s peak)
+        // and forward root motion (~0.8 m/s).
+        let n_frames = 45;
+        let frames: Vec<MotionFrame> = (0..n_frames)
+            .map(|i| {
+                let t = (i as f32) / 30.0;
+                let phase = t * std::f32::consts::TAU * 1.15;
+                let hip_l = 22.0_f32.to_radians() * phase.sin();
+                let hip_r = -22.0_f32.to_radians() * phase.sin();
+                let knee_l = -35.0_f32.to_radians() * (-phase.cos()).max(0.0);
+                let knee_r = -35.0_f32.to_radians() * (phase.cos()).max(0.0);
+                let mut bones = HashMap::new();
+                for (name, ang) in [
+                    ("LeftUpperLeg", hip_l),
+                    ("RightUpperLeg", hip_r),
+                    ("LeftLowerLeg", knee_l),
+                    ("RightLowerLeg", knee_r),
+                ] {
+                    let q = Quat::from_rotation_x(ang);
+                    bones.insert(name.to_string(), [q.x, q.y, q.z, q.w]);
+                }
+                MotionFrame {
+                    p: Some([0.0, 0.0, 0.80 * t]),
+                    y: Some(0.0),
+                    bones: Some(bones),
+                    ..Default::default()
+                }
+            })
+            .collect();
+
+        let clip = MotionClip {
+            intent: "walk_anti_slip_test".to_string(),
+            fps: 30.0,
+            frames,
+            layer_mask: "full".to_string(),
+            upper_weight: 1.0,
+            lower_weight: 1.0,
+            speed: 1.0,
+            transition_sec: 0.15,
+            root_motion: true,
+            foot_lock: true,
+            ..Default::default()
+        };
+
+        let mut player = MotionPlayer::new();
+        player.start_clip(clip);
+
+        let dt = 1.0 / 60.0;
+        let mut max_knee_rad = 0.0_f32;
+        let mut prev_stance: Option<(u8, glam::Vec2)> = None;
+        let mut slip_speeds = Vec::new();
+
+        for step in 0..85 {
+            av.apply_natural_pose(0.0, false, 0.0, 0.0);
+            player.update(&mut av, dt, false, false);
+            if let Some(&q_lk) = player.smooth_bones.get("LeftLowerLeg") {
+                max_knee_rad = max_knee_rad.max(q_lk.angle_between(Quat::IDENTITY));
+            }
+            if step >= 15 {
+                let root_m = glam::Mat4::from_translation(av.root_pos)
+                    * glam::Mat4::from_rotation_y(av.root_yaw);
+                let contacts: [(u8, &str, f32); 4] = [
+                    (0, "LeftFoot", av.rest_foot_y),
+                    (1, "LeftToes", av.rest_toe_y),
+                    (2, "RightFoot", av.rest_foot_y),
+                    (3, "RightToes", av.rest_toe_y),
+                ];
+                let mut best: Option<(u8, f32, glam::Vec2)> = None;
+                for &(cid, bname, rest_y) in &contacts {
+                    if let Some(&idx) = av.bone_idx.get(bname) {
+                        let wp = root_m.transform_point3(av.global_pose[idx].w_axis.truncate());
+                        let clr = wp.y - rest_y;
+                        let xz = glam::Vec2::new(wp.x, wp.z);
+                        if best.map_or(true, |(_, bclr, _)| clr < bclr) {
+                            best = Some((cid, clr, xz));
+                        }
+                    }
+                }
+                if let Some((cid, clr, xz)) = best {
+                    if clr < 0.015 {
+                        if let Some((pid, pxz)) = prev_stance {
+                            if pid == cid {
+                                slip_speeds.push((xz - pxz).length() / dt);
+                            }
+                        }
+                        prev_stance = Some((cid, xz));
+                    } else {
+                        prev_stance = None;
+                    }
+                }
+            }
+        }
+
+        let target_knee_rad = 35.0_f32.to_radians();
+        assert!(
+            max_knee_rad >= target_knee_rad * 0.80,
+            "Knee flexion throttled: max={:.3} rad vs target={:.3} rad",
+            max_knee_rad,
+            target_knee_rad
+        );
+        assert!(!slip_speeds.is_empty(), "Expected grounded stance samples");
+        let mean_slip = slip_speeds.iter().sum::<f32>() / (slip_speeds.len() as f32);
+        assert!(
+            mean_slip < 0.08,
+            "Stance foot skated too much: mean_slip={mean_slip:.4} m/s"
+        );
+    }
+
+    #[test]
+    fn root_motion_with_foot_lock_completes_return_to_idle() {
+        let glb_path = std::path::Path::new("../avatar-godot/assets/models/iroha_pbr.glb");
+        let mut av = VrmAvatar::load(glb_path, None, None, crate::vrm::KeytarMode::Stand).expect("load glb");
+        av.apply_natural_pose(0.0, false, 0.0, 0.0);
+        av.update_global_poses();
+
+        let make_walk_frame = |t: f32, z_pos: f32| {
+            let phase = t * std::f32::consts::TAU * 1.15;
+            let hip_l = 22.0_f32.to_radians() * phase.sin();
+            let hip_r = -22.0_f32.to_radians() * phase.sin();
+            let knee_l = -35.0_f32.to_radians() * (-phase.cos()).max(0.0);
+            let knee_r = -35.0_f32.to_radians() * (phase.cos()).max(0.0);
+            let mut bones = HashMap::new();
+            for (name, ang) in [
+                ("LeftUpperLeg", hip_l),
+                ("RightUpperLeg", hip_r),
+                ("LeftLowerLeg", knee_l),
+                ("RightLowerLeg", knee_r),
+            ] {
+                let q = Quat::from_rotation_x(ang);
+                bones.insert(name.to_string(), [q.x, q.y, q.z, q.w]);
+            }
+            MotionFrame {
+                p: Some([0.0, 0.0, z_pos]),
+                y: Some(0.0),
+                bones: Some(bones),
+                ..Default::default()
+            }
+        };
+
+        let frames: Vec<MotionFrame> = (0..45)
+            .map(|i| {
+                let t = (i as f32) / 30.0;
+                make_walk_frame(t, 1.35 * t)
+            })
+            .collect();
+        let return_walk_frames: Vec<MotionFrame> = (0..30)
+            .map(|i| {
+                let t = (i as f32) / 30.0;
+                make_walk_frame(t, 0.0)
+            })
+            .collect();
+
+        let clip = MotionClip {
+            intent: "walk_foot_lock_return_test".to_string(),
+            fps: 30.0,
+            frames,
+            return_walk_frames,
+            layer_mask: "full".to_string(),
+            upper_weight: 1.0,
+            lower_weight: 1.0,
+            speed: 1.0,
+            transition_sec: 0.20,
+            root_motion: true,
+            foot_lock: true,
+            ..Default::default()
+        };
+
+        let mut player = MotionPlayer::new();
+        player.start_clip(clip);
+
+        let dt = 1.0 / 60.0;
+        let mut max_z = 0.0_f32;
+        let mut finished = false;
+        for _ in 0..720 {
+            av.apply_natural_pose(0.0, false, 0.0, 0.0);
+            let running = player.update(&mut av, dt, false, false);
+            max_z = max_z.max(av.root_pos.z);
+            if !running {
+                finished = true;
+                break;
+            }
+        }
+
+        assert!(max_z > 0.35, "Expected forward walk z > 0.35m, got {max_z:.3}");
+        assert!(finished, "Walk-back with foot_lock=true stalled (phase={:?}, pos={:?})", player.return_phase, av.root_pos);
+        assert!(!player.is_active());
+        assert_eq!(player.return_phase, ReturnPhase::None);
+        assert!(
+            glam::Vec2::new(av.root_pos.x, av.root_pos.z).length() < 0.05,
+            "Did not return to origin: {:?}",
+            av.root_pos
+        );
+        assert!(
+            (av.root_yaw - std::f32::consts::PI).sin().abs() < 0.15
+                && (av.root_yaw - std::f32::consts::PI).cos() > 0.95,
+            "Did not return to facing front (PI): yaw={:.3}",
+            av.root_yaw
+        );
+    }
+
+    #[test]
+    fn reference_pose_overlay_and_error_metric_track_raw_dataset_gt() {
+        let glb_path = std::path::Path::new("../avatar-godot/assets/models/iroha_pbr.glb");
+        let mut av = VrmAvatar::load(glb_path, None, None, crate::vrm::KeytarMode::Stand).expect("load glb");
+        av.apply_natural_pose(0.0, false, 0.0, 0.0);
+        av.update_global_poses();
+
+        let q_arm = Quat::from_rotation_z(30.0_f32.to_radians());
+        let mut bones = HashMap::new();
+        bones.insert("LeftUpperArm".to_string(), [q_arm.x, q_arm.y, q_arm.z, q_arm.w]);
+        let frames: Vec<MotionFrame> = (0..30)
+            .map(|_| MotionFrame {
+                p: Some([0.0, 0.0, 0.0]),
+                y: Some(0.1),
+                bones: Some(bones.clone()),
+                ..Default::default()
+            })
+            .collect();
+        let clip = MotionClip {
+            intent: "ref_gt_test".to_string(),
+            fps: 30.0,
+            frames,
+            layer_mask: "full".to_string(),
+            upper_weight: 1.0,
+            lower_weight: 1.0,
+            speed: 1.0,
+            transition_sec: 0.08,
+            root_motion: true,
+            foot_lock: true,
+            ..Default::default()
+        };
+
+        let mut player = MotionPlayer::new();
+        player.start_clip(clip);
+        for _ in 0..25 {
+            av.node_r.copy_from_slice(&av.node_rest_r);
+            player.update(&mut av, 1.0 / 60.0, false, false);
+        }
+        let rp = player.reference_pose().expect("reference pose should be active");
+        assert!(rp.joints_zup.contains_key("Head"));
+        assert!(rp.joints_zup.contains_key("LeftHand"));
+
+        // Converged actual pose should closely match raw GT
+        let err_ok = compute_ref_tracking_error(&av, Some(rp));
+        assert!(err_ok.active);
+        assert!(err_ok.mean_err_cm < 1.5, "expected <1.5 cm converged error, got {:.2}", err_ok.mean_err_cm);
+
+        // Perturb root_pos by 0.20 m -> error should jump by ~20 cm
+        av.root_pos.x += 0.20;
+        let err_dev = compute_ref_tracking_error(&av, Some(rp));
+        assert!(err_dev.root_xz_err_cm > 18.0 && err_dev.root_xz_err_cm < 22.0, "got {:.2}", err_dev.root_xz_err_cm);
     }
 }

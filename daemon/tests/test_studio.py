@@ -48,6 +48,9 @@ def test_studio_routes_and_real_probe_endpoints(tmp_path: Path) -> None:
         assert "live-stream" in r_html.text
         assert "ensureLiveStartedAndAttach" in r_html.text
         assert "100vh" in r_html.text
+        assert "ref-compare-hud" in r_html.text
+        assert "ref-err-readout" in r_html.text
+        assert "3D 对比试播" in r_html.text
 
         r_live = client.get("/api/studio/jepa/live-state")
         assert r_live.status_code == 200
@@ -149,3 +152,21 @@ def test_studio_routes_and_real_probe_endpoints(tmp_path: Path) -> None:
         )
         assert r_imp.status_code == 200
         assert r_imp.json()["ok"] is True
+
+
+def test_dataset_panel_omits_intent_and_integrates_walking_root_motion(tmp_path: Path):
+    from iroha_daemon.studio import load_hymotion_clip_as_ws_motion, translate_zh_motion_prompt
+    from iroha_daemon.studio_ui import STUDIO_HTML
+
+    assert 'id="ds-intent"' not in STUDIO_HTML
+
+    en = translate_zh_motion_prompt("向前走动")
+    assert "walk" in en.lower(), f"Expected walking verb in translation: {en}"
+
+    ws_root = Path("/home/lin/data/workspace/Monorepo")
+    walk_npy = ws_root / "motion-jepa" / "data" / "hymotion_1b" / "motions" / "hy1b_custom_1796562125_000.npy"
+    if walk_npy.is_file():
+        payload = load_hymotion_clip_as_ws_motion(ws_root, "hy1b_custom_1796562125_000")
+        assert payload["root_motion"] is True
+        assert payload["frames"][-1]["p"][2] > 1.5, f"Expected forward root motion >1.5m: {payload['frames'][-1]['p']}"
+        assert len(payload.get("return_walk_frames", [])) >= 24
